@@ -1,0 +1,222 @@
+package form
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	"go.uber.org/goleak"
+
+	"github.com/pya-h/JobMate/internal/domain"
+)
+
+func syntheticKB() domain.CompiledKB {
+	return domain.CompiledKB{
+		Identity: domain.Identity{
+			FullName:         "Jordan Example",
+			Email:            "jordan@example.test",
+			Phone:            "+49 170 000000",
+			ResidenceCountry: "Germany",
+			Timezone:         "UTC+1",
+			NoticePeriod:     "2 weeks",
+			Links: domain.IdentityLinks{
+				GitHub:    "https://github.com/jordan-example",
+				LinkedIn:  "https://linkedin.com/in/jordan-example",
+				Portfolio: "https://jordan.example.test",
+			},
+		},
+		Skills: []domain.SkillEntry{
+			{CanonicalName: "Go", YearsEstimate: 5, Maturity: domain.SkillProduction},
+		},
+		AnswerBank: []domain.AnswerBankEntry{
+			{ID: "ab-remote", Question: "Describe your remote work experience", Answer: "Worked async across UTC-5 to UTC+3 for 4 years."},
+		},
+		ProudProjects: []domain.ProudProject{
+			{
+				ID:            "pp-1",
+				Title:         "LedgerCore",
+				RepoURL:       "https://github.com/jordan-example/ledgercore",
+				Summary:       "Idempotent double-entry ledger engine in Go.",
+				Stack:         []string{"Go", "PostgreSQL"},
+				ImpactMetrics: []string{"12k tx/s"},
+				Status:        domain.ItemConfirmed,
+			},
+		},
+		SolvedProblems: []domain.SolvedProblem{
+			{
+				ID:                   "sp-1",
+				Title:                "Eliminated Postgres deadlock under burst writes",
+				Symptom:              "Intermittent 40P01 deadlocks during settlement spikes.",
+				RootCause:            "Inconsistent row lock ordering across worker batches.",
+				SolutionAndTradeoffs: "Sorted account IDs before SELECT FOR UPDATE with bounded retries.",
+				Impact:               "Zero deadlocks across 6 months.",
+				CommitURL:            "https://github.com/jordan-example/ledgercore/commit/abc123",
+				Status:               domain.ItemConfirmed,
+			},
+		},
+	}
+}
+
+func TestCaptureAndClassifySmartAnswersAndOwnWords(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	mockHTML := `<!doctype html><html><body>
+		<p>By applying, I confirm these responses are written in only my own words without the use of AI.</p>
+		<form>
+			<label for="full_name">Full Name</label><input id="full_name" name="name" type="text" required>
+			<label for="email">Email</label><input id="email" name="email" type="email" required>
+			<label for="resume">Resume/CV</label><input id="resume" name="resume" type="file" required>
+			<label for="country">Country of residence</label>
+			<select id="country" name="country">
+				<option>Select...</option>
+				<option>Federal Republic of Germany (DE)</option>
+				<option>France</option>
+			</select>
+			<label for="remote">Describe your remote work experience</label><textarea id="remote" maxlength="500"></textarea>
+			<label for="proud">Tell us about a project you are most proud of</label><textarea id="proud"></textarea>
+			<label for="problem">Describe a difficult technical problem you solved</label><textarea id="problem"></textarea>
+			<label for="attest">I attest this uses my own words</label><input id="attest" type="checkbox" required>
+		</form>
+	</body></html>`
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(mockHTML))
+	}))
+	defer srv.Close()
+
+	capRes, err := CaptureForm(context.Background(), srv.URL, CaptureOptions{
+		JobID:      "job-1",
+		HTTPClient: srv.Client(),
+	})
+	if err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	if capRes.Schema.CaptureLayer != domain.CaptureLayerHTTPHTTP {
+		t.Fatalf("expected http_html layer, got %s", capRes.Schema.CaptureLayer)
+	}
+	if !capRes.Schema.HasOwnWordsClause {
+		t.Fatalf("expected own-words clause detected")
+	}
+	if capRes.PrimaryBlocker != domain.BlockerOwnWordsRequired {
+		t.Fatalf("expected OWN_WORDS_REQUIRED, got %s", capRes.PrimaryBlocker)
+	}
+
+	matches := ClassifyAndSuggest(context.Background(), &capRes, ClassifyOptions{
+		KB:            syntheticKB(),
+		ResumePDFPath: "resume.pdf",
+	})
+	if len(matches) != 3 {
+		t.Fatalf("expected 3 smart answer matches, got %d: %+v", len(matches), matches)
+	}
+	if capRes.Schema.CountryDropdownHasUsr == nil || !*capRes.Schema.CountryDropdownHasUsr {
+		t.Fatalf("expected Germany matched in country dropdown")
+	}
+
+	byID := make(map[string]domain.FormField)
+	for _, f := range capRes.Schema.Fields {
+		byID[f.ID] = f
+	}
+	if byID["attest"].SuggestedValue != "false" || !byID["attest"].RequiresUserRewrite {
+		t.Fatalf("own-words checkbox must remain locked unchecked: %+v", byID["attest"])
+	}
+	if !strings.Contains(byID["proud"].SuggestedValue, "LedgerCore") {
+		t.Fatalf("expected proud_projects grounding, got %q", byID["proud"].SuggestedValue)
+	}
+	if !strings.Contains(byID["problem"].SuggestedValue, "deadlock") {
+		t.Fatalf("expected solved_problems grounding, got %q", byID["problem"].SuggestedValue)
+	}
+	if !strings.Contains(byID["remote"].SuggestedValue, "async") {
+		t.Fatalf("expected answer_bank grounding, got %q", byID["remote"].SuggestedValue)
+	}
+	if !byID["proud"].RequiresUserRewrite || !byID["remote"].RequiresUserRewrite {
+		t.Fatalf("expected own-words flag to require user rewrite on free-text fields")
+	}
+}
+
+func TestCountryDropdownCanaryShortCircuit(t *testing.T) {
+	mockHTML := `<form>
+		<label for="c">Country of residence</label>
+		<select id="c"><option>United States</option><option>Canada</option></select>
+	</form>`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(mockHTML))
+	}))
+	defer srv.Close()
+
+	capRes, err := CaptureForm(context.Background(), srv.URL, CaptureOptions{HTTPClient: srv.Client()})
+	if err != nil {
+		t.Fatalf("capture failed: %v", err)
+	}
+	ClassifyAndSuggest(context.Background(), &capRes, ClassifyOptions{KB: syntheticKB()})
+	if capRes.PrimaryBlocker != domain.BlockerCountryExcluded {
+		t.Fatalf("expected COUNTRY_DROPDOWN_EXCLUDED, got %s", capRes.PrimaryBlocker)
+	}
+	if capRes.Schema.CountryDropdownHasUsr == nil || *capRes.Schema.CountryDropdownHasUsr {
+		t.Fatalf("expected CountryDropdownHasUsr=false")
+	}
+}
+
+func TestAntiBotAndAuthAndEmailCodeDetectors(t *testing.T) {
+	cases := []struct {
+		name    string
+		html    string
+		blocker domain.BlockerCode
+		cap     domain.Capturability
+	}{
+		{"turnstile", `<div class="cf-turnstile"></div><form><input name="email"></form>`, domain.BlockerAntiBot, domain.CapturabilityBlockedBot},
+		{"invisible_recaptcha", `<script src="https://www.google.com/recaptcha/api.js?render=xyz"></script><form><input name="email"></form>`, domain.BlockerAntiBot, domain.CapturabilityBlockedBot},
+		{"email_code", `<p>Please enter the verification code sent a code to your email.</p><form><input name="code"></form>`, domain.BlockerEmailVerification, domain.CapturabilityFull},
+		{"auth_wall", `<form><input type="email"><input type="password"></form>`, domain.BlockerAuthRequired, domain.CapturabilityAuthRequired},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = w.Write([]byte(tc.html))
+			}))
+			defer srv.Close()
+			res, err := CaptureForm(context.Background(), srv.URL, CaptureOptions{HTTPClient: srv.Client()})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.PrimaryBlocker != tc.blocker {
+				t.Fatalf("expected blocker %s, got %s", tc.blocker, res.PrimaryBlocker)
+			}
+			if res.Schema.Capturability != tc.cap {
+				t.Fatalf("expected capturability %s, got %s", tc.cap, res.Schema.Capturability)
+			}
+		})
+	}
+}
+
+func TestParseGreenhouseQuestionsJSON(t *testing.T) {
+	raw := []byte(`{
+		"questions": [
+			{"label":"First Name","required":true,"fields":[{"name":"first_name","type":"input_text"}]},
+			{"label":"Resume/CV","required":true,"fields":[{"name":"resume","type":"input_file"}]},
+			{"label":"Cover Letter","required":false,"fields":[{"name":"cover_letter","type":"input_file"}]},
+			{"label":"Country","required":true,"fields":[{"name":"country","type":"multi_value_single_select","values":[{"label":"Germany","value":"DE"},{"label":"Spain","value":"ES"}]}]}
+		]
+	}`)
+	fields, hasCL, err := ParseGreenhouseQuestionsJSON(raw)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(fields) != 4 || !hasCL {
+		t.Fatalf("expected 4 fields and hasCL=true, got len=%d hasCL=%v", len(fields), hasCL)
+	}
+	if fields[3].InputType != "select" || len(fields[3].Options) != 2 {
+		t.Fatalf("unexpected select field: %+v", fields[3])
+	}
+}
+
+func TestJaroWinkler(t *testing.T) {
+	if s := JaroWinkler("germany", "germny"); s < JaroWinklerThreshold {
+		t.Fatalf("expected high similarity for typo, got %.3f", s)
+	}
+	if s := JaroWinkler("germany", "japan"); s >= JaroWinklerThreshold {
+		t.Fatalf("expected low similarity for different countries, got %.3f", s)
+	}
+}

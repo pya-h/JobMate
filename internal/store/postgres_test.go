@@ -376,3 +376,48 @@ func TestPostgresEvaluationsAndCompanyBrief(t *testing.T) {
 		t.Fatalf("GetCompanyBrief: ok=%v err=%v brief=%+v", ok, err, gotBrief)
 	}
 }
+
+func TestPostgresFormTemplates(t *testing.T) {
+	dsn := os.Getenv("JOBMATE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("JOBMATE_TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	st, err := OpenPostgres(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	user, err := st.EnsureUser(ctx, "pg-form-test")
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+	now := time.Now().UTC().Truncate(time.Second)
+	tpl := ports.FormTemplate{
+		VendorKey: "vendor:greenhouse",
+		TemplateJSON: map[string]any{
+			"schema_hash":   "abc123",
+			"field_count":   float64(9),
+			"capture_layer": "http_html",
+		},
+		UpdatedAt: now,
+	}
+	if err := st.UpsertFormTemplate(ctx, user.ID, tpl); err != nil {
+		t.Fatalf("UpsertFormTemplate: %v", err)
+	}
+	got, ok, err := st.GetFormTemplate(ctx, user.ID, "vendor:greenhouse")
+	if err != nil || !ok {
+		t.Fatalf("GetFormTemplate: ok=%v err=%v", ok, err)
+	}
+	if got.TemplateJSON["schema_hash"] != "abc123" {
+		t.Fatalf("unexpected template_json: %+v", got.TemplateJSON)
+	}
+	if _, ok, err := st.GetFormTemplate(ctx, user.ID, "vendor:missing"); err != nil || ok {
+		t.Fatalf("expected missing template ok=false err=nil, got ok=%v err=%v", ok, err)
+	}
+}

@@ -1,0 +1,495 @@
+// Package search provides a local-first web search router with per-provider
+// quotas, cooldowns, permanent session disabling on auth/region errors, and
+// automatic failover across SearXNG, Serper, Tavily, Brave, Jina, and HN Algolia.
+package search
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/markusmobius/go-trafilatura/v2"
+
+	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/sources/discoverweb"
+)
+
+const (
+	defaultCooldown      = 60 * time.Second
+	defaultHTTPTimeout   = 15 * time.Second
+	maxResponseBytes     = 2 * 1024 * 1024
+	minLocalExtractRunes = 180
+)
+
+// ProviderEntry wraps a SearchProvider with optional daily quota and policy flags.
+type ProviderEntry struct {
+	Provider   discoverweb.SearchProvider
+	DailyLimit int
+}
+
+// ProviderStatus reports runtime health and quota consumption for a search backend.
+type ProviderStatus struct {
+	Name           string     `json:"name"`
+	UsedToday      int        `json:"used_today"`
+	DailyLimit     int        `json:"daily_limit,omitempty"`
+	CooldownUntil  *time.Time `json:"cooldown_until,omitempty"`
+	DisabledReason string     `json:"disabled_reason,omitempty"`
+}
+
+// Options configures a Search Router.
+type Options struct {
+	DefaultCooldown time.Duration
+	Now             func() time.Time
+	AllowJinaReader bool
+	HTTPClient      *http.Client
+}
+
+// Router dispatches web search queries in priority order with automatic failover.
+type Router struct {
+	mu              sync.Mutex
+	entries         []*entryState
+	defaultCooldown time.Duration
+	now             func() time.Time
+	allowJinaReader bool
+	httpClient      *http.Client
+	lastProvider    string
+}
+
+type entryState struct {
+	prov           discoverweb.SearchProvider
+	dailyLimit     int
+	usedToday      int
+	usageDay       string
+	cooldownUntil  time.Time
+	disabledReason string
+}
+
+// NewRouter builds a Search Router preserving the supplied priority order.
+func NewRouter(opts Options, entries ...ProviderEntry) *Router {
+	cd := opts.DefaultCooldown
+	if cd <= 0 {
+		cd = defaultCooldown
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	hc := opts.HTTPClient
+	if hc == nil {
+		hc = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	states := make([]*entryState, 0, len(entries))
+	today := nowFn().UTC().Format("2006-01-02")
+	for _, e := range entries {
+		if e.Provider == nil {
+			continue
+		}
+		states = append(states, &entryState{
+			prov:       e.Provider,
+			dailyLimit: e.DailyLimit,
+			usageDay:   today,
+		})
+	}
+	return &Router{
+		entries:         states,
+		defaultCooldown: cd,
+		now:             nowFn,
+		allowJinaReader: opts.AllowJinaReader,
+		httpClient:      hc,
+	}
+}
+
+func (r *Router) Name() string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.lastProvider != "" {
+		return "router:" + r.lastProvider
+	}
+	return "router"
+}
+
+// Status returns a snapshot of all registered search providers and their quota state.
+func (r *Router) Status() []ProviderStatus {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now().UTC()
+	out := make([]ProviderStatus, 0, len(r.entries))
+	for _, st := range r.entries {
+		r.resetIfNewDayLocked(st, now)
+		ps := ProviderStatus{
+			Name:           st.prov.Name(),
+			UsedToday:      st.usedToday,
+			DailyLimit:     st.dailyLimit,
+			DisabledReason: st.disabledReason,
+		}
+		if st.cooldownUntil.After(now) {
+			t := st.cooldownUntil
+			ps.CooldownUntil = &t
+		}
+		out = append(out, ps)
+	}
+	return out
+}
+
+// Search queries registered providers in priority order, returning the first
+// successful result alongside the winning provider name.
+func (r *Router) SearchWithMeta(ctx context.Context, query string, maxResults int) ([]discoverweb.SearchHit, string, error) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return nil, "", domain.NewError(domain.ErrKindValidationFailed, "search.Router", "empty query", domain.ErrValidationFailed)
+	}
+	if maxResults <= 0 {
+		maxResults = 10
+	}
+
+	r.mu.Lock()
+	snapshot := make([]*entryState, len(r.entries))
+	copy(snapshot, r.entries)
+	r.mu.Unlock()
+
+	if len(snapshot) == 0 {
+		return nil, "", domain.NewError(domain.ErrKindNotFound, "search.Router", "no search providers configured", domain.ErrNotFound)
+	}
+
+	var errs []string
+	for _, st := range snapshot {
+		if err := ctx.Err(); err != nil {
+			return nil, "", fmt.Errorf("search router canceled: %w", err)
+		}
+		r.mu.Lock()
+		now := r.now().UTC()
+		r.resetIfNewDayLocked(st, now)
+		skipReason := ""
+		switch {
+		case st.disabledReason != "":
+			skipReason = st.disabledReason
+		case st.cooldownUntil.After(now):
+			skipReason = "cooldown"
+		case st.dailyLimit > 0 && st.usedToday >= st.dailyLimit:
+			skipReason = "daily quota exhausted"
+		}
+		name := st.prov.Name()
+		r.mu.Unlock()
+		if skipReason != "" {
+			errs = append(errs, fmt.Sprintf("%s: skipped (%s)", name, skipReason))
+			continue
+		}
+
+		hits, err := st.prov.Search(ctx, q, maxResults)
+		if err != nil {
+			r.recordFailure(st, err)
+			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+			continue
+		}
+		r.mu.Lock()
+		st.usedToday++
+		r.lastProvider = name
+		r.mu.Unlock()
+		if maxResults > 0 && len(hits) > maxResults {
+			hits = hits[:maxResults]
+		}
+		return hits, name, nil
+	}
+
+	return nil, "", domain.NewError(
+		domain.ErrKindTransport,
+		"search.Router",
+		"all search providers failed: "+strings.Join(errs, "; "),
+		domain.ErrTransport,
+	)
+}
+
+// Search satisfies discoverweb.SearchProvider.
+func (r *Router) Search(ctx context.Context, query string, maxResults int) ([]discoverweb.SearchHit, error) {
+	hits, _, err := r.SearchWithMeta(ctx, query, maxResults)
+	return hits, err
+}
+
+func (r *Router) resetIfNewDayLocked(st *entryState, now time.Time) {
+	today := now.Format("2006-01-02")
+	if st.usageDay != today {
+		st.usageDay = today
+		st.usedToday = 0
+	}
+}
+
+func (r *Router) recordFailure(st *entryState, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	now := r.now().UTC()
+	msg := strings.ToLower(err.Error())
+	switch {
+	case errors.Is(err, domain.ErrRegionRefused), strings.Contains(msg, "http 403"), strings.Contains(msg, "http 401"):
+		st.disabledReason = "auth/region refused"
+	case errors.Is(err, domain.ErrRateLimited), strings.Contains(msg, "http 429"):
+		st.cooldownUntil = now.Add(r.defaultCooldown * 2)
+	default:
+		st.cooldownUntil = now.Add(r.defaultCooldown)
+	}
+}
+
+// FetchPageText retrieves a page and extracts main text locally with
+// go-trafilatura, falling back to Jina Reader only when enabled and local
+// extraction yields too little content.
+func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, string, error) {
+	u, err := url.Parse(strings.TrimSpace(pageURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") {
+		return "", "", domain.NewError(domain.ErrKindValidationFailed, "search.FetchPageText", "invalid URL", domain.ErrValidationFailed)
+	}
+
+	rawHTML, fetchErr := r.httpGet(ctx, u.String(), map[string]string{
+		"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+	})
+	if fetchErr == nil && len(rawHTML) > 0 {
+		parsed, extErr := trafilatura.Extract(strings.NewReader(string(rawHTML)), trafilatura.Options{
+			OriginalURL:    u,
+			ExcludeTables:  false,
+			IncludeLinks:   false,
+			EnableFallback: true,
+		})
+		if extErr == nil && parsed != nil {
+			txt := strings.TrimSpace(parsed.ContentText)
+			if len([]rune(txt)) >= minLocalExtractRunes {
+				return txt, "trafilatura", nil
+			}
+		}
+	}
+
+	if r.allowJinaReader {
+		jinaURL := "https://r.jina.ai/" + u.String()
+		body, jErr := r.httpGet(ctx, jinaURL, map[string]string{
+			"Accept": "text/plain",
+		})
+		if jErr == nil {
+			txt := strings.TrimSpace(string(body))
+			if txt != "" {
+				return txt, "jina_reader", nil
+			}
+		}
+		if fetchErr == nil {
+			fetchErr = jErr
+		}
+	}
+
+	if fetchErr != nil {
+		return "", "", fetchErr
+	}
+	return "", "empty", nil
+}
+
+func (r *Router) httpGet(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
+	if err != nil {
+		return nil, fmt.Errorf("build request: %w", err)
+	}
+	req.Header.Set("User-Agent", "JobMate/0.1 (+local-research)")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := r.httpClient.Do(req)
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "search.httpGet", "request failed", err)
+	}
+	if resp == nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "search.httpGet", "nil response", nil)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			return
+		}
+	}()
+	if resp.StatusCode == http.StatusTooManyRequests {
+		return nil, domain.NewError(domain.ErrKindRateLimited, "search.httpGet", "http 429", domain.ErrRateLimited)
+	}
+	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
+		return nil, domain.NewError(domain.ErrKindRegionRefused, "search.httpGet", fmt.Sprintf("http %d", resp.StatusCode), domain.ErrRegionRefused)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, domain.NewError(domain.ErrKindTransport, "search.httpGet", fmt.Sprintf("http %d", resp.StatusCode), nil)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	return body, nil
+}
+
+// JinaSearchClient queries Jina Search (https://s.jina.ai/) in JSON mode.
+type JinaSearchClient struct {
+	BaseURL string
+	APIKey  string
+	Client  *http.Client
+}
+
+func (c JinaSearchClient) Name() string { return "jina" }
+
+func (c JinaSearchClient) Search(ctx context.Context, query string, maxResults int) ([]discoverweb.SearchHit, error) {
+	hc := c.Client
+	if hc == nil {
+		hc = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	base := strings.TrimRight(c.BaseURL, "/")
+	if base == "" {
+		base = "https://s.jina.ai"
+	}
+	u := base + "/?q=" + url.QueryEscape(query)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("jina request: %w", err)
+	}
+	req.Header.Set("Accept", "application/json")
+	if strings.TrimSpace(c.APIKey) != "" {
+		req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(c.APIKey))
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "jina", "search failed", err)
+	}
+	if resp == nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "jina", "nil response", nil)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			return
+		}
+	}()
+	if err := mapSearchHTTPStatus("jina", resp.StatusCode); err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("jina read: %w", err)
+	}
+	var payload struct {
+		Data []struct {
+			Title       string `json:"title"`
+			URL         string `json:"url"`
+			Description string `json:"description"`
+			Content     string `json:"content"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("jina decode: %w", err)
+	}
+	hits := make([]discoverweb.SearchHit, 0, len(payload.Data))
+	for _, item := range payload.Data {
+		snip := strings.TrimSpace(item.Description)
+		if snip == "" {
+			snip = strings.TrimSpace(item.Content)
+		}
+		hits = append(hits, discoverweb.SearchHit{
+			Title:   item.Title,
+			URL:     item.URL,
+			Snippet: snip,
+		})
+		if maxResults > 0 && len(hits) >= maxResults {
+			break
+		}
+	}
+	return hits, nil
+}
+
+// HNAlgoliaClient searches Hacker News stories/comments via the free Algolia API.
+type HNAlgoliaClient struct {
+	BaseURL string
+	Client  *http.Client
+}
+
+func (c HNAlgoliaClient) Name() string { return "hn_algolia" }
+
+func (c HNAlgoliaClient) Search(ctx context.Context, query string, maxResults int) ([]discoverweb.SearchHit, error) {
+	hc := c.Client
+	if hc == nil {
+		hc = &http.Client{Timeout: defaultHTTPTimeout}
+	}
+	if maxResults <= 0 {
+		maxResults = 10
+	}
+	base := strings.TrimRight(c.BaseURL, "/")
+	if base == "" {
+		base = "https://hn.algolia.com"
+	}
+	u := base + "/api/v1/search?query=" + url.QueryEscape(query) + "&hitsPerPage=" + strconv.Itoa(maxResults)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("hn_algolia request: %w", err)
+	}
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "hn_algolia", "search failed", err)
+	}
+	if resp == nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "hn_algolia", "nil response", nil)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			return
+		}
+	}()
+	if err := mapSearchHTTPStatus("hn_algolia", resp.StatusCode); err != nil {
+		return nil, err
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	if err != nil {
+		return nil, fmt.Errorf("hn_algolia read: %w", err)
+	}
+	var payload struct {
+		Hits []struct {
+			Title       string `json:"title"`
+			StoryTitle  string `json:"story_title"`
+			URL         string `json:"url"`
+			ObjectID    string `json:"objectID"`
+			CommentText string `json:"comment_text"`
+			StoryText   string `json:"story_text"`
+		} `json:"hits"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("hn_algolia decode: %w", err)
+	}
+	hits := make([]discoverweb.SearchHit, 0, len(payload.Hits))
+	for _, h := range payload.Hits {
+		title := strings.TrimSpace(h.Title)
+		if title == "" {
+			title = strings.TrimSpace(h.StoryTitle)
+		}
+		target := strings.TrimSpace(h.URL)
+		if target == "" && h.ObjectID != "" {
+			target = "https://news.ycombinator.com/item?id=" + h.ObjectID
+		}
+		snip := strings.TrimSpace(h.CommentText)
+		if snip == "" {
+			snip = strings.TrimSpace(h.StoryText)
+		}
+		hits = append(hits, discoverweb.SearchHit{
+			Title:   title,
+			URL:     target,
+			Snippet: snip,
+		})
+	}
+	return hits, nil
+}
+
+func mapSearchHTTPStatus(provider string, status int) error {
+	switch status {
+	case http.StatusOK:
+		return nil
+	case http.StatusTooManyRequests:
+		return domain.NewError(domain.ErrKindRateLimited, provider, "http 429", domain.ErrRateLimited)
+	case http.StatusForbidden, http.StatusUnauthorized:
+		return domain.NewError(domain.ErrKindRegionRefused, provider, fmt.Sprintf("http %d", status), domain.ErrRegionRefused)
+	default:
+		return domain.NewError(domain.ErrKindTransport, provider, fmt.Sprintf("http %d", status), nil)
+	}
+}
+
+var _ discoverweb.SearchProvider = (*Router)(nil)
+var _ discoverweb.SearchProvider = JinaSearchClient{}
+var _ discoverweb.SearchProvider = HNAlgoliaClient{}

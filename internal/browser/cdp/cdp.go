@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-rod/rod"
@@ -227,6 +228,100 @@ func (e *CDPEngine) RenderPDF(ctx context.Context, html string, scale float64) (
 		return nil, domain.NewError(domain.ErrKindTransport, "cdp.RenderPDF", "read PDF stream", err)
 	}
 	return data, nil
+}
+
+// PageCapture holds plain-CDP DOM HTML, plain text, and intercepted JSON XHR payloads.
+type PageCapture struct {
+	FinalURL    string
+	HTML        string
+	VisibleText string
+	XHRJSON     []string
+}
+
+// CaptureForm navigates to rawURL with plain CDP (no stealth plugins), waits
+// briefly for SPA hydration, and returns DOM HTML plus intercepted form-like
+// XHR/fetch JSON responses.
+func (e *CDPEngine) CaptureForm(ctx context.Context, rawURL string) (PageCapture, error) {
+	release, err := e.acquireTab(ctx)
+	if err != nil {
+		return PageCapture{}, err
+	}
+	defer release()
+
+	opCtx, cancel := context.WithTimeout(ctx, e.timeout)
+	defer cancel()
+
+	page, err := e.browser.Context(opCtx).Page(proto.TargetCreateTarget{URL: "about:blank"})
+	if err != nil {
+		return PageCapture{}, domain.NewError(domain.ErrKindTransport, "cdp.CaptureForm", "create page", err)
+	}
+	defer func() {
+		if cErr := page.Close(); cErr != nil {
+			_ = cErr
+		}
+	}()
+
+	var mu sync.Mutex
+	var xhrReqIDs []proto.NetworkRequestID
+	var xhrBodies []string
+
+	waitEvents := page.EachEvent(func(ev *proto.NetworkResponseReceived) {
+		if ev.Type != proto.NetworkResourceTypeXHR && ev.Type != proto.NetworkResourceTypeFetch {
+			return
+		}
+		ct := strings.ToLower(ev.Response.MIMEType)
+		if !strings.Contains(ct, "json") {
+			return
+		}
+		u := strings.ToLower(ev.Response.URL)
+		if strings.Contains(u, "question") || strings.Contains(u, "form") || strings.Contains(u, "application") || strings.Contains(u, "graphql") || strings.Contains(u, "apply") {
+			mu.Lock()
+			if len(xhrReqIDs) < 12 {
+				xhrReqIDs = append(xhrReqIDs, ev.RequestID)
+			}
+			mu.Unlock()
+		}
+	})
+	go waitEvents()
+
+	if err := page.Navigate(rawURL); err != nil {
+		return PageCapture{}, domain.NewError(domain.ErrKindTransport, "cdp.CaptureForm", "navigate", err)
+	}
+	if err := page.WaitLoad(); err != nil {
+		_ = err
+	}
+	if err := page.WaitStable(400 * time.Millisecond); err != nil {
+		_ = err
+	}
+
+	mu.Lock()
+	ids := append([]proto.NetworkRequestID(nil), xhrReqIDs...)
+	mu.Unlock()
+	for _, id := range ids {
+		bodyRes, bErr := (proto.NetworkGetResponseBody{RequestID: id}).Call(page)
+		if bErr == nil && strings.TrimSpace(bodyRes.Body) != "" && len(bodyRes.Body) <= 512*1024 {
+			xhrBodies = append(xhrBodies, bodyRes.Body)
+		}
+	}
+
+	htmlStr, err := page.HTML()
+	if err != nil {
+		return PageCapture{}, domain.NewError(domain.ErrKindTransport, "cdp.CaptureForm", "read DOM HTML", err)
+	}
+	finalURL := rawURL
+	if info, infoErr := page.Info(); infoErr == nil && info != nil && info.URL != "" {
+		finalURL = info.URL
+	}
+	visText := ""
+	if res, evalErr := page.Eval(`() => (document.body && document.body.innerText) ? document.body.innerText : ''`); evalErr == nil {
+		visText = res.Value.Str()
+	}
+	return PageCapture{
+		FinalURL:    finalURL,
+		HTML:        htmlStr,
+		VisibleText: visText,
+		XHRJSON:     xhrBodies,
+	}, nil
 }
 
 func (e *CDPEngine) Close() error {
