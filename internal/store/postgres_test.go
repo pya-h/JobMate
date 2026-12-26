@@ -296,3 +296,83 @@ func TestPostgresSourcesPacksAndLSHBands(t *testing.T) {
 		t.Fatalf("DeleteSource: %v", err)
 	}
 }
+
+func TestPostgresEvaluationsAndCompanyBrief(t *testing.T) {
+	dsn := os.Getenv("JOBMATE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("JOBMATE_TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	st, err := OpenPostgres(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	user, err := st.EnsureUser(ctx, "pg-eval-smoke")
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	job := domain.NormalizedJob{
+		CanonicalID: "eval-job-1",
+		Title:       "Go Engineer",
+		Company:     "Acme",
+		CompanySlug: "acme",
+		ApplyURL:    "https://boards.greenhouse.io/acme/jobs/901",
+		ATSType:     "greenhouse",
+		FirstSeenAt: now,
+		LastSeenAt:  now,
+	}
+	if err := st.UpsertJob(ctx, user.ID, job); err != nil {
+		t.Fatalf("UpsertJob: %v", err)
+	}
+	foundJob, ok, err := st.FindJobByIDOrURL(ctx, user.ID, job.ApplyURL)
+	if err != nil || !ok || foundJob.CanonicalID != job.CanonicalID {
+		t.Fatalf("FindJobByIDOrURL: ok=%v err=%v", ok, err)
+	}
+
+	ev := domain.EvaluationResult{
+		JobID:             job.CanonicalID,
+		Track:             domain.TrackPrimary,
+		HardFilterPassed:  false,
+		Disqualifiers:     []string{"disqualifier:us_citizens_only"},
+		EligibilityStatus: domain.EligibilityIneligible,
+		EligibilityNotes:  []string{"failed deterministic hard filter"},
+		ScoreTotal:        42.5,
+		AgencyFlag:        true,
+		EvaluatedAt:       now,
+		SelectionRunID:    "run-1",
+	}
+	if err := st.UpsertEvaluation(ctx, user.ID, ev); err != nil {
+		t.Fatalf("UpsertEvaluation: %v", err)
+	}
+	gotEv, ok, err := st.GetEvaluation(ctx, user.ID, ev.JobID)
+	if err != nil || !ok || gotEv.EligibilityStatus != domain.EligibilityIneligible || len(gotEv.Disqualifiers) != 1 {
+		t.Fatalf("GetEvaluation: ok=%v err=%v ev=%+v", ok, err, gotEv)
+	}
+	list, err := st.ListEvaluations(ctx, user.ID, 10)
+	if err != nil || len(list) == 0 {
+		t.Fatalf("ListEvaluations: len=%d err=%v", len(list), err)
+	}
+
+	brief := domain.CompanyIntelBrief{
+		CompanySlug:         "acme",
+		ResearchedAt:        now,
+		TTLExpiresAt:        now.Add(30 * 24 * time.Hour),
+		HiringModelEvidence: domain.HiringModelEOR,
+		EORPartnersSeen:     []string{"Deel"},
+	}
+	if err := st.UpsertCompanyBrief(ctx, user.ID, brief); err != nil {
+		t.Fatalf("UpsertCompanyBrief: %v", err)
+	}
+	gotBrief, ok, err := st.GetCompanyBrief(ctx, user.ID, "acme")
+	if err != nil || !ok || gotBrief.HiringModelEvidence != domain.HiringModelEOR {
+		t.Fatalf("GetCompanyBrief: ok=%v err=%v brief=%+v", ok, err, gotBrief)
+	}
+}
