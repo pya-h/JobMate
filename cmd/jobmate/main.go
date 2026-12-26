@@ -14,6 +14,11 @@ import (
 )
 
 func main() {
+	if err := config.LoadDotEnv(".env"); err != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+		os.Exit(1)
+	}
+
 	svc := app.NewService(app.Options{
 		WorkspacesRoot: config.DefaultWorkspacesRoot,
 		StoreFactory: func(ctx context.Context, databaseURL string, maxConns int32) (ports.Store, error) {
