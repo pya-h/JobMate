@@ -287,3 +287,52 @@ func FuzzExtractZipBytes(f *testing.F) {
 		_, _ = kb.ExtractZipBytes(data, dir, kb.UploadLimits{MaxFiles: 8, MaxFileBytes: 4096, MaxTotalBytes: 16384})
 	})
 }
+
+func TestSplitCSVRespectsDelimitersAndVoiceStripsComments(t *testing.T) {
+	root := t.TempDir()
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(kbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	proud := `## Proud projects
+### Stride
+- Repo: https://github.com/example/stride
+- Summary: Fast PHP backend framework built with modular routing and clean dependency injection.
+- Architecture: Requirements, Quickstart, CLI, What is implemented (1.0, PHP engine)
+- Stack: PHP
+`
+	learned := `# Learned Facts
+<!-- Strictly append-only. Unattended entries are tagged [UNCONFIRMED]. -->
+`
+	if err := os.WriteFile(filepath.Join(kbDir, "proud-projects.md"), []byte(proud), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, "learned-facts.md"), []byte(learned), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if len(res.Compiled.ProudProjects) != 1 {
+		t.Fatalf("expected 1 proud project, got %d", len(res.Compiled.ProudProjects))
+	}
+	arch := res.Compiled.ProudProjects[0].ArchitectureHighlights
+	wantArch := []string{"Requirements", "Quickstart", "CLI", "What is implemented (1.0, PHP engine)"}
+	if len(arch) != len(wantArch) {
+		t.Fatalf("architecture highlights = %#v, want %#v", arch, wantArch)
+	}
+	for i := range wantArch {
+		if arch[i] != wantArch[i] {
+			t.Fatalf("arch[%d] = %q, want %q", i, arch[i], wantArch[i])
+		}
+	}
+	for _, opener := range res.Compiled.VoiceProfile.CommonOpeners {
+		if opener == "--" || strings.Contains(opener, "unattended") || strings.Contains(opener, "strictly") {
+			t.Fatalf("HTML comment leaked into voice_profile.common_openers: %#v", res.Compiled.VoiceProfile.CommonOpeners)
+		}
+	}
+}

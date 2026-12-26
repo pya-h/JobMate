@@ -8,10 +8,12 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -336,17 +338,64 @@ func parseBulletLines(body string) []string {
 	return out
 }
 
+var htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+
 func splitCSVField(v string) []string {
 	if strings.TrimSpace(v) == "" {
 		return nil
 	}
-	parts := strings.Split(v, ",")
-	out := make([]string, 0, len(parts))
-	for _, p := range parts {
-		if s := strings.TrimSpace(p); s != "" {
+	var out []string
+	var cur strings.Builder
+	depth := 0
+	inQuote := false
+	escaped := false
+
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
 			out = append(out, s)
 		}
+		cur.Reset()
 	}
+
+	for _, r := range v {
+		if inQuote {
+			cur.WriteRune(r)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if r == '\\' {
+				escaped = true
+				continue
+			}
+			if r == '"' {
+				inQuote = false
+			}
+			continue
+		}
+		switch r {
+		case '"':
+			inQuote = true
+			cur.WriteRune(r)
+		case '(', '[', '{':
+			depth++
+			cur.WriteRune(r)
+		case ')', ']', '}':
+			if depth > 0 {
+				depth--
+			}
+			cur.WriteRune(r)
+		case ',':
+			if depth == 0 {
+				flush()
+				continue
+			}
+			cur.WriteRune(r)
+		default:
+			cur.WriteRune(r)
+		}
+	}
+	flush()
 	return out
 }
 
@@ -821,7 +870,8 @@ func extractVoiceProfile(samples []string) domain.VoiceProfile {
 	openers := make(map[string]int)
 
 	for _, s := range samples {
-		parts := strings.FieldsFunc(s, func(r rune) bool {
+		cleaned := stripVoiceNoise(s)
+		parts := strings.FieldsFunc(cleaned, func(r rune) bool {
 			return r == '.' || r == '!' || r == '?'
 		})
 		for _, p := range parts {
@@ -831,8 +881,8 @@ func extractVoiceProfile(samples []string) domain.VoiceProfile {
 			}
 			sentenceLens = append(sentenceLens, float64(len(words)))
 			wordsTotal += len(words)
-			opener := strings.ToLower(strings.Trim(words[0], "\"'()"))
-			if opener != "" {
+			opener := strings.ToLower(strings.Trim(words[0], "\"'`()[]{},:;—–- \t"))
+			if containsLetter(opener) {
 				openers[opener]++
 			}
 			for _, w := range words {
@@ -887,4 +937,36 @@ func extractVoiceProfile(samples []string) domain.VoiceProfile {
 		ContractionRate: math.Round(rate*10000) / 10000,
 		CommonOpeners:   top,
 	}
+}
+
+func stripVoiceNoise(s string) string {
+	s = htmlCommentRe.ReplaceAllString(s, " ")
+	lines := strings.Split(s, "\n")
+	out := make([]string, 0, len(lines))
+	for _, raw := range lines {
+		line := strings.TrimSpace(raw)
+		for strings.HasPrefix(line, "#") {
+			line = strings.TrimLeft(line, "#")
+		}
+		line = strings.TrimSpace(line)
+		for _, prefix := range []string{"- ", "* ", "> "} {
+			if strings.HasPrefix(line, prefix) {
+				line = strings.TrimSpace(line[len(prefix):])
+				break
+			}
+		}
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return strings.Join(out, "\n")
+}
+
+func containsLetter(s string) bool {
+	for _, r := range s {
+		if unicode.IsLetter(r) {
+			return true
+		}
+	}
+	return false
 }

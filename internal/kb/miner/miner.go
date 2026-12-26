@@ -375,7 +375,7 @@ func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, author string,
 			continue
 		}
 		tags := matchProblemSignals(c.Commit.Message)
-		if len(tags) == 0 || isTrivialCommitMessage(c.Commit.Message) {
+		if len(tags) == 0 || isTrivialCommitMessage(c.Commit.Message, tags) {
 			skipped++
 			continue
 		}
@@ -522,43 +522,127 @@ func (m *Miner) getJSON(ctx context.Context, rawURL, etag, ghToken, glToken stri
 }
 
 var (
+	ticketPrefixRe        = regexp.MustCompile(`^(?:\[[A-Za-z][A-Za-z0-9]*-\d+\]|[A-Za-z][A-Za-z0-9]*-\d+:?)\s+`)
+	bracketHeaderRe       = regexp.MustCompile(`(?i)^\[([A-Za-z][A-Za-z0-9_-]*)(?:\s*[:/]\s*([^\]]+))?\]\s*(?:\[([^\]]+)\]\s*)?(.*)$`)
+	conventionalHeaderRe  = regexp.MustCompile(`(?i)^([a-z][a-z0-9_-]*)(?:\(([^)]+)\)|/([a-z0-9_./-]+))?!?:\s*(.*)$`)
+	bracketScopePrefixRe  = regexp.MustCompile(`^([A-Za-z0-9_./-]+):\s+(.*)$`)
+	imperativeFixVerbRe   = regexp.MustCompile(`(?i)^(?:\[[^\]]+\]\s*)?(?:fix(?:ed|es)?|bugfix|hotfix|patch(?:ed)?|resolve[ds]?)\s+\S+`)
+	alwaysSkipCommitMsgRe = regexp.MustCompile(`(?i)\b(?:merge pull request|merge branch|dependabot|renovate)\b|^revert\s+"`)
+	trivialMsgRe          = regexp.MustCompile(`(?i)\b(?:typos?|spelling|whitespace|gofmt|prettier|eslint|clippy|php-cs-fixer|lint fix|fix lint|linting|format code|formatting|indentation|trailing space|unused import|import order|bump |version bump|update readme|changelog|wip)\b`)
+
 	problemSignalPatterns = []struct {
 		tag string
 		re  *regexp.Regexp
 	}{
-		{"fix", regexp.MustCompile(`(?i)\b(?:fix(?:\([^)]+\))?:|\[fix\]|bug:)\b`)},
-		{"fix", regexp.MustCompile(`(?i)\[fix\]`)},
-		{"perf", regexp.MustCompile(`(?i)\bperf(?:\([^)]+\))?:`)},
-		{"race", regexp.MustCompile(`(?i)\brace\b`)},
-		{"deadlock", regexp.MustCompile(`(?i)\bdeadlock\b`)},
-		{"leak", regexp.MustCompile(`(?i)\bleak\b`)},
-		{"timeout", regexp.MustCompile(`(?i)\btimeout\b`)},
-		{"crash", regexp.MustCompile(`(?i)\bcrash\b|\bpanic\b`)},
+		{"race", regexp.MustCompile(`(?i)\brace(?:\s+condition)?\b|\bdata\s+race\b`)},
+		{"deadlock", regexp.MustCompile(`(?i)\bdeadlock\b|\blivelock\b`)},
+		{"leak", regexp.MustCompile(`(?i)\bleak(?:s|ing)?\b`)},
+		{"timeout", regexp.MustCompile(`(?i)\btimeout(?:s)?\b|\bstarvation\b`)},
+		{"crash", regexp.MustCompile(`(?i)\bcrash(?:es|ing)?\b|\bpanic(?:s|king)?\b|\bsegfault\b|\bnil\s+pointer\b|\bnull\s+pointer\b`)},
 		{"regression", regexp.MustCompile(`(?i)\bregression\b`)},
-		{"optimize", regexp.MustCompile(`(?i)\boptimi[sz]e\b`)},
-		{"oom", regexp.MustCompile(`(?i)\boom\b|out of memory`)},
-		{"bottleneck", regexp.MustCompile(`(?i)\bbottleneck\b`)},
+		{"optimize", regexp.MustCompile(`(?i)\boptimi[sz](?:e|ed|ing|ation)\b|\bn\+1\b`)},
+		{"oom", regexp.MustCompile(`(?i)\boom\b|out[- ]of[- ]memory`)},
+		{"bottleneck", regexp.MustCompile(`(?i)\bbottleneck\b|\bcontention\b|\bbackpressure\b`)},
+		{"corruption", regexp.MustCompile(`(?i)\bdata\s+corruption\b|\bcorrupt(?:ed|ion)\b`)},
+		{"security", regexp.MustCompile(`(?i)\b(?:xss|csrf|ssrf|sqli|sql\s+injection|path\s+traversal|zip[- ]slip|auth\s+bypass|privilege\s+escalation|cve-\d{4}-\d+)\b`)},
 	}
 
-	trivialMsgRe = regexp.MustCompile(`(?i)\b(?:typo|spelling|whitespace|gofmt|prettier|lint fix|format code|formatting|bump |dependabot|renovate|merge pull request|merge branch|update readme|docs?:)\b`)
-	impactRe     = regexp.MustCompile(`(?i)(\b\d+(?:\.\d+)?%\s*(?:faster|less|lower|reduction|decrease|improvement)|\breduced\b[^.\n]{0,60}|\b\d+(?:\.\d+)?x\s+faster|\b\d+ms\s*->\s*\d+ms)`)
-	rootCauseRe  = regexp.MustCompile(`(?im)^(?:root\s+cause|cause|why):\s*(.+)$`)
+	impactRe    = regexp.MustCompile(`(?i)(\b\d+(?:\.\d+)?%\s*(?:faster|less|lower|reduction|decrease|improvement)|\breduced\b[^.\n]{0,60}|\b\d+(?:\.\d+)?x\s+faster|\b\d+ms\s*->\s*\d+ms)`)
+	rootCauseRe = regexp.MustCompile(`(?im)^(?:root\s+cause|cause|why):\s*(.+)$`)
 )
 
+func parseCommitHeader(subject string) (kind, scope, rest string) {
+	s := strings.TrimSpace(subject)
+	for {
+		stripped := ticketPrefixRe.ReplaceAllString(s, "")
+		if stripped == s {
+			break
+		}
+		s = strings.TrimSpace(stripped)
+	}
+
+	if m := bracketHeaderRe.FindStringSubmatch(s); len(m) == 5 {
+		kind = strings.ToLower(strings.TrimSpace(m[1]))
+		scope = strings.TrimSpace(m[2])
+		secondScope := strings.TrimSpace(m[3])
+		rest = strings.TrimSpace(m[4])
+		if scope == "" && secondScope != "" {
+			scope = secondScope
+		}
+		if scope == "" {
+			if sm := bracketScopePrefixRe.FindStringSubmatch(rest); len(sm) == 3 {
+				scope = strings.TrimSpace(sm[1])
+				rest = strings.TrimSpace(sm[2])
+			}
+		}
+		return kind, scope, rest
+	}
+
+	if m := conventionalHeaderRe.FindStringSubmatch(s); len(m) == 5 {
+		kind = strings.ToLower(strings.TrimSpace(m[1]))
+		scope = strings.TrimSpace(m[2])
+		if scope == "" {
+			scope = strings.TrimSpace(m[3])
+		}
+		rest = strings.TrimSpace(m[4])
+		return kind, scope, rest
+	}
+
+	return "", "", s
+}
+
 func matchProblemSignals(msg string) []string {
+	subject, _, _ := strings.Cut(strings.TrimSpace(msg), "\n")
+	kind, _, _ := parseCommitHeader(subject)
+
 	seen := make(map[string]bool)
 	out := make([]string, 0)
+	add := func(tag string) {
+		if !seen[tag] {
+			seen[tag] = true
+			out = append(out, tag)
+		}
+	}
+
+	switch kind {
+	case "fix", "bugfix", "hotfix", "bug":
+		add("fix")
+	case "perf", "performance":
+		add("perf")
+	case "sec", "security":
+		add("security")
+	}
+	if imperativeFixVerbRe.MatchString(subject) {
+		add("fix")
+	}
+
 	for _, p := range problemSignalPatterns {
-		if p.re.MatchString(msg) && !seen[p.tag] {
-			seen[p.tag] = true
-			out = append(out, p.tag)
+		if p.re.MatchString(msg) {
+			add(p.tag)
 		}
 	}
 	return out
 }
 
-func isTrivialCommitMessage(msg string) bool {
+func isTrivialCommitMessage(msg string, tags []string) bool {
 	firstLine, _, _ := strings.Cut(strings.TrimSpace(msg), "\n")
+	if alwaysSkipCommitMsgRe.MatchString(firstLine) {
+		return true
+	}
+	if hasCriticalTag(tags) {
+		return false
+	}
+	kind, scope, _ := parseCommitHeader(firstLine)
+	switch kind {
+	case "docs", "style", "chore", "build", "ci":
+		return true
+	}
+	switch strings.ToLower(scope) {
+	case "docs", "doc", "readme", "style", "fmt", "format", "lint", "deps", "dependencies":
+		if trivialMsgRe.MatchString(firstLine) || kind == "fix" || kind == "bugfix" {
+			return true
+		}
+	}
 	return trivialMsgRe.MatchString(firstLine)
 }
 
@@ -610,7 +694,7 @@ func isTrivialDiff(detail ghCommitDetail, tags []string) bool {
 func hasCriticalTag(tags []string) bool {
 	for _, t := range tags {
 		switch t {
-		case "race", "deadlock", "leak", "crash", "oom":
+		case "race", "deadlock", "leak", "crash", "oom", "security", "corruption":
 			return true
 		}
 	}
@@ -718,17 +802,18 @@ func buildSolvedProblem(repo ghRepo, detail ghCommitDetail, tags []string) domai
 		fileSummary = fmt.Sprintf("%s (+%d more)", strings.Join(codeFiles[:4], ", "), len(codeFiles)-4)
 	}
 
+	_, scope, _ := parseCommitHeader(subject)
 	symptom := subject
 	rootCause := fmt.Sprintf("Identified in %s (see commit %s)", fileSummary, shortSHA)
+	if scope != "" {
+		rootCause = fmt.Sprintf("Identified in %s (%s; see commit %s)", scope, fileSummary, shortSHA)
+	}
 	if m := rootCauseRe.FindStringSubmatch(body); len(m) == 2 {
 		rootCause = strings.TrimSpace(m[1])
 	}
 	solution := fmt.Sprintf("Changed %d files (+%d/-%d lines): %s", len(codeFiles), detail.Stats.Additions, detail.Stats.Deletions, fileSummary)
 	if body != "" {
-		firstBody := strings.Join(strings.Fields(body), " ")
-		if len(firstBody) > 220 {
-			firstBody = firstBody[:220]
-		}
+		firstBody := truncateClean(strings.Join(strings.Fields(body), " "), 220)
 		solution = firstBody + " | " + solution
 	}
 	impact := ""
@@ -847,11 +932,26 @@ func firstReadmeParagraph(readme string) string {
 		}
 		lines = append(lines, t)
 	}
-	out := strings.Join(lines, " ")
-	if len(out) > 220 {
-		out = out[:220]
+	return truncateClean(strings.Join(lines, " "), 220)
+}
+
+func truncateClean(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
 	}
-	return out
+	limit := maxRunes
+	if limit > 3 {
+		limit -= 3
+	}
+	cut := limit
+	for i := limit; i > 0; i-- {
+		if runes[i] == ' ' || runes[i] == '\t' {
+			cut = i
+			break
+		}
+	}
+	return strings.TrimRight(string(runes[:cut]), " ,;:-") + "..."
 }
 
 func extractReadmeHeadings(readme string, limit int) []string {
