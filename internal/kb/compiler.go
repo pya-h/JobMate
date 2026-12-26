@@ -1,0 +1,791 @@
+package kb
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io/fs"
+	"math"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pya-h/JobMate/internal/compute"
+	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/ports"
+)
+
+const CompiledSchemaVersion uint32 = 1
+
+type AnswerBankItem struct {
+	ID         string            `json:"id"`
+	Question   string            `json:"question"`
+	Answer     string            `json:"answer"`
+	Provenance domain.Provenance `json:"provenance"`
+}
+
+type CompileResult struct {
+	Compiled        domain.CompiledKB
+	AnswerBank      []AnswerBankItem
+	Preferences     []string
+	FilesScanned    int
+	FilesRehashed   int
+	ChunksTotal     int
+	ChunksReused    int
+	ChunksReparsed  int
+	WarmLoad        bool
+	DurationMs      int64
+	CompiledKBPath  string
+	UnchangedHashes bool
+}
+
+// Compile incrementally hashes kbDir (.md/.html, skipping kb/imports/),
+// reuses unchanged chunks from previous compiled_kb.json, extracts VoiceProfile
+// and AnswerBank entries, and writes state/compiled_kb.json atomically.
+func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkParser) (CompileResult, error) {
+	start := time.Now()
+	if parser == nil {
+		parser = compute.NewKBChunkParser()
+	}
+	compiledPath := filepath.Join(stateDir, "compiled_kb.json")
+	prev, hasPrev := loadCompiledIfPresent(compiledPath)
+
+	rawFiles, fileHashes, err := walkKBFiles(kbDir)
+	if err != nil {
+		return CompileResult{}, err
+	}
+
+	// Fast warm path: when every file path and BLAKE3 hash matches compiled_kb.json,
+	// skip chunking and parsing entirely for sub-100ms startup.
+	if hasPrev && prev.SchemaVersion == CompiledSchemaVersion && mapsEqual(prev.SourceHashes, fileHashes) {
+		chunksTotal := len(prev.ChunkHashes)
+		return CompileResult{
+			Compiled:        prev,
+			FilesScanned:    len(rawFiles),
+			FilesRehashed:   0,
+			ChunksTotal:     chunksTotal,
+			ChunksReused:    chunksTotal,
+			ChunksReparsed:  0,
+			WarmLoad:        true,
+			UnchangedHashes: true,
+			DurationMs:      time.Since(start).Milliseconds(),
+			CompiledKBPath:  compiledPath,
+		}, nil
+	}
+
+	changedFiles := 0
+	for _, f := range rawFiles {
+		if !hasPrev || prev.SourceHashes[f.RelPath] != fileHashes[f.RelPath] {
+			changedFiles++
+		}
+	}
+
+	chunks, err := parser.ParseKBFiles(ctx, rawFiles)
+	if err != nil {
+		return CompileResult{}, fmt.Errorf("parse kb chunks: %w", err)
+	}
+
+	chunkHashes := make(map[string]string, len(chunks))
+	reused := 0
+	reparsed := 0
+	for _, ch := range chunks {
+		chunkHashes[ch.ChunkID] = ch.HashHex
+		if hasPrev && prev.ChunkHashes[ch.ChunkID] == ch.HashHex {
+			reused++
+		} else {
+			reparsed++
+		}
+	}
+
+	compiled := domain.CompiledKB{
+		SchemaVersion: CompiledSchemaVersion,
+		CompiledAt:    time.Now().UTC(),
+		SourceHashes:  fileHashes,
+		ChunkHashes:   chunkHashes,
+	}
+	answerBank := make([]AnswerBankItem, 0)
+	preferences := make([]string, 0)
+	voiceSamples := make([]string, 0)
+
+	for _, ch := range chunks {
+		prov := domain.Provenance{File: ch.RelPath, LineStart: ch.LineStart, LineEnd: ch.LineEnd}
+		body := string(ch.Body)
+		heading := strings.ToLower(strings.TrimSpace(ch.Heading))
+
+		switch heading {
+		case "identity":
+			parseIdentity(&compiled.Identity, body)
+		case "links":
+			parseLinks(&compiled.Identity.Links, body)
+		case "skills":
+			compiled.Skills = append(compiled.Skills, parseSkills(body)...)
+		case "experience":
+			exps, stories := parseExperience(body, prov)
+			compiled.Experiences = append(compiled.Experiences, exps...)
+			compiled.STARStories = append(compiled.STARStories, stories...)
+		case "projects":
+			compiled.Projects = append(compiled.Projects, parseProjects(body, prov)...)
+		case "proud projects":
+			pp := parseProudProjects(body, prov)
+			compiled.ProudProjects = append(compiled.ProudProjects, pp...)
+			for _, item := range pp {
+				voiceSamples = append(voiceSamples, item.Summary)
+			}
+		case "complex problems":
+			sp := parseSolvedProblems(body, prov)
+			compiled.SolvedProblems = append(compiled.SolvedProblems, sp...)
+			for _, item := range sp {
+				voiceSamples = append(voiceSamples, item.SolutionAndTradeoffs)
+			}
+		case "education":
+			compiled.Education = append(compiled.Education, parseEducation(body)...)
+		case "never claim", "never claims":
+			compiled.NeverClaims = append(compiled.NeverClaims, parseNeverClaims(body)...)
+		case "writing rules":
+			parseWritingRules(&compiled.WritingRules, body)
+		case "preferences":
+			preferences = append(preferences, parseBulletLines(body)...)
+		case "answer bank":
+			items := parseAnswerBank(body, prov)
+			answerBank = append(answerBank, items...)
+			for _, item := range items {
+				voiceSamples = append(voiceSamples, item.Answer)
+			}
+		case "stories", "star stories":
+			compiled.STARStories = append(compiled.STARStories, parseSTARStories(body, prov)...)
+		default:
+			if stories := parseSTARStories(body, prov); len(stories) > 0 {
+				compiled.STARStories = append(compiled.STARStories, stories...)
+			}
+			if trimmed := strings.TrimSpace(body); len(trimmed) > 40 {
+				voiceSamples = append(voiceSamples, trimmed)
+			}
+		}
+	}
+
+	compiled.VoiceProfile = extractVoiceProfile(voiceSamples)
+	if err := writeJSONAtomic(compiledPath, compiled); err != nil {
+		return CompileResult{}, err
+	}
+
+	return CompileResult{
+		Compiled:       compiled,
+		AnswerBank:     answerBank,
+		Preferences:    preferences,
+		FilesScanned:   len(rawFiles),
+		FilesRehashed:  changedFiles,
+		ChunksTotal:    len(chunks),
+		ChunksReused:   reused,
+		ChunksReparsed: reparsed,
+		WarmLoad:       false,
+		DurationMs:     time.Since(start).Milliseconds(),
+		CompiledKBPath: compiledPath,
+	}, nil
+}
+
+func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
+	files := make([]ports.RawKBFile, 0)
+	hashes := make(map[string]string)
+
+	if _, err := os.Stat(kbDir); err != nil {
+		if os.IsNotExist(err) {
+			return files, hashes, nil
+		}
+		return nil, nil, fmt.Errorf("stat kb dir %s: %w", kbDir, err)
+	}
+
+	err := filepath.WalkDir(kbDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(kbDir, path)
+		if err != nil {
+			return fmt.Errorf("rel path: %w", err)
+		}
+		if d.IsDir() {
+			if rel == "imports" || strings.HasPrefix(d.Name(), ".") && rel != "." {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if strings.HasPrefix(d.Name(), ".") {
+			return nil
+		}
+		lower := strings.ToLower(d.Name())
+		if !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") {
+			return nil
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return fmt.Errorf("read kb file %s: %w", rel, err)
+		}
+		relSlash := filepath.ToSlash(rel)
+		hashes[relSlash] = compute.HashBLAKE3Hex(data)
+		files = append(files, ports.RawKBFile{
+			RelPath: relSlash,
+			Content: data,
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("walk kb dir: %w", err)
+	}
+	sort.Slice(files, func(i, j int) bool {
+		return files[i].RelPath < files[j].RelPath
+	})
+	return files, hashes, nil
+}
+
+func loadCompiledIfPresent(path string) (domain.CompiledKB, bool) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return domain.CompiledKB{}, false
+	}
+	var c domain.CompiledKB
+	if err := json.Unmarshal(data, &c); err != nil {
+		return domain.CompiledKB{}, false
+	}
+	return c, true
+}
+
+func writeJSONAtomic(path string, v any) (retErr error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(path), err)
+	}
+	data, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return fmt.Errorf("marshal %s: %w", path, err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".compiled-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	success := false
+	defer func() {
+		if !success {
+			if rmErr := os.Remove(tmpName); rmErr != nil && !os.IsNotExist(rmErr) && retErr == nil {
+				retErr = fmt.Errorf("cleanup temp file: %w", rmErr)
+			}
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			return fmt.Errorf("write temp file: %w (close: %w)", err, cErr)
+		}
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			return fmt.Errorf("fsync temp file: %w (close: %w)", err, cErr)
+		}
+		return fmt.Errorf("fsync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return fmt.Errorf("rename %s: %w", path, err)
+	}
+	success = true
+	return nil
+}
+
+func mapsEqual(a, b map[string]string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		if bv, ok := b[k]; !ok || bv != v {
+			return false
+		}
+	}
+	return true
+}
+
+func parseKVLines(body string) map[string]string {
+	out := make(map[string]string)
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
+		k, v, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(strings.Trim(k, "*_")))
+		val := strings.TrimSpace(v)
+		if key != "" && val != "" {
+			out[key] = val
+		}
+	}
+	return out
+}
+
+func parseBulletLines(body string) []string {
+	out := make([]string, 0)
+	for _, line := range strings.Split(body, "\n") {
+		t := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(t, "- "):
+			out = append(out, strings.TrimSpace(t[2:]))
+		case strings.HasPrefix(t, "* "):
+			out = append(out, strings.TrimSpace(t[2:]))
+		}
+	}
+	return out
+}
+
+func splitCSVField(v string) []string {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	parts := strings.Split(v, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if s := strings.TrimSpace(p); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func parseIdentity(id *domain.Identity, body string) {
+	kv := parseKVLines(body)
+	setIfPresent := func(dst *string, keys ...string) {
+		for _, k := range keys {
+			if v, ok := kv[k]; ok {
+				*dst = v
+				return
+			}
+		}
+	}
+	setIfPresent(&id.FullName, "full name", "name")
+	setIfPresent(&id.DisplayName, "display name")
+	setIfPresent(&id.Email, "email")
+	setIfPresent(&id.Phone, "phone")
+	setIfPresent(&id.ResidenceCountry, "residence country", "country", "location")
+	setIfPresent(&id.Timezone, "timezone")
+	setIfPresent(&id.RelocationWillingness, "relocation", "relocation willingness")
+	setIfPresent(&id.NoticePeriod, "notice period", "notice")
+	if v, ok := kv["citizenship"]; ok {
+		id.CitizenshipCountries = splitCSVField(v)
+	}
+	if v, ok := kv["work authorization"]; ok {
+		id.WorkAuthorizationFacts = splitCSVField(v)
+	}
+	if v, ok := kv["languages"]; ok {
+		for _, part := range splitCSVField(v) {
+			name, level, hasLevel := strings.Cut(part, "(")
+			level = strings.TrimSuffix(strings.TrimSpace(level), ")")
+			if !hasLevel {
+				level = "unspecified"
+			}
+			id.Languages = append(id.Languages, domain.LanguageSkill{
+				Name:  strings.TrimSpace(name),
+				Level: level,
+			})
+		}
+	}
+}
+
+func parseLinks(links *domain.IdentityLinks, body string) {
+	kv := parseKVLines(body)
+	for k, v := range kv {
+		switch k {
+		case "github":
+			links.GitHub = v
+		case "linkedin":
+			links.LinkedIn = v
+		case "portfolio":
+			links.Portfolio = v
+		case "website":
+			links.Website = v
+		case "x", "twitter":
+			links.X = v
+		default:
+			links.Custom = append(links.Custom, v)
+		}
+	}
+}
+
+func parseSkills(body string) []domain.SkillEntry {
+	out := make([]domain.SkillEntry, 0)
+	for _, line := range parseBulletLines(body) {
+		parts := strings.Split(line, "|")
+		name := strings.TrimSpace(parts[0])
+		if name == "" {
+			continue
+		}
+		entry := domain.SkillEntry{
+			CanonicalName: name,
+			Maturity:      domain.SkillProject,
+		}
+		if len(parts) > 1 {
+			switch strings.ToLower(strings.TrimSpace(parts[1])) {
+			case "production":
+				entry.Maturity = domain.SkillProduction
+			case "project":
+				entry.Maturity = domain.SkillProject
+			case "exposure":
+				entry.Maturity = domain.SkillExposure
+			case "absent":
+				entry.Maturity = domain.SkillAbsent
+			}
+		}
+		if len(parts) > 2 {
+			if y, err := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64); err == nil {
+				entry.YearsEstimate = y
+			}
+		}
+		if len(parts) > 3 {
+			if yr, err := strconv.Atoi(strings.TrimSpace(parts[3])); err == nil {
+				entry.LastUsedYear = yr
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
+}
+
+func splitSubsections(body string) []struct{ title, content string } {
+	var sections []struct{ title, content string }
+	var currTitle string
+	var buf []string
+	flush := func() {
+		if currTitle == "" && len(buf) == 0 {
+			return
+		}
+		sections = append(sections, struct{ title, content string }{
+			title:   currTitle,
+			content: strings.TrimSpace(strings.Join(buf, "\n")),
+		})
+	}
+	for _, line := range strings.Split(body, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "### ") {
+			flush()
+			currTitle = strings.TrimSpace(trimmed[4:])
+			buf = buf[:0]
+			continue
+		}
+		buf = append(buf, line)
+	}
+	flush()
+	return sections
+}
+
+func parseExperience(body string, prov domain.Provenance) ([]domain.Experience, []domain.STARStory) {
+	exps := make([]domain.Experience, 0)
+	stories := make([]domain.STARStory, 0)
+	for i, sec := range splitSubsections(body) {
+		if sec.title == "" {
+			continue
+		}
+		role, rest, _ := strings.Cut(sec.title, "@")
+		company := strings.TrimSpace(rest)
+		dates := ""
+		if idx := strings.LastIndex(company, "("); idx >= 0 && strings.HasSuffix(company, ")") {
+			dates = strings.TrimSuffix(company[idx+1:], ")")
+			company = strings.TrimSpace(company[:idx])
+		}
+		startDate, endDate, _ := strings.Cut(dates, "–")
+		if endDate == "" {
+			startDate, endDate, _ = strings.Cut(dates, "-")
+		}
+		bullets := make([]domain.BulletFact, 0)
+		for j, text := range parseBulletLines(sec.content) {
+			bullets = append(bullets, domain.BulletFact{
+				ID:              fmt.Sprintf("exp-%d-b-%d", i+1, j+1),
+				Text:            text,
+				Confidentiality: domain.ConfidentialityPublic,
+				Provenance:      prov,
+			})
+		}
+		exps = append(exps, domain.Experience{
+			ID:        fmt.Sprintf("exp-%d", i+1),
+			RoleTitle: strings.TrimSpace(role),
+			Company:   company,
+			StartDate: strings.TrimSpace(startDate),
+			EndDate:   strings.TrimSpace(endDate),
+			Bullets:   bullets,
+		})
+		if st := parseSTARBlock(sec.title, sec.content, prov, i+1); st != nil {
+			stories = append(stories, *st)
+		}
+	}
+	return exps, stories
+}
+
+func parseProjects(body string, prov domain.Provenance) []domain.Project {
+	out := make([]domain.Project, 0)
+	for i, sec := range splitSubsections(body) {
+		if sec.title == "" {
+			continue
+		}
+		kv := parseKVLines(sec.content)
+		bullets := make([]domain.BulletFact, 0)
+		for j, text := range parseBulletLines(sec.content) {
+			lower := strings.ToLower(text)
+			if strings.HasPrefix(lower, "repo:") || strings.HasPrefix(lower, "live:") || strings.HasPrefix(lower, "stack:") {
+				continue
+			}
+			bullets = append(bullets, domain.BulletFact{
+				ID:              fmt.Sprintf("proj-%d-b-%d", i+1, j+1),
+				Text:            text,
+				Confidentiality: domain.ConfidentialityPublic,
+				Provenance:      prov,
+			})
+		}
+		out = append(out, domain.Project{
+			ID:      fmt.Sprintf("proj-%d", i+1),
+			Name:    sec.title,
+			RepoURL: kv["repo"],
+			LiveURL: kv["live"],
+			Stack:   splitCSVField(kv["stack"]),
+			Bullets: bullets,
+		})
+	}
+	return out
+}
+
+func parseProudProjects(body string, prov domain.Provenance) []domain.ProudProject {
+	out := make([]domain.ProudProject, 0)
+	for _, sec := range splitSubsections(body) {
+		if sec.title == "" {
+			continue
+		}
+		kv := parseKVLines(sec.content)
+		status := domain.ItemConfirmed
+		if strings.Contains(strings.ToUpper(sec.content), "[AUTO-MINED") {
+			status = domain.ItemAutoMined
+		}
+		summary := kv["summary"]
+		if summary == "" {
+			summary = sec.content
+		}
+		out = append(out, domain.ProudProject{
+			ID:                     fmt.Sprintf("pp-%s", compute.HashBLAKE3Hex([]byte(sec.title))[:8]),
+			Title:                  sec.title,
+			RepoURL:                kv["repo"],
+			LiveURL:                kv["live"],
+			Summary:                summary,
+			Stack:                  splitCSVField(kv["stack"]),
+			ArchitectureHighlights: splitCSVField(kv["architecture"]),
+			ImpactMetrics:          splitCSVField(kv["impact"]),
+			Status:                 status,
+			Provenance:             prov,
+		})
+	}
+	return out
+}
+
+func parseSolvedProblems(body string, prov domain.Provenance) []domain.SolvedProblem {
+	out := make([]domain.SolvedProblem, 0)
+	for _, sec := range splitSubsections(body) {
+		if sec.title == "" {
+			continue
+		}
+		kv := parseKVLines(sec.content)
+		status := domain.ItemConfirmed
+		if strings.Contains(strings.ToUpper(sec.content), "[AUTO-MINED") {
+			status = domain.ItemAutoMined
+		}
+		out = append(out, domain.SolvedProblem{
+			ID:                   fmt.Sprintf("sp-%s", compute.HashBLAKE3Hex([]byte(sec.title))[:8]),
+			Title:                sec.title,
+			ProjectRef:           kv["project"],
+			CommitSHA:            kv["commit"],
+			CommitURL:            kv["commit url"],
+			Symptom:              kv["symptom"],
+			RootCause:            kv["root cause"],
+			SolutionAndTradeoffs: kv["solution"],
+			Impact:               kv["impact"],
+			Tags:                 splitCSVField(kv["tags"]),
+			Status:               status,
+			Provenance:           prov,
+		})
+	}
+	return out
+}
+
+func parseEducation(body string) []domain.Education {
+	out := make([]domain.Education, 0)
+	for _, sec := range splitSubsections(body) {
+		if sec.title != "" {
+			deg, inst, _ := strings.Cut(sec.title, "@")
+			out = append(out, domain.Education{
+				Degree:      strings.TrimSpace(deg),
+				Institution: strings.TrimSpace(inst),
+				Notes:       sec.content,
+			})
+		}
+	}
+	if len(out) == 0 {
+		for _, line := range parseBulletLines(body) {
+			deg, inst, _ := strings.Cut(line, "@")
+			out = append(out, domain.Education{
+				Degree:      strings.TrimSpace(deg),
+				Institution: strings.TrimSpace(inst),
+			})
+		}
+	}
+	return out
+}
+
+func parseNeverClaims(body string) []domain.NeverClaim {
+	out := make([]domain.NeverClaim, 0)
+	for i, line := range parseBulletLines(body) {
+		pattern, reason, _ := strings.Cut(line, "|")
+		sev := "hard"
+		if strings.Contains(strings.ToLower(reason), "[warn]") {
+			sev = "warn"
+		}
+		out = append(out, domain.NeverClaim{
+			ID:               fmt.Sprintf("nc-%d", i+1),
+			PatternOrConcept: strings.TrimSpace(pattern),
+			Reason:           strings.TrimSpace(reason),
+			Severity:         sev,
+		})
+	}
+	return out
+}
+
+func parseWritingRules(rules *domain.WritingRules, body string) {
+	kv := parseKVLines(body)
+	if v, ok := kv["banned"]; ok {
+		rules.BannedPhrases = append(rules.BannedPhrases, splitCSVField(v)...)
+	}
+	if v, ok := kv["voice"]; ok {
+		rules.VoiceNotes = v
+	}
+	if v, ok := kv["formatting"]; ok {
+		rules.FormattingOverrides = v
+	}
+	for _, line := range parseBulletLines(body) {
+		lower := strings.ToLower(line)
+		if strings.HasPrefix(lower, "banned:") || strings.HasPrefix(lower, "voice:") || strings.HasPrefix(lower, "formatting:") {
+			continue
+		}
+		rules.BannedPhrases = append(rules.BannedPhrases, line)
+	}
+}
+
+func parseAnswerBank(body string, prov domain.Provenance) []AnswerBankItem {
+	out := make([]AnswerBankItem, 0)
+	for _, sec := range splitSubsections(body) {
+		if sec.title == "" || sec.content == "" {
+			continue
+		}
+		out = append(out, AnswerBankItem{
+			ID:         fmt.Sprintf("ab-%s", compute.HashBLAKE3Hex([]byte(sec.title))[:10]),
+			Question:   sec.title,
+			Answer:     sec.content,
+			Provenance: prov,
+		})
+	}
+	return out
+}
+
+func parseSTARStories(body string, prov domain.Provenance) []domain.STARStory {
+	out := make([]domain.STARStory, 0)
+	for i, sec := range splitSubsections(body) {
+		if st := parseSTARBlock(sec.title, sec.content, prov, i+1); st != nil {
+			out = append(out, *st)
+		}
+	}
+	return out
+}
+
+func parseSTARBlock(title, body string, prov domain.Provenance, seq int) *domain.STARStory {
+	kv := parseKVLines(body)
+	if kv["situation"] == "" && kv["action"] == "" && kv["result"] == "" {
+		return nil
+	}
+	return &domain.STARStory{
+		ID:         fmt.Sprintf("star-%d-%s", seq, compute.HashBLAKE3Hex([]byte(title))[:6]),
+		Title:      title,
+		Situation:  kv["situation"],
+		Task:       kv["task"],
+		Action:     kv["action"],
+		Result:     kv["result"],
+		SkillTags:  splitCSVField(kv["skills"]),
+		Provenance: prov,
+	}
+}
+
+func extractVoiceProfile(samples []string) domain.VoiceProfile {
+	var sentenceLens []float64
+	contractions := 0
+	wordsTotal := 0
+	openers := make(map[string]int)
+
+	for _, s := range samples {
+		parts := strings.FieldsFunc(s, func(r rune) bool {
+			return r == '.' || r == '!' || r == '?'
+		})
+		for _, p := range parts {
+			words := strings.Fields(strings.TrimSpace(p))
+			if len(words) < 3 {
+				continue
+			}
+			sentenceLens = append(sentenceLens, float64(len(words)))
+			wordsTotal += len(words)
+			opener := strings.ToLower(strings.Trim(words[0], "\"'()"))
+			if opener != "" {
+				openers[opener]++
+			}
+			for _, w := range words {
+				if strings.Contains(w, "'") {
+					contractions++
+				}
+			}
+		}
+	}
+
+	if len(sentenceLens) == 0 {
+		return domain.VoiceProfile{}
+	}
+	var sum float64
+	for _, l := range sentenceLens {
+		sum += l
+	}
+	avg := sum / float64(len(sentenceLens))
+	var variance float64
+	for _, l := range sentenceLens {
+		d := l - avg
+		variance += d * d
+	}
+	stddev := math.Sqrt(variance / float64(len(sentenceLens)))
+	var rate float64
+	if wordsTotal > 0 {
+		rate = float64(contractions) / float64(wordsTotal)
+	}
+
+	type kvPair struct {
+		word  string
+		count int
+	}
+	pairs := make([]kvPair, 0, len(openers))
+	for w, c := range openers {
+		pairs = append(pairs, kvPair{word: w, count: c})
+	}
+	sort.Slice(pairs, func(i, j int) bool {
+		if pairs[i].count != pairs[j].count {
+			return pairs[i].count > pairs[j].count
+		}
+		return pairs[i].word < pairs[j].word
+	})
+	top := make([]string, 0, 5)
+	for i := 0; i < len(pairs) && i < 5; i++ {
+		top = append(top, pairs[i].word)
+	}
+
+	return domain.VoiceProfile{
+		AvgSentenceLen:  math.Round(avg*100) / 100,
+		LenStdDev:       math.Round(stddev*100) / 100,
+		ContractionRate: math.Round(rate*10000) / 10000,
+		CommonOpeners:   top,
+	}
+}

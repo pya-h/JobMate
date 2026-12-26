@@ -1,0 +1,275 @@
+package kb_test
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/pya-h/JobMate/internal/compute"
+	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/kb"
+	"github.com/pya-h/JobMate/internal/ports"
+	"github.com/pya-h/JobMate/internal/testkit"
+)
+
+func TestMain(m *testing.M) {
+	testkit.VerifyNoLeaks(m)
+}
+
+func TestCompileIncrementalWarmAndHeadingInvalidation(t *testing.T) {
+	root := t.TempDir()
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(filepath.Join(kbDir, "imports"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	profile := `## Identity
+Full Name: Alex Example
+Email: alex@example.test
+Residence Country: Exampleland
+Timezone: UTC+00:00
+
+## Links
+GitHub: https://github.com/example/alex
+
+## Skills
+- Go | production | 5 | 2026
+- PostgreSQL | production | 4 | 2026
+
+## Experience
+### Senior Backend Engineer @ Acme (2023-01 - 2026-06)
+- Reduced p99 latency by 42% using PostgreSQL partial indexes.
+- Situation: Burst traffic saturated DB pool.
+- Task: Stabilize API availability.
+- Action: Added bounded retry workers with jitter.
+- Result: Zero 503 alerts across peak load.
+
+## Proud projects
+### StreamQueue
+- Repo: https://github.com/example/streamqueue
+- Summary: Zero-allocation job queue written in Go.
+- Stack: Go, PostgreSQL
+
+## Complex problems
+### Pool Starvation Fix
+- Project: Acme
+- Commit: abc1234
+- Symptom: HTTP 503 spikes during outages.
+- Root cause: Retries held DB connections open.
+- Solution: Moved outbound calls outside transactions.
+- Impact: Eliminated exhaustion incidents.
+
+## Never claim
+- Kubernetes cluster admin | Only used managed containers
+
+## Writing rules
+- Voice: Direct and concrete.
+
+## Preferences
+- Remote only
+
+## Answer bank
+### Why this role?
+I build reliable Go and PostgreSQL backend systems.
+`
+	if err := os.WriteFile(filepath.Join(kbDir, "profile.md"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Raw imports must stay excluded from compilation.
+	if err := os.WriteFile(filepath.Join(kbDir, "imports", "raw.md"), []byte("## Never claim\n- SHOULD NOT LOAD\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	res1, err := kb.Compile(ctx, kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("first compile: %v", err)
+	}
+	if res1.WarmLoad {
+		t.Fatalf("expected cold compile on first run")
+	}
+	if res1.Compiled.Identity.FullName != "Alex Example" || len(res1.Compiled.Skills) != 2 {
+		t.Fatalf("unexpected identity/skills: %+v", res1.Compiled)
+	}
+	if len(res1.Compiled.ProudProjects) != 1 || len(res1.Compiled.SolvedProblems) != 1 {
+		t.Fatalf("expected proud project and solved problem")
+	}
+	if len(res1.AnswerBank) != 1 || len(res1.Preferences) != 1 || len(res1.Compiled.STARStories) != 1 {
+		t.Fatalf("expected answer bank, preference, and STAR story: ab=%d pref=%d star=%d", len(res1.AnswerBank), len(res1.Preferences), len(res1.Compiled.STARStories))
+	}
+	if len(res1.Compiled.NeverClaims) != 1 {
+		t.Fatalf("kb/imports/ leaked into compilation: %+v", res1.Compiled.NeverClaims)
+	}
+	if res1.Compiled.VoiceProfile.AvgSentenceLen <= 0 {
+		t.Fatalf("expected non-zero voice profile metrics")
+	}
+
+	// Warm run: 0 changed files, 0 reparsed chunks.
+	res2, err := kb.Compile(ctx, kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("warm compile: %v", err)
+	}
+	if !res2.WarmLoad || res2.FilesRehashed != 0 || res2.ChunksReparsed != 0 {
+		t.Fatalf("expected warm hit with 0 reparsed chunks, got %+v", res2)
+	}
+
+	// Modify one heading only -> most chunks reused.
+	updated := strings.Replace(profile, "Remote only", "Remote worldwide async", 1)
+	if err := os.WriteFile(filepath.Join(kbDir, "profile.md"), []byte(updated), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := kb.Compile(ctx, kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("incremental compile: %v", err)
+	}
+	if res3.WarmLoad || res3.ChunksReparsed != 1 || res3.ChunksReused == 0 {
+		t.Fatalf("expected exactly 1 reparsed chunk and reused rest: %+v", res3)
+	}
+}
+
+func TestImportCSVAndJSONResume(t *testing.T) {
+	root := t.TempDir()
+	importsDir := filepath.Join(root, "kb", "imports")
+	kbDir := filepath.Join(root, "kb")
+	if err := os.MkdirAll(importsDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	csvData := "Company Name,Title,Description,Started On,Finished On\nAcme,Engineer,Built APIs,2022,2025\n"
+	if err := os.WriteFile(filepath.Join(importsDir, "Positions.csv"), []byte(csvData), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	jr := `{"basics":{"name":"Sam Synthetic","email":"sam@example.test"},"skills":[{"name":"Rust"}]}`
+	if err := os.WriteFile(filepath.Join(importsDir, "resume.json"), []byte(jr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := kb.ImportFromDir(importsDir, kbDir)
+	if err != nil {
+		t.Fatalf("ImportFromDir: %v", err)
+	}
+	if len(res.Converted) != 2 {
+		t.Fatalf("expected 2 converted files, got %+v", res)
+	}
+}
+
+func TestStagingAndHardenedZipUpload(t *testing.T) {
+	root := t.TempDir()
+	staging := filepath.Join(root, "staging")
+	kbDir := filepath.Join(root, "kb")
+
+	rel, err := kb.StageFile(staging, "notes.md", strings.NewReader("## Preferences\n- Async\n"), kb.DefaultUploadLimits())
+	if err != nil || rel != "notes.md" {
+		t.Fatalf("StageFile: rel=%q err=%v", rel, err)
+	}
+	if _, err := kb.StageFile(staging, "evil.sh", strings.NewReader("echo hi"), kb.DefaultUploadLimits()); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+		t.Fatalf("expected .sh rejection, got %v", err)
+	}
+	moved, err := kb.CommitStaged(staging, kbDir)
+	if err != nil || len(moved) != 1 {
+		t.Fatalf("CommitStaged: moved=%v err=%v", moved, err)
+	}
+
+	validZip := buildZip(t, []zipSpec{
+		{name: "extra.md", body: "## Skills\n- Go | production\n", mode: 0o600},
+		{name: "Positions.csv", body: "Company Name,Title\nBeta,Dev\n", mode: 0o600},
+	})
+	written, err := kb.ExtractZipBytes(validZip, kbDir, kb.DefaultUploadLimits())
+	if err != nil || len(written) != 2 {
+		t.Fatalf("ExtractZipBytes valid: written=%v err=%v", written, err)
+	}
+
+	// Zip-slip rejected.
+	slipZip := buildZip(t, []zipSpec{{name: "../escape.md", body: "bad", mode: 0o600}})
+	if _, err := kb.ExtractZipBytes(slipZip, kbDir, kb.DefaultUploadLimits()); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+		t.Fatalf("expected zip-slip rejection, got %v", err)
+	}
+
+	// Symlink rejected.
+	symZip := buildZip(t, []zipSpec{{name: "link.md", body: "/etc/passwd", mode: fs.ModeSymlink | 0o777}})
+	if _, err := kb.ExtractZipBytes(symZip, kbDir, kb.DefaultUploadLimits()); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+		t.Fatalf("expected symlink rejection, got %v", err)
+	}
+
+	// Oversized entry rejected.
+	tinyLimits := kb.UploadLimits{MaxFiles: 10, MaxFileBytes: 10, MaxTotalBytes: 100}
+	bigZip := buildZip(t, []zipSpec{{name: "big.md", body: strings.Repeat("x", 50), mode: 0o600}})
+	if _, err := kb.ExtractZipBytes(bigZip, kbDir, tinyLimits); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+		t.Fatalf("expected oversize rejection, got %v", err)
+	}
+
+	// Invalid UTF-8 rejected.
+	badUTF8 := buildZip(t, []zipSpec{{name: "bad.md", body: string([]byte{0xff, 0xfe}), mode: 0o600}})
+	if _, err := kb.ExtractZipBytes(badUTF8, kbDir, kb.DefaultUploadLimits()); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+		t.Fatalf("expected invalid UTF-8 rejection, got %v", err)
+	}
+
+	// Append-only learned facts.
+	if err := kb.AppendLearnedFact(kbDir, "Prefers async teams", false, testkit.FixedUTC); err != nil {
+		t.Fatalf("AppendLearnedFact: %v", err)
+	}
+	if err := kb.AppendLearnedFact(kbDir, "Notice period 2 weeks", true, testkit.FixedUTC.Add(time.Hour)); err != nil {
+		t.Fatalf("AppendLearnedFact 2: %v", err)
+	}
+	raw, _ := os.ReadFile(filepath.Join(kbDir, "learned-facts.md"))
+	if !strings.Contains(string(raw), "[UNCONFIRMED] Prefers async teams") || !strings.Contains(string(raw), "Notice period 2 weeks") {
+		t.Fatalf("unexpected learned-facts.md: %s", string(raw))
+	}
+}
+
+type zipSpec struct {
+	name string
+	body string
+	mode fs.FileMode
+}
+
+func buildZip(t *testing.T, specs []zipSpec) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for _, s := range specs {
+		hdr := &zip.FileHeader{Name: s.name, Method: zip.Deflate}
+		hdr.SetMode(s.mode)
+		w, err := zw.CreateHeader(hdr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := w.Write([]byte(s.body)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func FuzzParseKBFiles(f *testing.F) {
+	f.Add("profile.md", []byte("## Identity\nFull Name: Test\n"))
+	f.Add("resume.html", []byte("<html><body><h2>Skills</h2><ul><li>Go</li></ul></body></html>"))
+	parser := compute.NewKBChunkParser()
+	f.Fuzz(func(t *testing.T, name string, data []byte) {
+		if len(data) > 64*1024 {
+			return
+		}
+		_, _ = parser.ParseKBFiles(context.Background(), []ports.RawKBFile{{RelPath: name, Content: data}})
+	})
+}
+
+func FuzzExtractZipBytes(f *testing.F) {
+	f.Add([]byte("not a zip"))
+	f.Add([]byte{0x50, 0x4b, 0x05, 0x06})
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64*1024 {
+			return
+		}
+		dir := t.TempDir()
+		_, _ = kb.ExtractZipBytes(data, dir, kb.UploadLimits{MaxFiles: 8, MaxFileBytes: 4096, MaxTotalBytes: 16384})
+	})
+}

@@ -45,7 +45,25 @@ func (f *fakeStore) AcquireLock(_ context.Context, userID int64, name, holder st
 }
 func (f *fakeStore) ReleaseLock(context.Context, int64, string, string) error { return nil }
 func (f *fakeStore) SchemaVersion(context.Context) (int, error)               { return f.schemaVersion, nil }
-func (f *fakeStore) Close()                                                   {}
+func (f *fakeStore) UpsertMemoryEntry(context.Context, int64, ports.MemoryEntry) error {
+	return nil
+}
+func (f *fakeStore) SearchMemory(context.Context, int64, string, string, int) ([]ports.MemoryEntry, error) {
+	return []ports.MemoryEntry{}, nil
+}
+func (f *fakeStore) DeleteMemoryBySourcePrefix(context.Context, int64, string, string) error {
+	return nil
+}
+func (f *fakeStore) UpsertPendingQuestion(context.Context, int64, ports.PendingQuestion) error {
+	return nil
+}
+func (f *fakeStore) ListPendingQuestions(context.Context, int64, bool) ([]ports.PendingQuestion, error) {
+	return []ports.PendingQuestion{}, nil
+}
+func (f *fakeStore) AnswerPendingQuestion(context.Context, int64, string, string) (ports.PendingQuestion, bool, error) {
+	return ports.PendingQuestion{}, false, nil
+}
+func (f *fakeStore) Close() {}
 
 func TestStatusDistinguishesEmptyWorkspaceAndDBFailure(t *testing.T) {
 	root := t.TempDir()

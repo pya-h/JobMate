@@ -24,7 +24,7 @@ func main() {
 			LexiconMatcher: compute.StubLexiconMatcher{},
 			Deduplicator:   compute.StubDeduplicator{},
 			Ranker:         compute.StubRanker{},
-			KBChunkParser:  compute.StubKBChunkParser{},
+			KBChunkParser:  compute.NewKBChunkParser(),
 		},
 	})
 
