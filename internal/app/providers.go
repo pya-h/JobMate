@@ -1,0 +1,195 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"sort"
+
+	"github.com/pya-h/JobMate/internal/ai/bench"
+	"github.com/pya-h/JobMate/internal/ai/cli_agent"
+	"github.com/pya-h/JobMate/internal/ai/provider"
+	"github.com/pya-h/JobMate/internal/config"
+)
+
+type ProviderInfo struct {
+	Name             string `json:"name"`
+	Local            bool   `json:"local"`
+	CostTier         string `json:"cost_tier"`
+	TrainsOnFreeTier bool   `json:"trains_on_free_tier"`
+	SkippedReason    string `json:"skipped_reason,omitempty"`
+	Active           bool   `json:"active"`
+}
+
+func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []ProviderInfo, []string) {
+	var active []provider.Provider
+	var info []ProviderInfo
+	endpoints := make(map[string]string)
+
+	names := make([]string, 0, len(cfg.AI.Providers))
+	for name := range cfg.AI.Providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+
+	for _, name := range names {
+		pc := cfg.AI.Providers[name]
+		local := name == "strata" || name == "ollama"
+		if pc.BaseURL != "" {
+			endpoints[name] = pc.BaseURL
+		}
+
+		apiKey := ""
+		if pc.APIKeyEnv != "" {
+			apiKey, _ = config.ResolveSecret(pc.APIKeyEnv, s.getenv)
+		}
+		accountID := ""
+		if pc.AccountIDEnv != "" {
+			accountID, _ = config.ResolveSecret(pc.AccountIDEnv, s.getenv)
+		}
+
+		enabled := pc.Enabled || apiKey != ""
+		if name == "opencode" && pc.Mode == "serve" && pc.Enabled {
+			enabled = true
+		}
+
+		pi := ProviderInfo{
+			Name:             name,
+			Local:            local,
+			CostTier:         pc.CostTier,
+			TrainsOnFreeTier: pc.TrainsOnFreeTier,
+		}
+		if !enabled {
+			pi.SkippedReason = "disabled or API key env unset"
+			info = append(info, pi)
+			continue
+		}
+		if cfg.AI.Mode == "offline_local_only" && !local {
+			pi.SkippedReason = "blocked by offline_local_only"
+			info = append(info, pi)
+			continue
+		}
+		if !cfg.Privacy.AllowTrainingProviders && pc.TrainsOnFreeTier {
+			pi.SkippedReason = "blocked by privacy.allow_training_providers=false"
+			info = append(info, pi)
+			continue
+		}
+
+		if name == "opencode" && pc.Mode != "zen_http" {
+			mode := cli_agent.ModeOpenCodeServe
+			if pc.Mode == "run_cli" {
+				mode = cli_agent.ModeOpenCodeRunCLI
+			}
+			active = append(active, cli_agent.NewAdapter(cli_agent.Config{
+				Name:             name,
+				Mode:             mode,
+				ServeURL:         pc.ServeURL,
+				TrainsOnFreeTier: pc.TrainsOnFreeTier,
+			}))
+			pi.Active = true
+			info = append(info, pi)
+			continue
+		}
+
+		baseURL := pc.BaseURL
+		dialect := provider.DialectOpenAICompat
+		switch name {
+		case "openrouter":
+			baseURL = "https://openrouter.ai/api/v1"
+			dialect = provider.DialectOpenRouter
+		case "groq":
+			baseURL = "https://api.groq.com/openai/v1"
+		case "cloudflare":
+			dialect = provider.DialectCloudflare
+			if accountID != "" {
+				baseURL = fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/ai/v1", accountID)
+			}
+		case "gemini":
+			baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+		case "github_models":
+			baseURL = "https://models.github.ai/inference"
+			dialect = provider.DialectGitHubModels
+		case "nvidia":
+			baseURL = "https://integrate.api.nvidia.com/v1"
+		case "openai":
+			baseURL = "https://api.openai.com/v1"
+		case "ollama":
+			dialect = provider.DialectOllama
+		case "opencode":
+			baseURL = "https://opencode.ai/zen/v1"
+		}
+		if baseURL == "" {
+			pi.SkippedReason = "missing base_url or account_id"
+			info = append(info, pi)
+			continue
+		}
+		active = append(active, provider.NewOpenAICompat(provider.OpenAICompatConfig{
+			Name:             name,
+			BaseURL:          baseURL,
+			APIKey:           apiKey,
+			AccountID:        accountID,
+			Local:            local,
+			TrainsOnFreeTier: pc.TrainsOnFreeTier,
+			CostTier:         pc.CostTier,
+			Dialect:          dialect,
+			ExtraModels:      append(pc.Models, pc.ExtraModels...),
+			MaxInFlight:      pc.MaxInFlight,
+		}))
+		pi.Active = true
+		info = append(info, pi)
+	}
+
+	for _, c := range cfg.AI.Custom {
+		if c.BaseURL != "" {
+			endpoints[c.Name] = c.BaseURL
+		}
+		if !c.Enabled {
+			continue
+		}
+		apiKey, _ := config.ResolveSecret(c.APIKeyEnv, s.getenv)
+		active = append(active, provider.NewOpenAICompat(provider.OpenAICompatConfig{
+			Name:    c.Name,
+			BaseURL: c.BaseURL,
+			APIKey:  apiKey,
+			Local:   true,
+		}))
+		info = append(info, ProviderInfo{Name: c.Name, Local: true, Active: true, CostTier: "custom"})
+	}
+
+	warnings := provider.DetectPortCollisions(endpoints)
+	return active, info, warnings
+}
+
+func (s *Service) ListProviders(userSlug string) ([]ProviderInfo, []string, error) {
+	_, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, info, warnings := s.BuildProviders(cfg)
+	return info, warnings, nil
+}
+
+func (s *Service) TestProviders(ctx context.Context, userSlug string) ([]provider.HealthStatus, error) {
+	_, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return nil, err
+	}
+	provs, _, _ := s.BuildProviders(cfg)
+	out := make([]provider.HealthStatus, 0, len(provs))
+	for _, p := range provs {
+		out = append(out, p.HealthCheck(ctx))
+	}
+	return out, nil
+}
+
+func (s *Service) BenchProviders(ctx context.Context, userSlug string) ([]bench.ProviderBenchResult, error) {
+	_, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return nil, err
+	}
+	provs, _, _ := s.BuildProviders(cfg)
+	out := make([]bench.ProviderBenchResult, 0, len(provs))
+	for _, p := range provs {
+		out = append(out, bench.RunSuite(ctx, p))
+	}
+	return out, nil
+}

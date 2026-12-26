@@ -1,0 +1,532 @@
+package router
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/pya-h/JobMate/internal/ai/provider"
+	"github.com/pya-h/JobMate/internal/ai/redact"
+	"github.com/pya-h/JobMate/internal/compute"
+	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/ports"
+)
+
+const (
+	defaultCooldown   = 60 * time.Second
+	DefaultNanoBatch  = 25
+	minNanoBatchItems = 1
+	maxNanoBatchItems = 30
+)
+
+type Options struct {
+	Mode                   domain.AIMode
+	PinnedProvider         string
+	PinnedModel            string
+	ForceCheapForTrivial   bool
+	AllowTrainingProviders bool
+	RedactPIIForCloud      bool
+	MaxRequestsPerRun      int
+	DailyCloudTokenBudget  int64
+	Redactor               *redact.Redactor
+	AIStore                ports.AIStore
+	OnStoreError           func(error)
+	UserID                 int64
+	RunID                  string
+	Now                    func() time.Time
+}
+
+type providerState struct {
+	prov           provider.Provider
+	disabledReason string // permanent for session on region/ToS 403
+	cooldownUntil  time.Time
+	rpdUsed        int
+	tokensUsed     int64
+	rpmRemaining   *int
+	models         []provider.ModelInfo
+}
+
+type Router struct {
+	opts     Options
+	mu       sync.Mutex
+	states   map[string]*providerState
+	order    []string
+	memCache map[string]provider.GenerateResponse
+	reqCount int
+	cloudTok int64
+	callSeq  atomic.Uint64
+	now      func() time.Time
+}
+
+func New(opts Options, providers ...provider.Provider) *Router {
+	if opts.Mode == "" {
+		opts.Mode = domain.AIModeAuto
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	r := &Router{
+		opts:     opts,
+		states:   make(map[string]*providerState, len(providers)),
+		order:    make([]string, 0, len(providers)),
+		memCache: make(map[string]provider.GenerateResponse),
+		now:      nowFn,
+	}
+	for _, p := range providers {
+		r.Register(p)
+	}
+	return r
+}
+
+func (r *Router) Register(p provider.Provider) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	name := p.Name()
+	if _, exists := r.states[name]; !exists {
+		r.order = append(r.order, name)
+	}
+	r.states[name] = &providerState{prov: p}
+}
+
+func (r *Router) Providers() []provider.Provider {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]provider.Provider, 0, len(r.order))
+	for _, name := range r.order {
+		st, ok := r.states[name]
+		if !ok || st == nil {
+			continue
+		}
+		out = append(out, st.prov)
+	}
+	return out
+}
+
+func (r *Router) IsDisabled(name string) (string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.states[name]
+	if !ok || st.disabledReason == "" {
+		return "", false
+	}
+	return st.disabledReason, true
+}
+
+func (r *Router) RefreshModels(ctx context.Context) map[string][]provider.ModelInfo {
+	provs := r.Providers()
+	out := make(map[string][]provider.ModelInfo, len(provs))
+	for _, p := range provs {
+		models, err := p.ListModels(ctx)
+		if err != nil {
+			continue
+		}
+		r.mu.Lock()
+		if st, ok := r.states[p.Name()]; ok {
+			st.models = models
+		}
+		r.mu.Unlock()
+		out[p.Name()] = models
+	}
+	return out
+}
+
+func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (provider.GenerateResponse, error) {
+	if req.Tier == domain.TierDeterministic {
+		return provider.GenerateResponse{}, domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "T0_DETERMINISTIC tasks must not invoke LLMs", domain.ErrValidationFailed)
+	}
+
+	promptHash := compute.HashBLAKE3Hex([]byte(string(req.Tier) + "\n" + req.System + "\n" + req.Prompt + "\n" + string(req.JSONSchema)))
+	if cached, ok := r.lookupCache(ctx, promptHash); ok {
+		return cached, nil
+	}
+
+	candidates := r.selectCandidates(req)
+	if len(candidates) == 0 {
+		return provider.GenerateResponse{}, domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "no eligible AI providers available", domain.ErrValidationFailed)
+	}
+
+	var lastErr error
+	for _, cand := range candidates {
+		if err := r.checkBudget(cand.IsLocal()); err != nil {
+			lastErr = err
+			continue
+		}
+
+		dispatchReq := req
+		var piiMap map[string]string
+		if !cand.IsLocal() && r.opts.RedactPIIForCloud && r.opts.Redactor != nil {
+			var sysMap map[string]string
+			dispatchReq.System, sysMap = r.opts.Redactor.Redact(req.System)
+			dispatchReq.Prompt, piiMap = r.opts.Redactor.Redact(req.Prompt)
+			if len(sysMap) > 0 {
+				if piiMap == nil {
+					piiMap = sysMap
+				} else {
+					for k, v := range sysMap {
+						piiMap[k] = v
+					}
+				}
+			}
+		}
+
+		// Force empty model on downshifted T1 calls unless caller pinned a cheap model.
+		if req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial && cand.Name() != r.opts.PinnedProvider {
+			dispatchReq.Model = r.firstFreeModel(cand.Name())
+		}
+
+		resp, err := cand.Generate(ctx, dispatchReq)
+		if err != nil {
+			lastErr = err
+			r.handleFailure(ctx, cand, dispatchReq.Model, promptHash, req.Tier, err)
+			continue
+		}
+
+		if len(piiMap) > 0 {
+			resp.Text = redact.Restore(resp.Text, piiMap)
+		}
+		r.recordSuccess(ctx, cand, resp, promptHash, req.Tier)
+		r.storeCache(ctx, promptHash, resp)
+		return resp, nil
+	}
+
+	if lastErr == nil {
+		lastErr = domain.ErrTransport
+	}
+	return provider.GenerateResponse{}, fmt.Errorf("all AI providers failed: %w", lastErr)
+}
+
+// GenerateBatchNano packs 20-30 trivial T1_NANO items into a single request to
+// preserve daily request-limited free-tier quotas.
+func (r *Router) GenerateBatchNano(ctx context.Context, system string, items []string, batchSize int) ([]string, error) {
+	if len(items) == 0 {
+		return []string{}, nil
+	}
+	if batchSize < minNanoBatchItems {
+		batchSize = DefaultNanoBatch
+	}
+	if batchSize > maxNanoBatchItems {
+		batchSize = maxNanoBatchItems
+	}
+
+	results := make([]string, 0, len(items))
+	for i := 0; i < len(items); i += batchSize {
+		end := i + batchSize
+		if end > len(items) {
+			end = len(items)
+		}
+		chunk := items[i:end]
+		payload, err := json.Marshal(chunk)
+		if err != nil {
+			return nil, fmt.Errorf("marshal nano batch: %w", err)
+		}
+		prompt := fmt.Sprintf("Classify each item in this JSON array. Return ONLY a JSON array of %d strings in the exact same order.\n%s", len(chunk), string(payload))
+		resp, err := r.Generate(ctx, provider.GenerateRequest{
+			Tier:   domain.TierNano,
+			System: system,
+			Prompt: prompt,
+		})
+		if err != nil {
+			return nil, err
+		}
+		parsed, err := provider.DecodeStructuredJSON[[]string](resp.Text)
+		if err != nil {
+			return nil, fmt.Errorf("decode nano batch response: %w", err)
+		}
+		if len(parsed) != len(chunk) {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "router.GenerateBatchNano", fmt.Sprintf("batch length mismatch: got %d want %d", len(parsed), len(chunk)), domain.ErrValidationFailed)
+		}
+		results = append(results, parsed...)
+	}
+	return results, nil
+}
+
+func (r *Router) selectCandidates(req provider.GenerateRequest) []provider.Provider {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	now := r.now()
+	forceCheap := req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial
+	out := make([]provider.Provider, 0, len(r.order))
+
+	for _, name := range r.order {
+		st, ok := r.states[name]
+		if !ok || st == nil {
+			continue
+		}
+		p := st.prov
+		if st.disabledReason != "" {
+			continue
+		}
+		if !st.cooldownUntil.IsZero() && now.Before(st.cooldownUntil) {
+			continue
+		}
+		if r.opts.Mode == domain.AIModeOfflineLocalOnly && !p.IsLocal() {
+			continue
+		}
+		if !r.opts.AllowTrainingProviders && p.TrainsOnFreeTier() {
+			continue
+		}
+		if r.opts.Mode == domain.AIModePinned && !forceCheap && r.opts.PinnedProvider != "" && p.Name() != r.opts.PinnedProvider {
+			continue
+		}
+		out = append(out, p)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		ci := costRank(out[i], forceCheap)
+		cj := costRank(out[j], forceCheap)
+		return ci < cj
+	})
+	return out
+}
+
+func costRank(p provider.Provider, forceCheap bool) int {
+	if p.IsLocal() {
+		return 0
+	}
+	switch p.CostTier() {
+	case "local_free":
+		return 0
+	case "cloud_free", "cli_agent_free":
+		return 1
+	case "paid":
+		if forceCheap {
+			return 10
+		}
+		return 2
+	default:
+		if forceCheap {
+			return 5
+		}
+		return 1
+	}
+}
+
+func (r *Router) firstFreeModel(provName string) string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.states[provName]
+	if !ok {
+		return ""
+	}
+	for _, m := range st.models {
+		if m.IsFree {
+			return m.ID
+		}
+	}
+	return ""
+}
+
+func (r *Router) checkBudget(isLocal bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.opts.MaxRequestsPerRun > 0 && r.reqCount >= r.opts.MaxRequestsPerRun && !isLocal {
+		return domain.NewError(domain.ErrKindRateLimited, "router.Budget", "max_ai_requests_per_run reached", domain.ErrRateLimited)
+	}
+	if r.opts.DailyCloudTokenBudget > 0 && r.cloudTok >= r.opts.DailyCloudTokenBudget && !isLocal {
+		return domain.NewError(domain.ErrKindRateLimited, "router.Budget", "daily_cloud_token_budget reached", domain.ErrRateLimited)
+	}
+	return nil
+}
+
+func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, promptHash string, tier domain.TaskTier, err error) {
+	now := r.now()
+	outcome := "error"
+	errKind := string(domain.ErrKindTransport)
+
+	r.mu.Lock()
+	st, ok := r.states[p.Name()]
+	if !ok || st == nil {
+		r.mu.Unlock()
+		return
+	}
+	switch {
+	case domain.IsKind(err, domain.ErrKindRegionRefused):
+		// Region/ToS 403 refusals permanently disable this provider for the session.
+		st.disabledReason = err.Error()
+		outcome = "disabled_403"
+		errKind = string(domain.ErrKindRegionRefused)
+	case domain.IsKind(err, domain.ErrKindRateLimited):
+		st.cooldownUntil = now.Add(defaultCooldown)
+		outcome = "rate_limited"
+		errKind = string(domain.ErrKindRateLimited)
+	case domain.IsKind(err, domain.ErrKindAuthRequired):
+		st.disabledReason = err.Error()
+		outcome = "auth_required"
+		errKind = string(domain.ErrKindAuthRequired)
+	}
+	cooldown := st.cooldownUntil
+	disabled := st.disabledReason
+	rpdUsed := st.rpdUsed
+	tokUsed := st.tokensUsed
+	r.mu.Unlock()
+
+	if r.opts.AIStore != nil {
+		var cdPtr *time.Time
+		if !cooldown.IsZero() {
+			cd := cooldown
+			cdPtr = &cd
+		}
+		resetAt := NextResetClock(p.Name(), now)
+		if err := r.opts.AIStore.UpsertQuotaLedger(ctx, r.opts.UserID, ports.QuotaLedgerEntry{
+			Provider:       p.Name(),
+			Model:          modelOrDefault(model),
+			RPDUsedToday:   rpdUsed,
+			TokensUsedDay:  tokUsed,
+			CooldownUntil:  cdPtr,
+			DisabledReason: disabled,
+			ResetAt:        resetAt,
+		}); err != nil {
+			r.reportStoreErr(err)
+		}
+		if err := r.opts.AIStore.RecordAICall(ctx, r.opts.UserID, ports.AICallRecord{
+			ID:         fmt.Sprintf("call-%d-%d", now.UnixNano(), r.callSeq.Add(1)),
+			RunID:      r.opts.RunID,
+			PromptHash: promptHash,
+			Tier:       string(tier),
+			Provider:   p.Name(),
+			Model:      modelOrDefault(model),
+			Outcome:    outcome,
+			ErrorKind:  errKind,
+			CreatedAt:  now,
+		}); err != nil {
+			r.reportStoreErr(err)
+		}
+	}
+}
+
+func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp provider.GenerateResponse, promptHash string, tier domain.TaskTier) {
+	now := r.now()
+	r.mu.Lock()
+	r.reqCount++
+	if !p.IsLocal() {
+		r.cloudTok += int64(resp.TokensIn + resp.TokensOut)
+	}
+	st, ok := r.states[p.Name()]
+	if !ok || st == nil {
+		r.mu.Unlock()
+		return
+	}
+	st.rpdUsed++
+	st.tokensUsed += int64(resp.TokensIn + resp.TokensOut)
+	if resp.RateLimits.RemainingRequests != nil {
+		v := *resp.RateLimits.RemainingRequests
+		st.rpmRemaining = &v
+	}
+	if resp.RateLimits.RetryAfter > 0 {
+		st.cooldownUntil = now.Add(resp.RateLimits.RetryAfter)
+	}
+	rpdUsed := st.rpdUsed
+	tokUsed := st.tokensUsed
+	rpmRem := st.rpmRemaining
+	r.mu.Unlock()
+
+	if r.opts.AIStore != nil {
+		if err := r.opts.AIStore.UpsertQuotaLedger(ctx, r.opts.UserID, ports.QuotaLedgerEntry{
+			Provider:      p.Name(),
+			Model:         modelOrDefault(resp.Model),
+			RPDUsedToday:  rpdUsed,
+			TokensUsedDay: tokUsed,
+			RPMRemaining:  rpmRem,
+			ResetAt:       NextResetClock(p.Name(), now),
+		}); err != nil {
+			r.reportStoreErr(err)
+		}
+		if err := r.opts.AIStore.RecordAICall(ctx, r.opts.UserID, ports.AICallRecord{
+			ID:         fmt.Sprintf("call-%d-%d", now.UnixNano(), r.callSeq.Add(1)),
+			RunID:      r.opts.RunID,
+			PromptHash: promptHash,
+			Tier:       string(tier),
+			Provider:   p.Name(),
+			Model:      modelOrDefault(resp.Model),
+			TokensIn:   resp.TokensIn,
+			TokensOut:  resp.TokensOut,
+			LatencyMs:  int(resp.LatencyMs),
+			Outcome:    "ok",
+			CreatedAt:  now,
+		}); err != nil {
+			r.reportStoreErr(err)
+		}
+	}
+}
+
+func (r *Router) lookupCache(ctx context.Context, hash string) (provider.GenerateResponse, bool) {
+	r.mu.Lock()
+	cached, ok := r.memCache[hash]
+	r.mu.Unlock()
+	if ok {
+		return cached, true
+	}
+	if r.opts.AIStore != nil {
+		e, found, err := r.opts.AIStore.PromptCacheGet(ctx, r.opts.UserID, hash)
+		if err == nil && found {
+			resp := provider.GenerateResponse{
+				Text:      e.Response,
+				Provider:  e.Provider,
+				Model:     e.Model,
+				TokensIn:  e.TokensIn,
+				TokensOut: e.TokensOut,
+			}
+			r.mu.Lock()
+			r.memCache[hash] = resp
+			r.mu.Unlock()
+			return resp, true
+		}
+	}
+	return provider.GenerateResponse{}, false
+}
+
+func (r *Router) storeCache(ctx context.Context, hash string, resp provider.GenerateResponse) {
+	r.mu.Lock()
+	r.memCache[hash] = resp
+	r.mu.Unlock()
+	if r.opts.AIStore != nil {
+		if err := r.opts.AIStore.PromptCachePut(ctx, r.opts.UserID, ports.PromptCacheEntry{
+			PromptHash: hash,
+			Provider:   resp.Provider,
+			Model:      resp.Model,
+			Response:   resp.Text,
+			TokensIn:   resp.TokensIn,
+			TokensOut:  resp.TokensOut,
+		}); err != nil {
+			r.reportStoreErr(err)
+		}
+	}
+}
+
+// NextResetClock returns provider-specific daily reset boundaries:
+// Gemini resets at 00:00 Pacific; Cloudflare Workers AI resets at 00:00 UTC.
+func NextResetClock(provName string, now time.Time) *time.Time {
+	lower := strings.ToLower(provName)
+	if strings.Contains(lower, "gemini") {
+		loc, err := time.LoadLocation("America/Los_Angeles")
+		if err != nil {
+			loc = time.FixedZone("PST", -8*3600)
+		}
+		pt := now.In(loc)
+		next := time.Date(pt.Year(), pt.Month(), pt.Day()+1, 0, 0, 0, 0, loc).UTC()
+		return &next
+	}
+	utc := now.UTC()
+	next := time.Date(utc.Year(), utc.Month(), utc.Day()+1, 0, 0, 0, 0, time.UTC)
+	return &next
+}
+
+func (r *Router) reportStoreErr(err error) {
+	if r.opts.OnStoreError != nil {
+		r.opts.OnStoreError(err)
+	}
+}
+
+func modelOrDefault(m string) string {
+	if m == "" {
+		return "auto"
+	}
+	return m
+}
