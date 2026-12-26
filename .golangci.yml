@@ -1,0 +1,48 @@
+version: "2"
+
+run:
+  timeout: 3m
+  tests: true
+
+linters:
+  default: standard
+  enable:
+    - bodyclose
+    - contextcheck
+    - errcheck
+    - errorlint
+    - exhaustive
+    - nilerr
+    - sqlclosecheck
+    - wrapcheck
+  settings:
+    exhaustive:
+      check:
+        - switch
+        - map
+      default-signifies-exhaustive: false
+    errcheck:
+      check-type-assertions: true
+      check-blank: true
+    wrapcheck:
+      ignore-sigs:
+        - .Errorf(
+        - errors.New(
+        - errors.Unwrap(
+        - errors.Join(
+        - .Wrap(
+      ignore-package-globs:
+        - github.com/pya-h/JobMate/internal/domain
+  exclusions:
+    rules:
+      - path: _test\.go
+        linters:
+          - errcheck
+          - wrapcheck
+      - path: internal/testkit/
+        linters:
+          - wrapcheck
+
+formatters:
+  enable:
+    - gofmt

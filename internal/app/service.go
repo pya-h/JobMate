@@ -1,0 +1,301 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"time"
+
+	"github.com/pya-h/JobMate/internal/config"
+	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/ports"
+	"github.com/pya-h/JobMate/internal/workspace"
+)
+
+type DBHealthState string
+
+const (
+	DBHealthOK             DBHealthState = "ok"
+	DBHealthUnconfigured   DBHealthState = "unconfigured"
+	DBHealthUnreachable    DBHealthState = "unreachable"
+	DBHealthNeedsMigration DBHealthState = "needs_migration"
+)
+
+type InitResult struct {
+	UserSlug      string `json:"user_slug"`
+	WorkspaceDir  string `json:"workspace_dir"`
+	ConfigFile    string `json:"config_file"`
+	ConfigCreated bool   `json:"config_created"`
+	DBMigrated    bool   `json:"db_migrated"`
+	SchemaVersion int    `json:"schema_version"`
+	DBState       string `json:"db_state"`
+	DBMessage     string `json:"db_message,omitempty"`
+}
+
+type StatusResult struct {
+	UserSlug        string        `json:"user_slug"`
+	WorkspaceDir    string        `json:"workspace_dir"`
+	WorkspaceExists bool          `json:"workspace_exists"`
+	ConfigExists    bool          `json:"config_exists"`
+	ConfigError     string        `json:"config_error,omitempty"`
+	DBState         DBHealthState `json:"db_state"`
+	DBError         string        `json:"db_error,omitempty"`
+	SchemaVersion   int           `json:"schema_version"`
+	UserRegistered  bool          `json:"user_registered"`
+	PendingCount    int           `json:"pending_count"`
+	AppliedCount    int           `json:"applied_count"`
+}
+
+type ComputeSeams struct {
+	HTMLCleaner    ports.HTMLCleaner
+	LexiconMatcher ports.LexiconMatcher
+	Deduplicator   ports.Deduplicator
+	Ranker         ports.Ranker
+	KBChunkParser  ports.KBChunkParser
+}
+
+type Options struct {
+	WorkspacesRoot string
+	Store          ports.Store
+	StoreFactory   func(ctx context.Context, databaseURL string, maxConns int32) (ports.Store, error)
+	Events         EventSink
+	Interactor     Interactor
+	Getenv         func(string) string
+	Seams          ComputeSeams
+	Catalog        CommandCatalog
+}
+
+type Service struct {
+	workspacesRoot string
+	store          ports.Store
+	storeFactory   func(ctx context.Context, databaseURL string, maxConns int32) (ports.Store, error)
+	events         EventSink
+	interactor     Interactor
+	getenv         func(string) string
+	seams          ComputeSeams
+	catalog        CommandCatalog
+}
+
+func NewService(opts Options) *Service {
+	root := opts.WorkspacesRoot
+	if root == "" {
+		root = config.DefaultWorkspacesRoot
+	}
+	events := opts.Events
+	if events == nil {
+		events = NopEventSink{}
+	}
+	interactor := opts.Interactor
+	if interactor == nil {
+		interactor = NonInteractiveInteractor{}
+	}
+	getenv := opts.Getenv
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	return &Service{
+		workspacesRoot: root,
+		store:          opts.Store,
+		storeFactory:   opts.StoreFactory,
+		events:         events,
+		interactor:     interactor,
+		getenv:         getenv,
+		seams:          opts.Seams,
+		catalog:        opts.Catalog,
+	}
+}
+
+func (s *Service) SetWorkspacesRoot(root string) {
+	if root != "" {
+		s.workspacesRoot = root
+	}
+}
+
+func (s *Service) SetCommandCatalog(catalog CommandCatalog) {
+	s.catalog = catalog
+}
+
+func (s *Service) GetCommandCatalog() CommandCatalog {
+	return s.catalog
+}
+
+func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResult, error) {
+	ws, err := workspace.Resolve(s.workspacesRoot, userSlug)
+	if err != nil {
+		return InitResult{}, err
+	}
+	if err := ws.EnsureDirs(); err != nil {
+		return InitResult{}, fmt.Errorf("ensure workspace dirs: %w", err)
+	}
+
+	cfgCreated := false
+	cfg := config.Default()
+	cfg.Workspace.WorkspacesRoot = ws.Root
+	cfg.Workspace.DefaultUser = ws.UserSlug
+
+	if _, statErr := os.Stat(ws.ConfigFile); statErr != nil {
+		if !os.IsNotExist(statErr) {
+			return InitResult{}, fmt.Errorf("stat config file: %w", statErr)
+		}
+		if err := os.WriteFile(ws.ConfigFile, []byte(cfg.RenderStarterTOML()), 0o600); err != nil {
+			return InitResult{}, fmt.Errorf("write starter config: %w", err)
+		}
+		cfgCreated = true
+	} else {
+		loaded, err := config.Load(ws.ConfigFile)
+		if err != nil {
+			return InitResult{}, err
+		}
+		cfg = loaded
+	}
+
+	res := InitResult{
+		UserSlug:      ws.UserSlug,
+		WorkspaceDir:  ws.UserDir,
+		ConfigFile:    ws.ConfigFile,
+		ConfigCreated: cfgCreated,
+		DBState:       string(DBHealthUnconfigured),
+	}
+
+	st, owned, dbState, err := s.openStoreIfAvailable(ctx, cfg)
+	if err != nil {
+		res.DBState = string(dbState)
+		res.DBMessage = err.Error()
+		return res, err
+	}
+	if st != nil {
+		if owned {
+			defer st.Close()
+		}
+		ver, err := st.Migrate(ctx)
+		if err != nil {
+			res.DBState = string(DBHealthUnreachable)
+			res.DBMessage = err.Error()
+			return res, err
+		}
+		if _, err := st.EnsureUser(ctx, ws.UserSlug); err != nil {
+			res.DBState = string(DBHealthUnreachable)
+			res.DBMessage = err.Error()
+			return res, err
+		}
+		res.DBMigrated = true
+		res.SchemaVersion = ver
+		res.DBState = string(DBHealthOK)
+	}
+
+	s.events.Emit(Event{
+		Kind:      EventProgress,
+		Stage:     "init",
+		Message:   fmt.Sprintf("workspace ready for user %s", ws.UserSlug),
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+	})
+	return res, nil
+}
+
+// GetStatus reports empty/missing workspaces separately from DB connectivity failures.
+func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult, error) {
+	ws, err := workspace.Resolve(s.workspacesRoot, userSlug)
+	if err != nil {
+		return StatusResult{}, err
+	}
+	exists, err := ws.Exists()
+	if err != nil {
+		return StatusResult{}, err
+	}
+	res := StatusResult{
+		UserSlug:        ws.UserSlug,
+		WorkspaceDir:    ws.UserDir,
+		WorkspaceExists: exists,
+		DBState:         DBHealthUnconfigured,
+	}
+
+	cfg := config.Default()
+	if exists {
+		if _, statErr := os.Stat(ws.ConfigFile); statErr == nil {
+			res.ConfigExists = true
+			loaded, loadErr := config.Load(ws.ConfigFile)
+			if loadErr != nil {
+				res.ConfigError = loadErr.Error()
+				return res, nil
+			}
+			cfg = loaded
+		} else if !os.IsNotExist(statErr) {
+			res.ConfigError = statErr.Error()
+			return res, nil
+		}
+		res.PendingCount = countSubdirs(ws.PendingDir)
+		res.AppliedCount = countSubdirs(ws.AppliedDir)
+	}
+
+	st, owned, dbState, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		res.DBState = dbState
+		res.DBError = dbErr.Error()
+		return res, nil
+	}
+	if st == nil {
+		res.DBState = DBHealthUnconfigured
+		return res, nil
+	}
+	if owned {
+		defer st.Close()
+	}
+
+	ver, err := st.SchemaVersion(ctx)
+	if err != nil {
+		res.DBState = DBHealthUnreachable
+		res.DBError = err.Error()
+		return res, nil
+	}
+	res.SchemaVersion = ver
+	if ver == 0 {
+		res.DBState = DBHealthNeedsMigration
+		return res, nil
+	}
+
+	_, found, err := st.FindUser(ctx, ws.UserSlug)
+	if err != nil {
+		res.DBState = DBHealthUnreachable
+		res.DBError = err.Error()
+		return res, nil
+	}
+	res.UserRegistered = found
+	res.DBState = DBHealthOK
+	return res, nil
+}
+
+func (s *Service) openStoreIfAvailable(ctx context.Context, cfg config.Config) (ports.Store, bool, DBHealthState, error) {
+	if s.store != nil {
+		if err := s.store.Ping(ctx); err != nil {
+			return nil, false, DBHealthUnreachable, err
+		}
+		return s.store, false, DBHealthOK, nil
+	}
+	dsn, ok := cfg.ResolveDatabaseURL(s.getenv)
+	if !ok {
+		return nil, false, DBHealthUnconfigured, nil
+	}
+	if s.storeFactory == nil {
+		return nil, false, DBHealthUnreachable, domain.NewError(domain.ErrKindNotImplemented, "app.openStore", "no Postgres store factory configured", domain.ErrNotImplemented)
+	}
+	st, err := s.storeFactory(ctx, dsn, cfg.Database.MaxConns)
+	if err != nil {
+		return nil, false, DBHealthUnreachable, err
+	}
+	return st, true, DBHealthOK, nil
+}
+
+func countSubdirs(dir string) int {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	count := 0
+	for _, e := range entries {
+		if e.IsDir() {
+			count++
+		}
+	}
+	return count
+}

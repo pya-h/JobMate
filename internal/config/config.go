@@ -1,0 +1,505 @@
+package config
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+
+	"github.com/pya-h/JobMate/internal/domain"
+)
+
+const (
+	DefaultDatabaseURLEnv = "JOBMATE_DATABASE_URL"
+	DefaultWorkspacesRoot = "./workspaces"
+)
+
+type Config struct {
+	Workspace    WorkspaceConfig    `toml:"workspace"`
+	Database     DatabaseConfig     `toml:"database"`
+	Discovery    DiscoveryConfig    `toml:"discovery"`
+	Humanizer    HumanizerConfig    `toml:"humanizer"`
+	Automation   AutomationConfig   `toml:"automation"`
+	Limits       LimitsConfig       `toml:"limits"`
+	Privacy      PrivacyConfig      `toml:"privacy"`
+	Answers      AnswersConfig      `toml:"answers"`
+	Resume       ResumeConfig       `toml:"resume"`
+	Schedule     ScheduleConfig     `toml:"schedule"`
+	Notify       NotifyConfig       `toml:"notify"`
+	Search       SearchConfig       `toml:"search"`
+	Browser      BrowserConfig      `toml:"browser"`
+	Sources      SourcesConfig      `toml:"sources"`
+	AI           AIConfig           `toml:"ai"`
+	Filters      FiltersConfig      `toml:"filters"`
+	Compensation CompensationConfig `toml:"compensation"`
+}
+
+type WorkspaceConfig struct {
+	WorkspacesRoot             string `toml:"workspaces_root"`
+	DefaultUser                string `toml:"default_user"`
+	KBDir                      string `toml:"kb_dir"`
+	StateDir                   string `toml:"state_dir"`
+	OutputDir                  string `toml:"output_dir"`
+	KBRefreshIntervalHours     int    `toml:"kb_refresh_interval_hours"`
+	SourceRefreshIntervalHours int    `toml:"source_refresh_interval_hours"`
+	MaxCandidatesPerRun        int    `toml:"max_candidates_per_run"`
+}
+
+type DatabaseConfig struct {
+	URLEnv   string `toml:"url_env"`
+	MaxConns int32  `toml:"max_conns"`
+}
+
+type DiscoveryConfig struct {
+	WebSourceRefreshIntervalHours int    `toml:"web_source_refresh_interval_hours"`
+	RegistryPackURL               string `toml:"registry_pack_url"`
+	DeadSourceFailureThreshold    int    `toml:"dead_source_failure_threshold"`
+}
+
+type HumanizerConfig struct {
+	Enabled                  bool `toml:"enabled"`
+	SanitizeInvisibleUnicode bool `toml:"sanitize_invisible_unicode"`
+	EnforceBurstiness        bool `toml:"enforce_burstiness"`
+	LearnFromEdits           bool `toml:"learn_from_edits"`
+}
+
+type AutomationConfig struct {
+	ApplyMode          domain.ApplyMode         `toml:"apply_mode"`
+	InteractivePrompts bool                     `toml:"interactive_prompts"`
+	CoverLetterPolicy  domain.CoverLetterPolicy `toml:"cover_letter_policy"`
+	OwnWordsPolicy     string                   `toml:"own_words_policy"`
+}
+
+type LimitsConfig struct {
+	DailyApplyCap          int   `toml:"daily_apply_cap"`
+	PerCompanyCooldownDays int   `toml:"per_company_cooldown_days"`
+	MaxAIRequestsPerRun    int   `toml:"max_ai_requests_per_run"`
+	DailyCloudTokenBudget  int64 `toml:"daily_cloud_token_budget"`
+}
+
+type PrivacyConfig struct {
+	RedactPIIForCloud      bool `toml:"redact_pii_for_cloud"`
+	AllowTrainingProviders bool `toml:"allow_training_providers"`
+}
+
+type AnswersConfig struct {
+	EEOPolicy         string `toml:"eeo_policy"`
+	HowDidYouHear     string `toml:"how_did_you_hear"`
+	SalaryAnswerStyle string `toml:"salary_answer_style"`
+}
+
+type ResumeConfig struct {
+	FontPtMin      float64 `toml:"font_pt_min"`
+	FontPtMax      float64 `toml:"font_pt_max"`
+	OngoingRoleEnd string  `toml:"ongoing_role_end"`
+	MaxPages       int     `toml:"max_pages"`
+}
+
+type ScheduleConfig struct {
+	DiscoverEveryHours int    `toml:"discover_every_hours"`
+	DigestTime         string `toml:"digest_time"`
+}
+
+type NotifyConfig struct {
+	Channels          []string `toml:"channels"`
+	TelegramTokenEnv  string   `toml:"telegram_token_env"`
+	TelegramChatIDEnv string   `toml:"telegram_chat_id_env"`
+}
+
+type SearchConfig struct {
+	SearXNGURL      string `toml:"searxng_url"`
+	SerperAPIKeyEnv string `toml:"serper_api_key_env"`
+	BraveAPIKeyEnv  string `toml:"brave_api_key_env"`
+	TavilyAPIKeyEnv string `toml:"tavily_api_key_env"`
+}
+
+type BrowserConfig struct {
+	Headless     bool   `toml:"headless"`
+	ChromiumPath string `toml:"chromium_path"`
+	MaxTabs      int    `toml:"max_tabs"`
+}
+
+type CustomSourceConfig struct {
+	Name    string `toml:"name"`
+	URL     string `toml:"url"`
+	Adapter string `toml:"adapter"`
+}
+
+type SourcesConfig struct {
+	RespectRobots bool                 `toml:"respect_robots"`
+	LinkedInGuest bool                 `toml:"linkedin_guest"`
+	Snowball      bool                 `toml:"snowball"`
+	Custom        []CustomSourceConfig `toml:"custom"`
+}
+
+type ProviderConfig struct {
+	Enabled          bool     `toml:"enabled"`
+	BaseURL          string   `toml:"base_url"`
+	ServeURL         string   `toml:"serve_url"`
+	Mode             string   `toml:"mode"`
+	APIKeyEnv        string   `toml:"api_key_env"`
+	AccountIDEnv     string   `toml:"account_id_env"`
+	AutoFree         bool     `toml:"auto_free"`
+	Models           []string `toml:"models"`
+	ExtraModels      []string `toml:"extra_models"`
+	CostTier         string   `toml:"cost_tier"`
+	MaxInFlight      int      `toml:"max_in_flight"`
+	TrainsOnFreeTier bool     `toml:"trains_on_free_tier"`
+}
+
+type CustomProviderConfig struct {
+	Name      string `toml:"name"`
+	BaseURL   string `toml:"base_url"`
+	APIKeyEnv string `toml:"api_key_env"`
+	Enabled   bool   `toml:"enabled"`
+}
+
+type CLIAgentConfig struct {
+	Name             string   `toml:"name"`
+	Command          []string `toml:"command"`
+	TrainsOnFreeTier bool     `toml:"trains_on_free_tier"`
+	Enabled          bool     `toml:"enabled"`
+}
+
+type CouncilConfig struct {
+	Enabled      bool                  `toml:"enabled"`
+	Trigger      domain.CouncilTrigger `toml:"trigger"`
+	ApplyToTasks []string              `toml:"apply_to_tasks"`
+	Proposers    []string              `toml:"proposers"`
+	Judge        string                `toml:"judge"`
+}
+
+type AIConfig struct {
+	Mode                   domain.AIMode             `toml:"mode"`
+	PinnedModel            string                    `toml:"pinned_model"`
+	ForceCheapForTrivial   bool                      `toml:"force_cheap_for_trivial"`
+	AutoDiscoverFreeModels bool                      `toml:"auto_discover_free_models"`
+	Providers              map[string]ProviderConfig `toml:"providers"`
+	Custom                 []CustomProviderConfig    `toml:"custom"`
+	CLIAgents              []CLIAgentConfig          `toml:"cli_agent"`
+	Council                CouncilConfig             `toml:"council"`
+}
+
+type LocationFilterConfig struct {
+	ResidenceCountry            string   `toml:"residence_country"`
+	AllowedRegions              []string `toml:"allowed_regions"`
+	MinTimezoneOverlapHours     int      `toml:"min_timezone_overlap_hours"`
+	RequiresEOROrContractor     bool     `toml:"requires_eor_or_contractor"`
+	DeepCountryRestrictionCheck bool     `toml:"deep_country_restriction_check"`
+}
+
+type FiltersConfig struct {
+	PrimaryTitles    []string             `toml:"primary_titles"`
+	PlanBTitles      []string             `toml:"plan_b_titles"`
+	ExcludedTerms    []string             `toml:"excluded_terms"`
+	WorkModes        []string             `toml:"work_modes"`
+	FreshnessMaxDays int                  `toml:"freshness_max_days"`
+	MinScore         float64              `toml:"min_score"`
+	Location         LocationFilterConfig `toml:"location"`
+}
+
+type CompensationConfig struct {
+	Currency    string  `toml:"currency"`
+	Period      string  `toml:"period"`
+	TaxBasis    string  `toml:"tax_basis"`
+	MinFloor    float64 `toml:"min_floor"`
+	TargetAsk   float64 `toml:"target_ask"`
+	IncludeOnCV bool    `toml:"include_on_cv"`
+	Strategy    string  `toml:"strategy"`
+}
+
+func Default() Config {
+	return Config{
+		Workspace: WorkspaceConfig{
+			WorkspacesRoot:             DefaultWorkspacesRoot,
+			DefaultUser:                "default",
+			KBDir:                      "./kb",
+			StateDir:                   "./state",
+			OutputDir:                  "./output",
+			KBRefreshIntervalHours:     24,
+			SourceRefreshIntervalHours: 12,
+			MaxCandidatesPerRun:        15,
+		},
+		Database: DatabaseConfig{
+			URLEnv:   DefaultDatabaseURLEnv,
+			MaxConns: 10,
+		},
+		Discovery: DiscoveryConfig{
+			WebSourceRefreshIntervalHours: 72,
+			DeadSourceFailureThreshold:    5,
+		},
+		Humanizer: HumanizerConfig{
+			Enabled:                  true,
+			SanitizeInvisibleUnicode: true,
+			EnforceBurstiness:        true,
+			LearnFromEdits:           true,
+		},
+		Automation: AutomationConfig{
+			ApplyMode:          domain.ApplyModePrepareOnly,
+			InteractivePrompts: true,
+			CoverLetterPolicy:  domain.CoverLetterWhenAskedOrUnknown,
+			OwnWordsPolicy:     "draft_and_handoff",
+		},
+		Limits: LimitsConfig{
+			DailyApplyCap:          10,
+			PerCompanyCooldownDays: 30,
+			MaxAIRequestsPerRun:    100,
+			DailyCloudTokenBudget:  200_000,
+		},
+		Privacy: PrivacyConfig{
+			RedactPIIForCloud:      true,
+			AllowTrainingProviders: false,
+		},
+		Answers: AnswersConfig{
+			EEOPolicy:         "decline",
+			HowDidYouHear:     "source_board",
+			SalaryAnswerStyle: "range_plus_ask",
+		},
+		Resume: ResumeConfig{
+			FontPtMin:      8.6,
+			FontPtMax:      9.5,
+			OngoingRoleEnd: "current_month",
+			MaxPages:       1,
+		},
+		Schedule: ScheduleConfig{
+			DiscoverEveryHours: 12,
+			DigestTime:         "09:00",
+		},
+		Notify: NotifyConfig{
+			Channels:          []string{"cli"},
+			TelegramTokenEnv:  "TELEGRAM_BOT_TOKEN",
+			TelegramChatIDEnv: "TELEGRAM_CHAT_ID",
+		},
+		Search: SearchConfig{
+			SerperAPIKeyEnv: "SERPER_API_KEY",
+			BraveAPIKeyEnv:  "BRAVE_API_KEY",
+			TavilyAPIKeyEnv: "TAVILY_API_KEY",
+		},
+		Browser: BrowserConfig{
+			Headless: true,
+			MaxTabs:  2,
+		},
+		Sources: SourcesConfig{
+			RespectRobots: true,
+			LinkedInGuest: false,
+			Snowball:      true,
+		},
+		AI: AIConfig{
+			Mode:                   domain.AIModeAuto,
+			ForceCheapForTrivial:   true,
+			AutoDiscoverFreeModels: true,
+			Providers: map[string]ProviderConfig{
+				"strata": {
+					Enabled:     true,
+					BaseURL:     "http://127.0.0.1:8080/v1",
+					CostTier:    "local_free",
+					MaxInFlight: 1,
+				},
+				"ollama": {
+					Enabled: false,
+					BaseURL: "http://127.0.0.1:11434/v1",
+				},
+				"openrouter": {
+					APIKeyEnv: "OPENROUTER_API_KEY",
+					AutoFree:  true,
+				},
+				"groq": {
+					APIKeyEnv: "GROQ_API_KEY",
+					AutoFree:  true,
+				},
+				"cloudflare": {
+					APIKeyEnv:    "CLOUDFLARE_API_TOKEN",
+					AccountIDEnv: "CLOUDFLARE_ACCOUNT_ID",
+					AutoFree:     true,
+				},
+				"gemini": {
+					APIKeyEnv:        "GEMINI_API_KEY",
+					AutoFree:         true,
+					TrainsOnFreeTier: true,
+				},
+				"github_models": {
+					APIKeyEnv: "GITHUB_TOKEN",
+					AutoFree:  true,
+				},
+				"nvidia": {
+					APIKeyEnv: "NVIDIA_API_KEY",
+					AutoFree:  true,
+				},
+				"openai": {
+					APIKeyEnv: "OPENAI_API_KEY",
+				},
+				"opencode": {
+					Mode:      "serve",
+					ServeURL:  "http://127.0.0.1:4096",
+					APIKeyEnv: "OPENCODE_API_KEY",
+					Enabled:   false,
+				},
+			},
+			Council: CouncilConfig{
+				Enabled:      true,
+				Trigger:      domain.CouncilAutoComplex,
+				ApplyToTasks: []string{"eligibility_deep", "cover_letter", "high_value_answers"},
+				Proposers:    []string{"strata:auto", "openrouter:auto_best_free"},
+				Judge:        "openrouter:auto_best_reasoning",
+			},
+		},
+		Filters: FiltersConfig{
+			WorkModes:        []string{"remote"},
+			FreshnessMaxDays: 14,
+			MinScore:         55.0,
+			Location: LocationFilterConfig{
+				AllowedRegions:              []string{"Worldwide", "Global", "EMEA", "Async"},
+				MinTimezoneOverlapHours:     4,
+				RequiresEOROrContractor:     true,
+				DeepCountryRestrictionCheck: true,
+			},
+		},
+		Compensation: CompensationConfig{
+			Currency:    "USD",
+			Period:      "annual",
+			TaxBasis:    "b2b_contractor",
+			IncludeOnCV: false,
+			Strategy:    "market_range_plus_recommended",
+		},
+	}
+}
+
+// Load parses path on top of defaults and rejects unknown TOML keys so typos
+// fail fast instead of silently disabling privacy or policy flags.
+func Load(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("read config %s: %w", path, err)
+	}
+	return Parse(data)
+}
+
+func Parse(data []byte) (Config, error) {
+	cfg := Default()
+	meta, err := toml.Decode(string(data), &cfg)
+	if err != nil {
+		return Config{}, domain.NewError(domain.ErrKindValidationFailed, "config.Parse", "invalid TOML syntax", err)
+	}
+	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, 0, len(undecoded))
+		for _, k := range undecoded {
+			keys = append(keys, k.String())
+		}
+		return Config{}, domain.NewError(
+			domain.ErrKindValidationFailed,
+			"config.Parse",
+			fmt.Sprintf("unknown config keys: %s", strings.Join(keys, ", ")),
+			domain.ErrValidationFailed,
+		)
+	}
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
+}
+
+func (c Config) Validate() error {
+	switch c.Automation.ApplyMode {
+	case domain.ApplyModePrepareOnly, domain.ApplyModeConfirmEach, domain.ApplyModeFullAuto:
+	default:
+		return invalid("automation.apply_mode", string(c.Automation.ApplyMode))
+	}
+	switch c.Automation.CoverLetterPolicy {
+	case domain.CoverLetterAlways, domain.CoverLetterWhenAsked, domain.CoverLetterWhenAskedOrUnknown, domain.CoverLetterNever:
+	default:
+		return invalid("automation.cover_letter_policy", string(c.Automation.CoverLetterPolicy))
+	}
+	switch c.AI.Mode {
+	case domain.AIModeAuto, domain.AIModePinned, domain.AIModeOfflineLocalOnly:
+	default:
+		return invalid("ai.mode", string(c.AI.Mode))
+	}
+	switch c.AI.Council.Trigger {
+	case domain.CouncilOff, domain.CouncilAutoComplex, domain.CouncilAlways:
+	default:
+		return invalid("ai.council.trigger", string(c.AI.Council.Trigger))
+	}
+	if c.Database.MaxConns <= 0 {
+		return invalid("database.max_conns", fmt.Sprintf("%d", c.Database.MaxConns))
+	}
+	if strings.TrimSpace(c.Database.URLEnv) == "" {
+		return invalid("database.url_env", "empty")
+	}
+	if c.Discovery.DeadSourceFailureThreshold <= 0 {
+		return invalid("discovery.dead_source_failure_threshold", fmt.Sprintf("%d", c.Discovery.DeadSourceFailureThreshold))
+	}
+	if c.Limits.DailyApplyCap < 0 || c.Limits.MaxAIRequestsPerRun < 0 || c.Limits.DailyCloudTokenBudget < 0 {
+		return invalid("limits", "negative limit value")
+	}
+	if c.Resume.FontPtMin <= 0 || c.Resume.FontPtMax < c.Resume.FontPtMin {
+		return invalid("resume.font_pt", fmt.Sprintf("%.2f..%.2f", c.Resume.FontPtMin, c.Resume.FontPtMax))
+	}
+	if c.Resume.MaxPages <= 0 {
+		return invalid("resume.max_pages", fmt.Sprintf("%d", c.Resume.MaxPages))
+	}
+	if c.Browser.MaxTabs <= 0 {
+		return invalid("browser.max_tabs", fmt.Sprintf("%d", c.Browser.MaxTabs))
+	}
+	// Reject accidental inline secrets where env-var names are expected.
+	if looksLikeSecretValue(c.Database.URLEnv) {
+		return domain.NewError(domain.ErrKindValidationFailed, "config.Validate", "database.url_env must name an env var, not contain a DSN", domain.ErrValidationFailed)
+	}
+	for name, prov := range c.AI.Providers {
+		if looksLikeSecretValue(prov.APIKeyEnv) {
+			return domain.NewError(domain.ErrKindValidationFailed, "config.Validate", fmt.Sprintf("ai.providers.%s.api_key_env must name an env var, not contain a secret", name), domain.ErrValidationFailed)
+		}
+	}
+	return nil
+}
+
+// ResolveDatabaseURL returns the DSN strictly from the configured environment variable.
+func (c Config) ResolveDatabaseURL(getenv func(string) string) (string, bool) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	if strings.TrimSpace(c.Database.URLEnv) == "" {
+		return "", false
+	}
+	val := strings.TrimSpace(getenv(c.Database.URLEnv))
+	return val, val != ""
+}
+
+// ResolveSecret returns the env var value without ever placing it in errors or logs.
+func ResolveSecret(envName string, getenv func(string) string) (string, bool) {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	name := strings.TrimSpace(envName)
+	if name == "" {
+		return "", false
+	}
+	val := strings.TrimSpace(getenv(name))
+	return val, val != ""
+}
+
+func (c Config) RenderStarterTOML() string {
+	var b strings.Builder
+	b.WriteString("# JobMate workspace configuration. Secrets are read strictly from env vars.\n\n")
+	if err := toml.NewEncoder(&b).Encode(c); err != nil {
+		// Encoding an in-memory Config struct with primitive fields cannot fail.
+		panic(fmt.Sprintf("encode starter config: %v", err))
+	}
+	return b.String()
+}
+
+func invalid(field, val string) error {
+	return domain.NewError(
+		domain.ErrKindValidationFailed,
+		"config.Validate",
+		fmt.Sprintf("invalid %s: %q", field, val),
+		domain.ErrValidationFailed,
+	)
+}
+
+func looksLikeSecretValue(s string) bool {
+	if s == "" {
+		return false
+	}
+	return strings.Contains(s, "://") || strings.Contains(s, "sk-") || strings.ContainsAny(s, " \t\n")
+}

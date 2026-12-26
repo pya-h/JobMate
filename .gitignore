@@ -1,0 +1,28 @@
+# Binaries and build outputs
+/bin/
+/jobmate
+*.exe
+*.out
+*.test
+coverage.out
+
+# Local workspaces and runtime state (never commit user KB, DB dumps, or outputs)
+/workspaces/
+/state/
+/output/
+
+# Secrets and local environment overrides
+.env
+.env.*
+!.env.example
+
+# Private notes and design scratch (also globally ignored)
+.stuff/
+.claude/
+
+# Editor and OS files
+.DS_Store
+*.swp
+*.swo
+.idea/
+.vscode/
