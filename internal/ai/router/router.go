@@ -404,8 +404,9 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp provider.GenerateResponse, promptHash string, tier domain.TaskTier) {
 	now := r.now()
 	r.mu.Lock()
-	r.reqCount++
 	if !p.IsLocal() {
+		// Track cloud-only requests so free local calls never exhaust cloud run caps.
+		r.reqCount++
 		r.cloudTok += int64(resp.TokensIn + resp.TokensOut)
 	}
 	st, ok := r.states[p.Name()]
@@ -465,7 +466,11 @@ func (r *Router) lookupCache(ctx context.Context, hash string) (provider.Generat
 	}
 	if r.opts.AIStore != nil {
 		e, found, err := r.opts.AIStore.PromptCacheGet(ctx, r.opts.UserID, hash)
-		if err == nil && found {
+		if err != nil {
+			r.reportStoreErr(err)
+			return provider.GenerateResponse{}, false
+		}
+		if found {
 			resp := provider.GenerateResponse{
 				Text:      e.Response,
 				Provider:  e.Provider,

@@ -155,7 +155,7 @@ func unanimousWithOverlap(valid []Proposal) (bool, string) {
 		if strings.ToUpper(strings.TrimSpace(p.Verdict)) != firstVerdict {
 			return false, ""
 		}
-		if len(evSet) > 0 && len(p.Evidence) > 0 {
+		if len(evSet) > 0 || len(p.Evidence) > 0 {
 			overlap := false
 			for _, ev := range p.Evidence {
 				if evSet[strings.ToLower(strings.TrimSpace(ev))] {

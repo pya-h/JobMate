@@ -12,6 +12,7 @@ import (
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/kb"
+	"github.com/pya-h/JobMate/internal/kb/miner"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/store"
 	"github.com/pya-h/JobMate/internal/store/backup"
@@ -63,6 +64,10 @@ func (s *Service) InitKB(userSlug string) ([]string, error) {
 }
 
 func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummary, error) {
+	return s.collectKBInternal(ctx, userSlug, true)
+}
+
+func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowAutoMine bool) (CollectSummary, error) {
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return CollectSummary{}, err
@@ -90,7 +95,15 @@ func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummar
 
 	if !res.WarmLoad {
 		st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
-		if dbErr == nil && st != nil {
+		if dbErr != nil {
+			s.events.Emit(Event{
+				Kind:      EventWarning,
+				Stage:     "collect",
+				Message:   fmt.Sprintf("skipping postgres KB sync: %v", dbErr),
+				UserSlug:  ws.UserSlug,
+				Timestamp: time.Now().UTC(),
+			})
+		} else if st != nil {
 			if owned {
 				defer st.Close()
 			}
@@ -114,6 +127,27 @@ func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummar
 					return summary, fmt.Errorf("sync answer bank item: %w", err)
 				}
 				summary.AnswerBankSync++
+			}
+			if ps, ok := st.(ports.PortfolioStore); ok {
+				for _, pp := range res.Compiled.ProudProjects {
+					if err := ps.UpsertProudProject(ctx, user.ID, pp, ""); err != nil {
+						return summary, fmt.Errorf("sync proud project: %w", err)
+					}
+				}
+				for _, sp := range res.Compiled.SolvedProblems {
+					if err := ps.UpsertSolvedProblem(ctx, user.ID, sp); err != nil {
+						return summary, fmt.Errorf("sync solved problem: %w", err)
+					}
+				}
+			}
+		}
+	}
+
+	if allowAutoMine && !res.WarmLoad && miner.HasLinks(res.Compiled.Identity.Links) {
+		mst, mErr := miner.LoadState(ws.StateDir)
+		if mErr == nil && mst.LinksHash != miner.LinksHash(res.Compiled.Identity.Links) {
+			if _, mineErr := s.MinePortfolio(ctx, ws.UserSlug, true, true); mineErr != nil {
+				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("stage 1.5 auto-mine skipped: %v", mineErr))
 			}
 		}
 	}

@@ -143,6 +143,7 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	}
 	for _, extra := range p.cfg.ExtraModels {
 		if extra != "" && !seen[extra] {
+			seen[extra] = true
 			models = append(models, ModelInfo{ID: extra, Provider: p.cfg.Name, IsFree: p.cfg.Local})
 		}
 	}

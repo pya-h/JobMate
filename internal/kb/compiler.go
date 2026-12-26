@@ -565,8 +565,12 @@ func parseProudProjects(body string, prov domain.Provenance) []domain.ProudProje
 		if summary == "" {
 			summary = sec.content
 		}
+		id := kv["id"]
+		if id == "" {
+			id = ProjectID(sec.title)
+		}
 		out = append(out, domain.ProudProject{
-			ID:                     fmt.Sprintf("pp-%s", compute.HashBLAKE3Hex([]byte(sec.title))[:8]),
+			ID:                     id,
 			Title:                  sec.title,
 			RepoURL:                kv["repo"],
 			LiveURL:                kv["live"],
@@ -592,8 +596,12 @@ func parseSolvedProblems(body string, prov domain.Provenance) []domain.SolvedPro
 		if strings.Contains(strings.ToUpper(sec.content), "[AUTO-MINED") {
 			status = domain.ItemAutoMined
 		}
+		id := kv["id"]
+		if id == "" {
+			id = ProblemID(sec.title)
+		}
 		out = append(out, domain.SolvedProblem{
-			ID:                   fmt.Sprintf("sp-%s", compute.HashBLAKE3Hex([]byte(sec.title))[:8]),
+			ID:                   id,
 			Title:                sec.title,
 			ProjectRef:           kv["project"],
 			CommitSHA:            kv["commit"],

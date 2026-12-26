@@ -3,7 +3,10 @@ package app
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/url"
 	"sort"
+	"strings"
 
 	"github.com/pya-h/JobMate/internal/ai/bench"
 	"github.com/pya-h/JobMate/internal/ai/cli_agent"
@@ -122,6 +125,9 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			info = append(info, pi)
 			continue
 		}
+		extraModels := make([]string, 0, len(pc.Models)+len(pc.ExtraModels))
+		extraModels = append(extraModels, pc.Models...)
+		extraModels = append(extraModels, pc.ExtraModels...)
 		active = append(active, provider.NewOpenAICompat(provider.OpenAICompatConfig{
 			Name:             name,
 			BaseURL:          baseURL,
@@ -131,7 +137,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			TrainsOnFreeTier: pc.TrainsOnFreeTier,
 			CostTier:         pc.CostTier,
 			Dialect:          dialect,
-			ExtraModels:      append(pc.Models, pc.ExtraModels...),
+			ExtraModels:      extraModels,
 			MaxInFlight:      pc.MaxInFlight,
 		}))
 		pi.Active = true
@@ -145,18 +151,41 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 		if !c.Enabled {
 			continue
 		}
+		local := isLoopbackURL(c.BaseURL)
+		if cfg.AI.Mode == "offline_local_only" && !local {
+			info = append(info, ProviderInfo{
+				Name:          c.Name,
+				Local:         false,
+				CostTier:      "custom",
+				SkippedReason: "blocked by offline_local_only",
+			})
+			continue
+		}
 		apiKey, _ := config.ResolveSecret(c.APIKeyEnv, s.getenv)
 		active = append(active, provider.NewOpenAICompat(provider.OpenAICompatConfig{
 			Name:    c.Name,
 			BaseURL: c.BaseURL,
 			APIKey:  apiKey,
-			Local:   true,
+			Local:   local,
 		}))
-		info = append(info, ProviderInfo{Name: c.Name, Local: true, Active: true, CostTier: "custom"})
+		info = append(info, ProviderInfo{Name: c.Name, Local: local, Active: true, CostTier: "custom"})
 	}
 
 	warnings := provider.DetectPortCollisions(endpoints)
 	return active, info, warnings
+}
+
+func isLoopbackURL(raw string) bool {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return false
+	}
+	host := u.Hostname()
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
 }
 
 func (s *Service) ListProviders(userSlug string) ([]ProviderInfo, []string, error) {

@@ -9,6 +9,7 @@ type EventKind string
 
 const (
 	EventProgress          EventKind = "progress"
+	EventWarning           EventKind = "warning"
 	EventProviderQuota     EventKind = "provider_quota"
 	EventQuestionQueued    EventKind = "question_queued"
 	EventApprovalRequested EventKind = "approval_requested"

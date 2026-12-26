@@ -81,4 +81,21 @@ func TestCouncilEarlyExitAndAnonymizedJudge(t *testing.T) {
 	if res2.JudgeSkipped || judge2.called != 1 || res2.FinalVerdict != "NEEDS_DEEP_RESEARCH" {
 		t.Fatalf("expected judge call and NEEDS_DEEP_RESEARCH, got %+v", res2)
 	}
+
+	// Case 3: Matching verdict where one proposer lacks evidence -> do not skip judge.
+	e1 := &staticProv{name: "strata", text: "ELIGIBLE|deel"}
+	e2 := &staticProv{name: "openrouter", text: "ELIGIBLE|"}
+	judge3 := &staticProv{name: "judge", text: "ELIGIBLE|verified"}
+	res3, err := council.Run(ctx, council.Spec{
+		Proposers: []provider.Provider{e1, e2},
+		Judge:     judge3,
+		Parse:     parseSimple,
+		Seed:      11,
+	}, provider.GenerateRequest{Prompt: "Check eligibility"})
+	if err != nil {
+		t.Fatalf("council missing-evidence path: %v", err)
+	}
+	if res3.JudgeSkipped || judge3.called != 1 {
+		t.Fatalf("expected judge call when one proposer omits evidence, got %+v", res3)
+	}
 }
