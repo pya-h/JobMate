@@ -1,0 +1,180 @@
+// Package snowball extracts organization slugs from observed ATS URLs to
+// register Type-B zero-token feeds automatically, and optionally seeds slugs
+// from the Common Crawl CDX index.
+package snowball
+
+import (
+	"net/url"
+	"strings"
+
+	"github.com/pya-h/JobMate/internal/sources/registry"
+)
+
+var ignoredSlugs = map[string]struct{}{
+	"v1": {}, "v2": {}, "v3": {}, "api": {}, "embed": {}, "jobs": {}, "careers": {},
+	"search": {}, "widget": {}, "static": {}, "assets": {}, "favicon.ico": {},
+	"robots.txt": {}, "sitemap.xml": {}, "login": {}, "signup": {}, "privacy": {},
+	"terms": {}, "pricing": {}, "about": {}, "blog": {}, "docs": {}, "help": {},
+	"www": {}, "app": {}, "boards": {}, "apply": {}, "posting-api": {}, "wday": {},
+}
+
+// ExtractSource inspects a single URL and returns a Type-B Source definition
+// if it belongs to a recognized public ATS board.
+func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return registry.Source{}, false
+	}
+	host := strings.ToLower(u.Hostname())
+	segs := pathSegments(u.Path)
+
+	makeSrc := func(adapter, slug, endpoint string) (registry.Source, bool) {
+		slug = strings.ToLower(strings.TrimSpace(slug))
+		if slug == "" || len(slug) > 80 {
+			return registry.Source{}, false
+		}
+		if _, skip := ignoredSlugs[slug]; skip {
+			return registry.Source{}, false
+		}
+		if strings.ContainsAny(slug, " \t\n/\\?#") {
+			return registry.Source{}, false
+		}
+		return registry.Source{
+			ID:               "snowball:" + adapter + ":" + slug,
+			Name:             prettySlug(slug),
+			Origin:           registry.OriginSnowball,
+			DiscoveredVia:    discoveredVia,
+			Adapter:          adapter,
+			EndpointURL:      endpoint,
+			RefreshIntervalS: registry.DefaultBaseIntervalS,
+			HealthScore:      0.9,
+			Status:           registry.StatusActive,
+		}, true
+	}
+
+	switch {
+	case host == "boards.greenhouse.io" || host == "job-boards.greenhouse.io":
+		if len(segs) >= 1 {
+			slug := segs[0]
+			if slug == "embed" && len(segs) >= 2 && segs[1] == "job_board" {
+				slug = u.Query().Get("for")
+			}
+			return makeSrc("greenhouse", slug, "https://boards-api.greenhouse.io/v1/boards/"+url.PathEscape(slug)+"/jobs?content=true")
+		}
+	case host == "boards.eu.greenhouse.io" || host == "job-boards.eu.greenhouse.io":
+		if len(segs) >= 1 {
+			slug := segs[0]
+			return makeSrc("greenhouse", slug, "https://boards-api.eu.greenhouse.io/v1/boards/"+url.PathEscape(slug)+"/jobs?content=true")
+		}
+	case host == "jobs.lever.co":
+		if len(segs) >= 1 {
+			slug := segs[0]
+			return makeSrc("lever", slug, "https://api.lever.co/v0/postings/"+url.PathEscape(slug)+"?mode=json")
+		}
+	case host == "jobs.eu.lever.co":
+		if len(segs) >= 1 {
+			slug := segs[0]
+			return makeSrc("lever", slug, "https://api.eu.lever.co/v0/postings/"+url.PathEscape(slug)+"?mode=json")
+		}
+	case host == "jobs.ashbyhq.com":
+		if len(segs) >= 1 {
+			slug := segs[0]
+			return makeSrc("ashby", slug, "https://api.ashbyhq.com/posting-api/job-board/"+url.PathEscape(slug)+"?includeCompensation=true")
+		}
+	case host == "apply.workable.com":
+		if len(segs) >= 1 {
+			slug := segs[0]
+			return makeSrc("workable", slug, "https://apply.workable.com/api/v3/accounts/"+url.PathEscape(slug)+"/jobs")
+		}
+	case host == "jobs.smartrecruiters.com":
+		if len(segs) >= 1 {
+			slug := segs[0]
+			return makeSrc("smartrecruiters", slug, "https://api.smartrecruiters.com/v1/companies/"+url.PathEscape(slug)+"/postings")
+		}
+	case strings.HasSuffix(host, ".recruitee.com"):
+		sub := strings.TrimSuffix(host, ".recruitee.com")
+		if sub != "" && !strings.Contains(sub, ".") {
+			return makeSrc("recruitee", sub, "https://"+host+"/api/offers/")
+		}
+	case strings.HasSuffix(host, ".jobs.personio.de") || strings.HasSuffix(host, ".jobs.personio.com"):
+		idx := strings.Index(host, ".jobs.personio.")
+		if idx > 0 {
+			sub := host[:idx]
+			if !strings.Contains(sub, ".") {
+				return makeSrc("personio", sub, "https://"+host+"/xml")
+			}
+		}
+	case strings.HasSuffix(host, ".myworkdayjobs.com"):
+		// {tenant}.wd{N}.myworkdayjobs.com/[en-US/]{site}/...
+		parts := strings.Split(host, ".")
+		if len(parts) >= 4 && strings.HasPrefix(parts[1], "wd") && len(segs) >= 1 {
+			tenant := parts[0]
+			site := segs[0]
+			if isLocaleSegment(site) && len(segs) >= 2 {
+				site = segs[1]
+			}
+			if site != "" && site != "job" && site != "details" {
+				return makeSrc("workday", tenant+"-"+site, "https://"+host+"/wday/cxs/"+url.PathEscape(tenant)+"/"+url.PathEscape(site)+"/jobs")
+			}
+		}
+	case strings.HasSuffix(host, ".bamboohr.com"):
+		sub := strings.TrimSuffix(host, ".bamboohr.com")
+		if sub != "" && !strings.Contains(sub, ".") {
+			return makeSrc("bamboohr", sub, "https://"+host+"/careers/list")
+		}
+	case strings.HasSuffix(host, ".breezy.hr"):
+		sub := strings.TrimSuffix(host, ".breezy.hr")
+		if sub != "" && !strings.Contains(sub, ".") {
+			return makeSrc("breezy", sub, "https://"+host+"/json")
+		}
+	case strings.HasSuffix(host, ".pinpointhq.com"):
+		sub := strings.TrimSuffix(host, ".pinpointhq.com")
+		if sub != "" && !strings.Contains(sub, ".") {
+			return makeSrc("pinpoint", sub, "https://"+host+"/postings.json")
+		}
+	}
+	return registry.Source{}, false
+}
+
+// ExtractBatch extracts deduplicated Type-B ATS sources from a batch of URLs.
+func ExtractBatch(urls []string, discoveredVia string) []registry.Source {
+	seen := make(map[string]struct{})
+	var out []registry.Source
+	for _, raw := range urls {
+		src, ok := ExtractSource(raw, discoveredVia)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[src.ID]; dup {
+			continue
+		}
+		seen[src.ID] = struct{}{}
+		out = append(out, src)
+	}
+	return out
+}
+
+func pathSegments(p string) []string {
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	out := make([]string, 0, len(parts))
+	for _, part := range parts {
+		if part != "" {
+			out = append(out, part)
+		}
+	}
+	return out
+}
+
+func isLocaleSegment(s string) bool {
+	return len(s) == 5 && s[2] == '-'
+}
+
+func prettySlug(slug string) string {
+	parts := strings.FieldsFunc(slug, func(r rune) bool { return r == '-' || r == '_' })
+	for i, p := range parts {
+		if len(p) > 0 {
+			parts[i] = strings.ToUpper(p[:1]) + p[1:]
+		}
+	}
+	return strings.Join(parts, " ")
+}

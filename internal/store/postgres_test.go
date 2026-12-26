@@ -209,3 +209,90 @@ func TestPostgresJobsApplicationsAndHumanizer(t *testing.T) {
 		t.Fatalf("TopRulesByModel: rules=%+v err=%v", topRules, err)
 	}
 }
+
+func TestPostgresSourcesPacksAndLSHBands(t *testing.T) {
+	dsn := os.Getenv("JOBMATE_TEST_DATABASE_URL")
+	if dsn == "" {
+		t.Skip("JOBMATE_TEST_DATABASE_URL not set")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	st, err := OpenPostgres(ctx, dsn, 4)
+	if err != nil {
+		t.Fatalf("OpenPostgres: %v", err)
+	}
+	defer st.Close()
+	if _, err := st.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate: %v", err)
+	}
+	user, err := st.EnsureUser(ctx, "pg-source-smoke")
+	if err != nil {
+		t.Fatalf("EnsureUser: %v", err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Second)
+	src := ports.SourceRecord{
+		ID:               "snowball:greenhouse:acme",
+		Name:             "Acme",
+		Origin:           "snowball",
+		DiscoveredVia:    "remotive",
+		Adapter:          "greenhouse",
+		EndpointURL:      "https://boards-api.greenhouse.io/v1/boards/acme/jobs?content=true",
+		RefreshIntervalS: 43200,
+		ETag:             `"e1"`,
+		LastPolledAt:     &now,
+		HealthScore:      0.95,
+		Status:           "active",
+	}
+	if err := st.UpsertSource(ctx, user.ID, src); err != nil {
+		t.Fatalf("UpsertSource: %v", err)
+	}
+	gotSrc, found, err := st.GetSource(ctx, user.ID, src.ID)
+	if err != nil || !found || gotSrc.ETag != `"e1"` {
+		t.Fatalf("GetSource: found=%v err=%v src=%+v", found, err, gotSrc)
+	}
+	list, err := st.ListSources(ctx, user.ID, "active")
+	if err != nil || len(list) == 0 {
+		t.Fatalf("ListSources: len=%d err=%v", len(list), err)
+	}
+
+	const h uint64 = 0xFEDCBA9876543210
+	job := domain.NormalizedJob{
+		CanonicalID:     "lsh-job-1",
+		SimHash64:       h,
+		Title:           "Staff Go Engineer",
+		NormalizedTitle: "staff go engineer",
+		Company:         "Acme",
+		CompanySlug:     "acme",
+		ApplyURL:        "https://boards.greenhouse.io/acme/jobs/777",
+		ATSType:         "greenhouse",
+		FirstSeenAt:     now,
+		LastSeenAt:      now,
+	}
+	if err := st.UpsertJob(ctx, user.ID, job); err != nil {
+		t.Fatalf("UpsertJob: %v", err)
+	}
+	// Query with only band3 matching (high bit set) -> must still find the job.
+	cands, err := st.ListJobsBySimHashBands(ctx, user.ID, [4]uint16{0, 0, 0, 0xFEDC}, "acme")
+	if err != nil || len(cands) == 0 || cands[0].CanonicalID != "lsh-job-1" {
+		t.Fatalf("ListJobsBySimHashBands: cands=%+v err=%v", cands, err)
+	}
+
+	pack := ports.RegistryPackRecord{
+		PackID:    "core-test",
+		Version:   "1.0.0",
+		Checksum:  "sha256:abcd",
+		SourceURL: "https://example.com/pack.json",
+	}
+	if err := st.UpsertRegistryPack(ctx, user.ID, pack); err != nil {
+		t.Fatalf("UpsertRegistryPack: %v", err)
+	}
+	packsList, err := st.ListRegistryPacks(ctx, user.ID)
+	if err != nil || len(packsList) == 0 || packsList[0].PackID != "core-test" {
+		t.Fatalf("ListRegistryPacks: packs=%+v err=%v", packsList, err)
+	}
+	if err := st.DeleteSource(ctx, user.ID, src.ID); err != nil {
+		t.Fatalf("DeleteSource: %v", err)
+	}
+}
