@@ -1,0 +1,169 @@
+package apply
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"go.uber.org/goleak"
+
+	"github.com/pya-h/JobMate/internal/browser/cdp"
+	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/form"
+	"github.com/pya-h/JobMate/internal/workspace"
+)
+
+type fakeSubmitter struct {
+	res cdp.SubmitResult
+	err error
+}
+
+func (f fakeSubmitter) SubmitForm(_ context.Context, _ string, _ []cdp.SubmitField) (cdp.SubmitResult, error) {
+	return f.res, f.err
+}
+
+func TestExecuteFourModesAndAtomicTransitions(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	ws, err := workspace.Resolve(t.TempDir(), "tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	cleanCap := form.CaptureResult{
+		Schema: domain.CapturedFormSchema{
+			Capturability: domain.CapturabilityFull,
+			Fields: []domain.FormField{
+				{ID: "email", Name: "email", Label: "Email", InputType: "email", Required: true, SuggestedValue: "jordan@example.test"},
+			},
+		},
+	}
+
+	// 1. Clean full_auto moves atomically to applied/ with receipt.
+	out1, err := Execute(context.Background(), Request{
+		Workspace: ws,
+		Slug:      "acme-go-1",
+		ApplyURL:  "http://127.0.0.1/form1",
+		Capture:   cleanCap,
+		Policy:    Policy{ApplyMode: domain.ApplyModeFullAuto, DailyApplyCap: 5},
+		QAClean:   true,
+		Submitter: fakeSubmitter{res: cdp.SubmitResult{Submitted: true, ReceiptPNG: []byte("png-data")}},
+		Now:       func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("full_auto failed: %v", err)
+	}
+	if out1.State != domain.StateApplied || !out1.Submitted {
+		t.Fatalf("expected APPLIED, got %+v", out1)
+	}
+	if _, err := os.Stat(filepath.Join(ws.AppliedDir, "acme-go-1", "submission-receipt.png")); err != nil {
+		t.Fatalf("expected submission receipt in applied dir: %v", err)
+	}
+
+	// 2. confirm_each awaits approval, then completes after approval.
+	out2, err := Execute(context.Background(), Request{
+		Workspace: ws,
+		Slug:      "beta-go-2",
+		ApplyURL:  "http://127.0.0.1/form2",
+		Capture:   cleanCap,
+		Policy:    Policy{ApplyMode: domain.ApplyModeConfirmEach, DailyApplyCap: 5},
+		QAClean:   true,
+		Submitter: fakeSubmitter{res: cdp.SubmitResult{Submitted: true, ReceiptPNG: []byte("png-2")}},
+		Now:       func() time.Time { return now },
+	})
+	if err != nil || !out2.AwaitApproval || out2.State != domain.StateAwaitingApproval {
+		t.Fatalf("expected awaiting approval, got %+v err=%v", out2, err)
+	}
+	out2Approved, err := Execute(context.Background(), Request{
+		Workspace:    ws,
+		Slug:         "beta-go-2",
+		ApplyURL:     "http://127.0.0.1/form2",
+		Capture:      cleanCap,
+		Policy:       Policy{ApplyMode: domain.ApplyModeConfirmEach, DailyApplyCap: 5},
+		QAClean:      true,
+		UserApproved: true,
+		Submitter:    fakeSubmitter{res: cdp.SubmitResult{Submitted: true, ReceiptPNG: []byte("png-2")}},
+		Now:          func() time.Time { return now },
+	})
+	if err != nil || out2Approved.State != domain.StateApplied {
+		t.Fatalf("expected applied after approval, got %+v err=%v", out2Approved, err)
+	}
+
+	// 3. own-words lands in pending/ with handoff.json.
+	owCap := cleanCap
+	owCap.Schema.HasOwnWordsClause = true
+	owCap.Schema.OwnWordsExcerpt = "only my own words"
+	out3, err := Execute(context.Background(), Request{
+		Workspace: ws,
+		Slug:      "gamma-ow-3",
+		ApplyURL:  "http://127.0.0.1/form3",
+		Capture:   owCap,
+		Policy:    Policy{ApplyMode: domain.ApplyModeFullAuto},
+		QAClean:   true,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil || out3.Blocker != domain.BlockerOwnWordsRequired || out3.State != domain.StateManualHandoff {
+		t.Fatalf("expected OWN_WORDS_REQUIRED handoff, got %+v err=%v", out3, err)
+	}
+	raw, err := os.ReadFile(out3.HandoffPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hp HandoffPayload
+	if err := json.Unmarshal(raw, &hp); err != nil || hp.Blocker != domain.BlockerOwnWordsRequired {
+		t.Fatalf("unexpected handoff.json: %s err=%v", string(raw), err)
+	}
+
+	// 4. CAPTCHA lands in pending/ with BLOCKED_ANTIBOT handoff.json.
+	botCap := cleanCap
+	botCap.HasAntiBotGate = true
+	botCap.AntiBotDetail = "Cloudflare Turnstile detected"
+	out4, err := Execute(context.Background(), Request{
+		Workspace: ws,
+		Slug:      "delta-bot-4",
+		ApplyURL:  "http://127.0.0.1/form4",
+		Capture:   botCap,
+		Policy:    Policy{ApplyMode: domain.ApplyModeFullAuto},
+		QAClean:   true,
+		Now:       func() time.Time { return now },
+	})
+	if err != nil || out4.Blocker != domain.BlockerAntiBot {
+		t.Fatalf("expected BLOCKED_ANTIBOT handoff, got %+v err=%v", out4, err)
+	}
+
+	// 5. Archive transition.
+	archDir, err := TransitionFolder(ws, "delta-bot-4", ws.ArchiveDir)
+	if err != nil {
+		t.Fatalf("archive transition failed: %v", err)
+	}
+	if _, err := os.Stat(archDir); err != nil {
+		t.Fatalf("expected archived dir at %s: %v", archDir, err)
+	}
+}
+
+func TestCheckPreconditionsCapAndCooldown(t *testing.T) {
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+	last := now.Add(-2 * 24 * time.Hour)
+	cleanCap := form.CaptureResult{Schema: domain.CapturedFormSchema{Capturability: domain.CapturabilityFull}}
+
+	if bl, _, _ := CheckPreconditions(Request{
+		Capture: cleanCap,
+		QAClean: true,
+		Policy:  Policy{ApplyMode: domain.ApplyModeFullAuto, DailyApplyCap: 3, AppliedToday: 3},
+	}, now); bl != domain.BlockerDailyCapReached {
+		t.Fatalf("expected daily cap blocker, got %s", bl)
+	}
+	if bl, _, _ := CheckPreconditions(Request{
+		Capture: cleanCap,
+		QAClean: true,
+		Policy:  Policy{ApplyMode: domain.ApplyModeFullAuto, PerCompanyCooldownDays: 30, CompanyLastAppliedAt: &last},
+	}, now); bl != domain.BlockerDailyCapReached {
+		t.Fatalf("expected cooldown blocker, got %s", bl)
+	}
+}

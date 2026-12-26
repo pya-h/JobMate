@@ -87,6 +87,12 @@ func NewRootCmd(svc *app.Service, out, errOut io.Writer) *cobra.Command {
 	root.AddCommand(newDigestCmd(r))
 	root.AddCommand(newResearchCmd(r))
 	root.AddCommand(newFormCmd(r))
+	root.AddCommand(newRunCmd(r))
+	root.AddCommand(newApproveCmd(r))
+	root.AddCommand(newMarkCmd(r))
+	root.AddCommand(newArchiveCmd(r))
+	root.AddCommand(newReportCmd(r))
+	root.AddCommand(newPrepCmd(r))
 
 	if svc != nil {
 		svc.SetCommandCatalog(ExportCatalog(root))
