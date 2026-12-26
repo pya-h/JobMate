@@ -171,6 +171,37 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 		info = append(info, ProviderInfo{Name: c.Name, Local: local, Active: true, CostTier: "custom"})
 	}
 
+	for _, ag := range cfg.AI.CLIAgents {
+		pi := ProviderInfo{
+			Name:             ag.Name,
+			Local:            false,
+			CostTier:         "cli_agent_free",
+			TrainsOnFreeTier: ag.TrainsOnFreeTier,
+		}
+		if !ag.Enabled {
+			pi.SkippedReason = "disabled"
+			info = append(info, pi)
+			continue
+		}
+		if cfg.AI.Mode == "offline_local_only" {
+			pi.SkippedReason = "blocked by offline_local_only"
+			info = append(info, pi)
+			continue
+		}
+		if !cfg.Privacy.AllowTrainingProviders && ag.TrainsOnFreeTier {
+			pi.SkippedReason = "blocked by privacy.allow_training_providers=false"
+			info = append(info, pi)
+			continue
+		}
+		active = append(active, cli_agent.NewAdapter(cli_agent.Config{
+			Name:             ag.Name,
+			Command:          append([]string(nil), ag.Command...),
+			TrainsOnFreeTier: ag.TrainsOnFreeTier,
+		}))
+		pi.Active = true
+		info = append(info, pi)
+	}
+
 	warnings := provider.DetectPortCollisions(endpoints)
 	return active, info, warnings
 }

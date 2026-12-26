@@ -7,7 +7,10 @@ if ! command -v "$GO_BIN" >/dev/null 2>&1 && [[ -x /usr/local/go/bin/go ]]; then
 else
   GO_BIN="$(command -v "$GO_BIN")"
 fi
-GOFMT_BIN="$(dirname "$GO_BIN")/gofmt"
+GO_DIR="$(dirname "$GO_BIN")"
+GOPATH_BIN="$("$GO_BIN" env GOPATH)/bin"
+export PATH="$GO_DIR:$GOPATH_BIN:$PATH"
+GOFMT_BIN="$GO_DIR/gofmt"
 
 echo "==> gofmt check"
 unformatted="$("$GOFMT_BIN" -l .)"

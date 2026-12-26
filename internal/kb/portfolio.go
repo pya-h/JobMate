@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 
 	"github.com/pya-h/JobMate/internal/compute"
@@ -80,10 +81,10 @@ func WriteProudProjectsFile(kbDir string, items []domain.ProudProject) error {
 	return writeKBFileAtomic(kbDir, ProudProjectsFile, []byte(sb.String()))
 }
 
-func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.ProudProject, error) {
+func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.ProudProject, bool, error) {
 	items, err := ReadProudProjectsFile(kbDir)
 	if err != nil {
-		return domain.ProudProject{}, err
+		return domain.ProudProject{}, false, err
 	}
 	if item.ID == "" {
 		item.ID = ProjectID(item.Title)
@@ -99,9 +100,12 @@ func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.Prou
 			(item.RepoURL != "" && strings.EqualFold(items[i].RepoURL, item.RepoURL)) {
 			// Preserve user-confirmed status and edits unless explicitly overwritten.
 			if items[i].Status == domain.ItemConfirmed && item.Status == domain.ItemAutoMined {
-				return items[i], nil
+				return items[i], false, nil
 			}
 			item.ID = items[i].ID
+			if reflect.DeepEqual(items[i], item) {
+				return items[i], false, nil
+			}
 			items[i] = item
 			replaced = true
 			break
@@ -111,9 +115,9 @@ func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.Prou
 		items = append(items, item)
 	}
 	if err := WriteProudProjectsFile(kbDir, items); err != nil {
-		return domain.ProudProject{}, err
+		return domain.ProudProject{}, false, err
 	}
-	return item, nil
+	return item, true, nil
 }
 
 func RemoveProudProjectFile(kbDir, idOrTitle string) (domain.ProudProject, bool, error) {
@@ -201,10 +205,10 @@ func WriteSolvedProblemsFile(kbDir string, items []domain.SolvedProblem) error {
 	return writeKBFileAtomic(kbDir, ComplexProblemsFile, []byte(sb.String()))
 }
 
-func UpsertSolvedProblemFile(kbDir string, item domain.SolvedProblem) (domain.SolvedProblem, error) {
+func UpsertSolvedProblemFile(kbDir string, item domain.SolvedProblem) (domain.SolvedProblem, bool, error) {
 	items, err := ReadSolvedProblemsFile(kbDir)
 	if err != nil {
-		return domain.SolvedProblem{}, err
+		return domain.SolvedProblem{}, false, err
 	}
 	if item.ID == "" {
 		item.ID = ProblemID(item.Title)
@@ -219,9 +223,12 @@ func UpsertSolvedProblemFile(kbDir string, item domain.SolvedProblem) (domain.So
 		if items[i].ID == item.ID || strings.EqualFold(items[i].Title, item.Title) ||
 			(item.CommitSHA != "" && strings.EqualFold(items[i].CommitSHA, item.CommitSHA)) {
 			if items[i].Status == domain.ItemConfirmed && item.Status == domain.ItemAutoMined {
-				return items[i], nil
+				return items[i], false, nil
 			}
 			item.ID = items[i].ID
+			if reflect.DeepEqual(items[i], item) {
+				return items[i], false, nil
+			}
 			items[i] = item
 			replaced = true
 			break
@@ -231,9 +238,9 @@ func UpsertSolvedProblemFile(kbDir string, item domain.SolvedProblem) (domain.So
 		items = append(items, item)
 	}
 	if err := WriteSolvedProblemsFile(kbDir, items); err != nil {
-		return domain.SolvedProblem{}, err
+		return domain.SolvedProblem{}, false, err
 	}
-	return item, nil
+	return item, true, nil
 }
 
 func RemoveSolvedProblemFile(kbDir, idOrTitle string) (domain.SolvedProblem, bool, error) {

@@ -108,6 +108,21 @@ func (s *PostgresStore) DeleteProudProject(ctx context.Context, userID int64, id
 	return tag.RowsAffected() > 0, nil
 }
 
+func (s *PostgresStore) DeleteProudProjectsNotIn(ctx context.Context, userID int64, keepIDs []string) error {
+	if len(keepIDs) == 0 {
+		_, err := s.pool.Exec(ctx, `DELETE FROM proud_projects WHERE user_id = $1`, userID)
+		if err != nil {
+			return domain.NewError(domain.ErrKindTransport, "store.DeleteProudProjectsNotIn", "clear proud_projects", err)
+		}
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM proud_projects WHERE user_id = $1 AND NOT (id = ANY($2))`, userID, keepIDs)
+	if err != nil {
+		return domain.NewError(domain.ErrKindTransport, "store.DeleteProudProjectsNotIn", "prune proud_projects", err)
+	}
+	return nil
+}
+
 func (s *PostgresStore) UpsertSolvedProblem(ctx context.Context, userID int64, p domain.SolvedProblem) error {
 	tagsJSON, err := marshalStringSlice(p.Tags)
 	if err != nil {
@@ -195,6 +210,21 @@ func (s *PostgresStore) DeleteSolvedProblem(ctx context.Context, userID int64, i
 		return false, domain.NewError(domain.ErrKindTransport, "store.DeleteSolvedProblem", "delete solved_problems", err)
 	}
 	return tag.RowsAffected() > 0, nil
+}
+
+func (s *PostgresStore) DeleteSolvedProblemsNotIn(ctx context.Context, userID int64, keepIDs []string) error {
+	if len(keepIDs) == 0 {
+		_, err := s.pool.Exec(ctx, `DELETE FROM solved_problems WHERE user_id = $1`, userID)
+		if err != nil {
+			return domain.NewError(domain.ErrKindTransport, "store.DeleteSolvedProblemsNotIn", "clear solved_problems", err)
+		}
+		return nil
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM solved_problems WHERE user_id = $1 AND NOT (id = ANY($2))`, userID, keepIDs)
+	if err != nil {
+		return domain.NewError(domain.ErrKindTransport, "store.DeleteSolvedProblemsNotIn", "prune solved_problems", err)
+	}
+	return nil
 }
 
 type rowScanner interface {

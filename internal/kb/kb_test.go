@@ -38,6 +38,8 @@ Timezone: UTC+00:00
 
 ## Links
 GitHub: https://github.com/example/alex
+- https://gitlab.com/alex-dev
+- https://blog.example.test
 
 ## Skills
 - Go | production | 5 | 2026
@@ -101,6 +103,15 @@ I build reliable Go and PostgreSQL backend systems.
 	if len(res1.Compiled.ProudProjects) != 1 || len(res1.Compiled.SolvedProblems) != 1 {
 		t.Fatalf("expected proud project and solved problem")
 	}
+	if len(res1.Compiled.Experiences) != 1 || res1.Compiled.Experiences[0].StartDate != "2023-01" || res1.Compiled.Experiences[0].EndDate != "2026-06" {
+		t.Fatalf("unexpected experience date parsing: %+v", res1.Compiled.Experiences)
+	}
+	if len(res1.Compiled.Experiences[0].Bullets) != 1 {
+		t.Fatalf("expected STAR lines excluded from Experience.Bullets, got %+v", res1.Compiled.Experiences[0].Bullets)
+	}
+	if len(res1.Compiled.Identity.Links.Custom) != 2 || res1.Compiled.Identity.Links.Custom[0] != "https://gitlab.com/alex-dev" || res1.Compiled.Identity.Links.Custom[1] != "https://blog.example.test" {
+		t.Fatalf("expected deterministic bare URL custom links, got %+v", res1.Compiled.Identity.Links.Custom)
+	}
 	if len(res1.AnswerBank) != 1 || len(res1.Preferences) != 1 || len(res1.Compiled.STARStories) != 1 {
 		t.Fatalf("expected answer bank, preference, and STAR story: ab=%d pref=%d star=%d", len(res1.AnswerBank), len(res1.Preferences), len(res1.Compiled.STARStories))
 	}
@@ -111,13 +122,16 @@ I build reliable Go and PostgreSQL backend systems.
 		t.Fatalf("expected non-zero voice profile metrics")
 	}
 
-	// Warm run: 0 changed files, 0 reparsed chunks.
+	// Warm run: 0 changed files, 0 reparsed chunks, AnswerBank & Preferences preserved.
 	res2, err := kb.Compile(ctx, kbDir, stateDir, compute.NewKBChunkParser())
 	if err != nil {
 		t.Fatalf("warm compile: %v", err)
 	}
 	if !res2.WarmLoad || res2.FilesRehashed != 0 || res2.ChunksReparsed != 0 {
 		t.Fatalf("expected warm hit with 0 reparsed chunks, got %+v", res2)
+	}
+	if len(res2.AnswerBank) != 1 || len(res2.Preferences) != 1 {
+		t.Fatalf("expected warm load to preserve AnswerBank & Preferences, got ab=%d pref=%d", len(res2.AnswerBank), len(res2.Preferences))
 	}
 
 	// Modify one heading only -> most chunks reused.

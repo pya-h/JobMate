@@ -98,3 +98,65 @@ printf '%s\n' '{"response":"ok-from-gemini"}'
 		t.Fatalf("unexpected response: %+v", resp)
 	}
 }
+
+func TestIsLocalDefaultFalseForOpenCodeServe(t *testing.T) {
+	ad := cli_agent.NewAdapter(cli_agent.Config{
+		Name:     "opencode",
+		Mode:     cli_agent.ModeOpenCodeServe,
+		ServeURL: "http://127.0.0.1:4096",
+	})
+	if ad.IsLocal() {
+		t.Fatalf("opencode serve can route to cloud models and must default IsLocal()=false")
+	}
+}
+
+func TestCustomCommandLeadingHyphenAndErrorClassification(t *testing.T) {
+	stub := writeStubScript(t, `
+printf '%s\n' "$*"
+`)
+	ad := cli_agent.NewAdapter(cli_agent.Config{
+		Name:    "custom-agent",
+		Command: []string{stub, "--model", "{{model}}", "--prompt", "{{prompt}}"},
+	})
+	resp, err := ad.Generate(context.Background(), provider.GenerateRequest{
+		Model:  "m-1",
+		Prompt: "hello world",
+	})
+	if err != nil {
+		t.Fatalf("custom command Generate: %v", err)
+	}
+	if !strings.Contains(resp.Text, "--model m-1 --prompt hello world") {
+		t.Fatalf("unexpected template substitution output: %q", resp.Text)
+	}
+
+	// Leading hyphen prompt in opencode run_cli must not be passed as raw flag.
+	flagStub := writeStubScript(t, `
+last=""
+for arg in "$@"; do last="$arg"; done
+case "$last" in
+  -*) echo "PARSED_AS_FLAG" >&2; exit 2 ;;
+esac
+printf '%s\n' '{"type":"text","text":"safe"}'
+`)
+	oc := cli_agent.NewAdapter(cli_agent.Config{
+		Name:   "opencode",
+		Mode:   cli_agent.ModeOpenCodeRunCLI,
+		Binary: flagStub,
+	})
+	resp2, err := oc.Generate(context.Background(), provider.GenerateRequest{Prompt: "--help"})
+	if err != nil || resp2.Text != "safe" {
+		t.Fatalf("leading-hyphen prompt failed: resp=%+v err=%v", resp2, err)
+	}
+
+	rateStub := writeStubScript(t, `echo "HTTP 429 rate limit exceeded" >&2; exit 1`)
+	rateAd := cli_agent.NewAdapter(cli_agent.Config{Name: "opencode", Mode: cli_agent.ModeOpenCodeRunCLI, Binary: rateStub})
+	if _, err := rateAd.Generate(context.Background(), provider.GenerateRequest{Prompt: "x"}); !domain.IsKind(err, domain.ErrKindRateLimited) {
+		t.Fatalf("expected RateLimited, got %v", err)
+	}
+
+	forbidStub := writeStubScript(t, `echo "403 unsupported region" >&2; exit 1`)
+	forbidAd := cli_agent.NewAdapter(cli_agent.Config{Name: "opencode", Mode: cli_agent.ModeOpenCodeRunCLI, Binary: forbidStub})
+	if _, err := forbidAd.Generate(context.Background(), provider.GenerateRequest{Prompt: "x"}); !domain.IsKind(err, domain.ErrKindRegionRefused) {
+		t.Fatalf("expected RegionRefused, got %v", err)
+	}
+}

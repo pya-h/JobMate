@@ -149,7 +149,7 @@ func Apply(ctx context.Context, kbDir, raw string, confirmed bool, at time.Time,
 
 	case CategoryProudProject:
 		proj := extractProject(cleaned, confirmed)
-		saved, err := kb.UpsertProudProjectFile(kbDir, proj)
+		saved, _, err := kb.UpsertProudProjectFile(kbDir, proj)
 		if err != nil {
 			return Result{}, fmt.Errorf("upsert proud project: %w", err)
 		}
@@ -158,7 +158,7 @@ func Apply(ctx context.Context, kbDir, raw string, confirmed bool, at time.Time,
 
 	case CategoryComplexProblem:
 		prob := extractProblem(cleaned, confirmed)
-		saved, err := kb.UpsertSolvedProblemFile(kbDir, prob)
+		saved, _, err := kb.UpsertSolvedProblemFile(kbDir, prob)
 		if err != nil {
 			return Result{}, fmt.Errorf("upsert solved problem: %w", err)
 		}

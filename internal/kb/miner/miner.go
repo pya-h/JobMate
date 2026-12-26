@@ -273,6 +273,9 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 			}
 		}
 		for _, kp := range compiled.Projects {
+			if isStarterPlaceholderProject(kp) {
+				continue
+			}
 			if kp.RepoURL != "" && existingURLs[strings.ToLower(kp.RepoURL)] {
 				continue
 			}
@@ -749,6 +752,32 @@ func buildSolvedProblem(repo ghRepo, detail ghCommitDetail, tags []string) domai
 	}
 }
 
+func isStarterPlaceholderProject(kp domain.Project) bool {
+	if strings.EqualFold(strings.TrimSpace(kp.Name), "Example Project") {
+		return true
+	}
+	return strings.Contains(strings.ToLower(kp.RepoURL), "github.com/example/")
+}
+
+func normalizeProfileURL(raw string) (*url.URL, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil, false
+	}
+	if !strings.Contains(s, "://") {
+		lower := strings.ToLower(s)
+		if strings.HasPrefix(lower, "github.com/") || strings.HasPrefix(lower, "www.github.com/") ||
+			strings.HasPrefix(lower, "gitlab.com/") || strings.HasPrefix(lower, "www.gitlab.com/") {
+			s = "https://" + s
+		}
+	}
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
+		return nil, false
+	}
+	return u, true
+}
+
 func extractGitHubTargets(links domain.IdentityLinks) (username string, repos []string) {
 	all := make([]string, 0, 1+len(links.Custom))
 	if links.GitHub != "" {
@@ -757,12 +786,8 @@ func extractGitHubTargets(links domain.IdentityLinks) (username string, repos []
 	all = append(all, links.Custom...)
 
 	for _, raw := range all {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		u, err := url.Parse(raw)
-		if err != nil || !strings.Contains(strings.ToLower(u.Host), "github.com") {
+		u, ok := normalizeProfileURL(raw)
+		if !ok || !strings.Contains(strings.ToLower(u.Host), "github.com") {
 			continue
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
@@ -776,15 +801,32 @@ func extractGitHubTargets(links domain.IdentityLinks) (username string, repos []
 }
 
 func extractGitLabUsers(links domain.IdentityLinks) []string {
+	all := make([]string, 0, 3+len(links.Custom))
+	if links.GitHub != "" {
+		all = append(all, links.GitHub)
+	}
+	if links.Portfolio != "" {
+		all = append(all, links.Portfolio)
+	}
+	if links.Website != "" {
+		all = append(all, links.Website)
+	}
+	all = append(all, links.Custom...)
+
+	seen := make(map[string]bool)
 	var users []string
-	for _, raw := range links.Custom {
-		u, err := url.Parse(strings.TrimSpace(raw))
-		if err != nil || !strings.Contains(strings.ToLower(u.Host), "gitlab.com") {
+	for _, raw := range all {
+		u, ok := normalizeProfileURL(raw)
+		if !ok || !strings.Contains(strings.ToLower(u.Host), "gitlab.com") {
 			continue
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(parts) == 1 && parts[0] != "" {
-			users = append(users, parts[0])
+		if len(parts) >= 1 && parts[0] != "" {
+			key := strings.ToLower(parts[0])
+			if !seen[key] {
+				seen[key] = true
+				users = append(users, parts[0])
+			}
 		}
 	}
 	return users

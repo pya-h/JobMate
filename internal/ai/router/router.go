@@ -47,6 +47,8 @@ type providerState struct {
 	cooldownUntil  time.Time
 	rpdUsed        int
 	tokensUsed     int64
+	modelRPD       map[string]int
+	modelTokens    map[string]int64
 	rpmRemaining   *int
 	models         []provider.ModelInfo
 }
@@ -57,15 +59,34 @@ type Router struct {
 	states   map[string]*providerState
 	order    []string
 	memCache map[string]provider.GenerateResponse
+	hydrated bool
 	reqCount int
 	cloudTok int64
 	callSeq  atomic.Uint64
 	now      func() time.Time
 }
 
+// ParseProviderModel splits "provider:model" specs while keeping bare model IDs
+// (including vendor/model slugs containing "/") intact.
+func ParseProviderModel(spec string) (prov, model string) {
+	s := strings.TrimSpace(spec)
+	if left, right, ok := strings.Cut(s, ":"); ok && left != "" && right != "" && !strings.Contains(left, "/") {
+		if strings.EqualFold(right, "auto") {
+			return left, ""
+		}
+		return left, right
+	}
+	return "", s
+}
+
 func New(opts Options, providers ...provider.Provider) *Router {
 	if opts.Mode == "" {
 		opts.Mode = domain.AIModeAuto
+	}
+	if opts.PinnedModel != "" && opts.PinnedProvider == "" {
+		prov, model := ParseProviderModel(opts.PinnedModel)
+		opts.PinnedProvider = prov
+		opts.PinnedModel = model
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -91,7 +112,11 @@ func (r *Router) Register(p provider.Provider) {
 	if _, exists := r.states[name]; !exists {
 		r.order = append(r.order, name)
 	}
-	r.states[name] = &providerState{prov: p}
+	r.states[name] = &providerState{
+		prov:        p,
+		modelRPD:    make(map[string]int),
+		modelTokens: make(map[string]int64),
+	}
 }
 
 func (r *Router) Providers() []provider.Provider {
@@ -136,12 +161,62 @@ func (r *Router) RefreshModels(ctx context.Context) map[string][]provider.ModelI
 	return out
 }
 
+func (r *Router) hydrateIfNeeded(ctx context.Context) {
+	r.mu.Lock()
+	if r.hydrated || r.opts.AIStore == nil {
+		r.mu.Unlock()
+		return
+	}
+	r.hydrated = true
+	r.mu.Unlock()
+
+	entries, err := r.opts.AIStore.ListQuotaLedger(ctx, r.opts.UserID)
+	if err != nil {
+		r.reportStoreErr(err)
+		return
+	}
+	now := r.now()
+
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, e := range entries {
+		if e.ResetAt != nil && !now.Before(*e.ResetAt) {
+			continue
+		}
+		st, ok := r.states[e.Provider]
+		if !ok || st == nil {
+			continue
+		}
+		if st.modelRPD == nil {
+			st.modelRPD = make(map[string]int)
+		}
+		if st.modelTokens == nil {
+			st.modelTokens = make(map[string]int64)
+		}
+		st.modelRPD[e.Model] = e.RPDUsedToday
+		st.modelTokens[e.Model] = e.TokensUsedDay
+		st.rpdUsed += e.RPDUsedToday
+		st.tokensUsed += e.TokensUsedDay
+		if !st.prov.IsLocal() {
+			r.cloudTok += e.TokensUsedDay
+		}
+		if e.CooldownUntil != nil && now.Before(*e.CooldownUntil) && e.CooldownUntil.After(st.cooldownUntil) {
+			st.cooldownUntil = *e.CooldownUntil
+		}
+	}
+}
+
 func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (provider.GenerateResponse, error) {
 	if req.Tier == domain.TierDeterministic {
 		return provider.GenerateResponse{}, domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "T0_DETERMINISTIC tasks must not invoke LLMs", domain.ErrValidationFailed)
 	}
+	r.hydrateIfNeeded(ctx)
 
-	promptHash := compute.HashBLAKE3Hex([]byte(string(req.Tier) + "\n" + req.System + "\n" + req.Prompt + "\n" + string(req.JSONSchema)))
+	pinKey := ""
+	if r.opts.Mode == domain.AIModePinned && (req.Tier != domain.TierNano || !r.opts.ForceCheapForTrivial) {
+		pinKey = r.opts.PinnedProvider + ":" + r.opts.PinnedModel
+	}
+	promptHash := compute.HashBLAKE3Hex([]byte(string(req.Tier) + "\n" + req.Model + "\n" + pinKey + "\n" + req.System + "\n" + req.Prompt + "\n" + string(req.JSONSchema)))
 	if cached, ok := r.lookupCache(ctx, promptHash); ok {
 		return cached, nil
 	}
@@ -175,9 +250,13 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 			}
 		}
 
-		// Force empty model on downshifted T1 calls unless caller pinned a cheap model.
-		if req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial && cand.Name() != r.opts.PinnedProvider {
-			dispatchReq.Model = r.firstFreeModel(cand.Name())
+		if req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial {
+			if fm := r.firstFreeModel(cand.Name()); fm != "" {
+				dispatchReq.Model = fm
+			}
+		} else if dispatchReq.Model == "" && r.opts.Mode == domain.AIModePinned && r.opts.PinnedModel != "" &&
+			(r.opts.PinnedProvider == "" || cand.Name() == r.opts.PinnedProvider) {
+			dispatchReq.Model = r.opts.PinnedModel
 		}
 
 		resp, err := cand.Generate(ctx, dispatchReq)
@@ -353,7 +432,11 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 		outcome = "disabled_403"
 		errKind = string(domain.ErrKindRegionRefused)
 	case domain.IsKind(err, domain.ErrKindRateLimited):
-		st.cooldownUntil = now.Add(defaultCooldown)
+		cd := domain.RetryAfter(err)
+		if cd <= 0 {
+			cd = defaultCooldown
+		}
+		st.cooldownUntil = now.Add(cd)
 		outcome = "rate_limited"
 		errKind = string(domain.ErrKindRateLimited)
 	case domain.IsKind(err, domain.ErrKindAuthRequired):
@@ -361,10 +444,11 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 		outcome = "auth_required"
 		errKind = string(domain.ErrKindAuthRequired)
 	}
+	mKey := modelOrDefault(model)
 	cooldown := st.cooldownUntil
 	disabled := st.disabledReason
-	rpdUsed := st.rpdUsed
-	tokUsed := st.tokensUsed
+	rpdUsed := st.modelRPD[mKey]
+	tokUsed := st.modelTokens[mKey]
 	r.mu.Unlock()
 
 	if r.opts.AIStore != nil {
@@ -376,7 +460,7 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 		resetAt := NextResetClock(p.Name(), now)
 		if err := r.opts.AIStore.UpsertQuotaLedger(ctx, r.opts.UserID, ports.QuotaLedgerEntry{
 			Provider:       p.Name(),
-			Model:          modelOrDefault(model),
+			Model:          mKey,
 			RPDUsedToday:   rpdUsed,
 			TokensUsedDay:  tokUsed,
 			CooldownUntil:  cdPtr,
@@ -391,7 +475,7 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 			PromptHash: promptHash,
 			Tier:       string(tier),
 			Provider:   p.Name(),
-			Model:      modelOrDefault(model),
+			Model:      mKey,
 			Outcome:    outcome,
 			ErrorKind:  errKind,
 			CreatedAt:  now,
@@ -403,6 +487,7 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 
 func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp provider.GenerateResponse, promptHash string, tier domain.TaskTier) {
 	now := r.now()
+	mKey := modelOrDefault(resp.Model)
 	r.mu.Lock()
 	if !p.IsLocal() {
 		// Track cloud-only requests so free local calls never exhaust cloud run caps.
@@ -414,8 +499,17 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 		r.mu.Unlock()
 		return
 	}
+	if st.modelRPD == nil {
+		st.modelRPD = make(map[string]int)
+	}
+	if st.modelTokens == nil {
+		st.modelTokens = make(map[string]int64)
+	}
+	tok := int64(resp.TokensIn + resp.TokensOut)
 	st.rpdUsed++
-	st.tokensUsed += int64(resp.TokensIn + resp.TokensOut)
+	st.tokensUsed += tok
+	st.modelRPD[mKey]++
+	st.modelTokens[mKey] += tok
 	if resp.RateLimits.RemainingRequests != nil {
 		v := *resp.RateLimits.RemainingRequests
 		st.rpmRemaining = &v
@@ -423,15 +517,15 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 	if resp.RateLimits.RetryAfter > 0 {
 		st.cooldownUntil = now.Add(resp.RateLimits.RetryAfter)
 	}
-	rpdUsed := st.rpdUsed
-	tokUsed := st.tokensUsed
+	rpdUsed := st.modelRPD[mKey]
+	tokUsed := st.modelTokens[mKey]
 	rpmRem := st.rpmRemaining
 	r.mu.Unlock()
 
 	if r.opts.AIStore != nil {
 		if err := r.opts.AIStore.UpsertQuotaLedger(ctx, r.opts.UserID, ports.QuotaLedgerEntry{
 			Provider:      p.Name(),
-			Model:         modelOrDefault(resp.Model),
+			Model:         mKey,
 			RPDUsedToday:  rpdUsed,
 			TokensUsedDay: tokUsed,
 			RPMRemaining:  rpmRem,
@@ -445,7 +539,7 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 			PromptHash: promptHash,
 			Tier:       string(tier),
 			Provider:   p.Name(),
-			Model:      modelOrDefault(resp.Model),
+			Model:      mKey,
 			TokensIn:   resp.TokensIn,
 			TokensOut:  resp.TokensOut,
 			LatencyMs:  int(resp.LatencyMs),

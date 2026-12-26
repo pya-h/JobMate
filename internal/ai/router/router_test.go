@@ -46,7 +46,8 @@ func (m *mockProv) HealthCheck(context.Context) provider.HealthStatus {
 }
 
 type memAIStore struct {
-	calls []ports.AICallRecord
+	calls  []ports.AICallRecord
+	ledger map[string]ports.QuotaLedgerEntry
 }
 
 func (s *memAIStore) PromptCacheGet(context.Context, int64, string) (ports.PromptCacheEntry, bool, error) {
@@ -57,11 +58,19 @@ func (s *memAIStore) RecordAICall(_ context.Context, _ int64, rec ports.AICallRe
 	s.calls = append(s.calls, rec)
 	return nil
 }
-func (s *memAIStore) UpsertQuotaLedger(context.Context, int64, ports.QuotaLedgerEntry) error {
+func (s *memAIStore) UpsertQuotaLedger(_ context.Context, _ int64, entry ports.QuotaLedgerEntry) error {
+	if s.ledger == nil {
+		s.ledger = make(map[string]ports.QuotaLedgerEntry)
+	}
+	s.ledger[entry.Provider+":"+entry.Model] = entry
 	return nil
 }
 func (s *memAIStore) ListQuotaLedger(context.Context, int64) ([]ports.QuotaLedgerEntry, error) {
-	return nil, nil
+	out := make([]ports.QuotaLedgerEntry, 0, len(s.ledger))
+	for _, e := range s.ledger {
+		out = append(out, e)
+	}
+	return out, nil
 }
 
 func TestFailover429Permanent403PrivacyAndBatching(t *testing.T) {
@@ -187,5 +196,120 @@ func TestFailover429Permanent403PrivacyAndBatching(t *testing.T) {
 	cReset := router.NextResetClock("cloudflare", testkit.FixedUTC)
 	if gReset.Equal(*cReset) {
 		t.Fatalf("expected Gemini (Pacific) and Cloudflare (UTC) reset clocks to differ")
+	}
+}
+
+func TestRetryAfterHydrationAndPinnedModelDownshift(t *testing.T) {
+	ctx := context.Background()
+	now := testkit.FixedUTC
+	cdUntil := now.Add(2 * time.Minute)
+	expiredReset := now.Add(-1 * time.Hour)
+	futureReset := now.Add(6 * time.Hour)
+
+	store := &memAIStore{
+		ledger: map[string]ports.QuotaLedgerEntry{
+			"openrouter:paid-x": {
+				Provider:      "openrouter",
+				Model:         "paid-x",
+				RPDUsedToday:  4,
+				TokensUsedDay: 500,
+				ResetAt:       &futureReset,
+			},
+			"groq:free-m": {
+				Provider:      "groq",
+				Model:         "free-m",
+				RPDUsedToday:  2,
+				TokensUsedDay: 100,
+				CooldownUntil: &cdUntil,
+				ResetAt:       &futureReset,
+			},
+			"expired:old": {
+				Provider:      "expired",
+				Model:         "old",
+				RPDUsedToday:  99,
+				TokensUsedDay: 99999,
+				CooldownUntil: &cdUntil,
+				ResetAt:       &expiredReset,
+			},
+		},
+	}
+
+	pOR := &mockProv{
+		name:     "openrouter",
+		costTier: "cloud_free",
+		fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+			if req.Model == "trigger-rl" {
+				return provider.GenerateResponse{}, domain.NewError(domain.ErrKindRateLimited, "mock", "429", domain.ErrRateLimited).WithRetryAfter(9 * time.Second)
+			}
+			return provider.GenerateResponse{Text: "ok:" + req.Model, Provider: "openrouter", Model: req.Model, TokensIn: 10, TokensOut: 5}, nil
+		},
+	}
+	pGroq := &mockProv{
+		name:     "groq",
+		costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "groq", Provider: "groq", Model: "free-m"}, nil
+		},
+	}
+	pExp := &mockProv{
+		name:     "expired",
+		costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "exp", Provider: "expired", Model: "old"}, nil
+		},
+	}
+
+	rt := router.New(router.Options{
+		Mode:                  domain.AIModePinned,
+		PinnedModel:           "openrouter:paid-x",
+		ForceCheapForTrivial:  true,
+		DailyCloudTokenBudget: 10000,
+		AIStore:               store,
+		UserID:                1,
+		Now:                   func() time.Time { return now },
+	}, pOR, pGroq, pExp)
+	rt.RefreshModels(ctx)
+
+	// T2_STANDARD uses parsed PinnedModel ("paid-x") and accumulates on hydrated count (4 -> 5).
+	resp, err := rt.Generate(ctx, provider.GenerateRequest{Tier: domain.TierStandard, Prompt: "deep task"})
+	if err != nil {
+		t.Fatalf("pinned standard Generate: %v", err)
+	}
+	if resp.Text != "ok:paid-x" {
+		t.Fatalf("expected pinned model paid-x, got %q", resp.Text)
+	}
+	if got := store.ledger["openrouter:paid-x"]; got.RPDUsedToday != 5 || got.TokensUsedDay != 515 {
+		t.Fatalf("expected hydrated ledger increment to (5, 515), got %+v", got)
+	}
+
+	// T1_NANO downshifts even when candidate is PinnedProvider.
+	respNano, err := rt.Generate(ctx, provider.GenerateRequest{Tier: domain.TierNano, Prompt: "tiny task"})
+	if err != nil {
+		t.Fatalf("nano downshift Generate: %v", err)
+	}
+	if respNano.Text != "ok:openrouter-free" {
+		t.Fatalf("expected free model downshift on pinned provider, got %q", respNano.Text)
+	}
+
+	// Retry-After duration propagates into persisted cooldown_until.
+	_, _ = rt.Generate(ctx, provider.GenerateRequest{Tier: domain.TierStandard, Model: "trigger-rl", Prompt: "hit 429"})
+	rlEntry := store.ledger["openrouter:trigger-rl"]
+	if rlEntry.CooldownUntil == nil || !rlEntry.CooldownUntil.Equal(now.Add(9*time.Second)) {
+		t.Fatalf("expected Retry-After cooldown %v, got %+v", now.Add(9*time.Second), rlEntry.CooldownUntil)
+	}
+
+	// Next T1_NANO request fails over past cooled-down openrouter & groq to expired (reset) provider.
+	respFailover, err := rt.Generate(ctx, provider.GenerateRequest{Tier: domain.TierNano, Prompt: "failover nano"})
+	if err != nil {
+		t.Fatalf("expected failover to expired provider, got %v", err)
+	}
+	if respFailover.Provider != "expired" {
+		t.Fatalf("expected provider expired, got %q", respFailover.Provider)
+	}
+	if pGroq.calls != 0 {
+		t.Fatalf("expected cooled-down hydrated groq provider to be skipped, calls=%d", pGroq.calls)
+	}
+	if pExp.calls != 1 {
+		t.Fatalf("expected expired ledger entry to be ignored and callable, calls=%d", pExp.calls)
 	}
 }

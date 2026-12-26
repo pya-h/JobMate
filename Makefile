@@ -1,15 +1,18 @@
 GO ?= go
+GO_BIN := $(shell command -v $(GO) 2>/dev/null || echo /usr/local/go/bin/go)
 BIN ?= bin/jobmate
 CGO_ENABLED := 0
 export CGO_ENABLED
+PATH := $(shell dirname $(GO_BIN)):$(shell $(GO_BIN) env GOPATH)/bin:$(PATH)
+export PATH
 
 .PHONY: build vet lint nilaway test fuzz check clean
 
 build:
-	$(GO) build -trimpath -o $(BIN) ./cmd/jobmate
+	$(GO_BIN) build -trimpath -o $(BIN) ./cmd/jobmate
 
 vet:
-	$(GO) vet ./...
+	$(GO_BIN) vet ./...
 
 lint:
 	@if command -v golangci-lint >/dev/null 2>&1; then \
@@ -26,7 +29,7 @@ nilaway:
 	fi
 
 test:
-	CGO_ENABLED=1 $(GO) test -race -shuffle=on -count=1 ./...
+	CGO_ENABLED=1 $(GO_BIN) test -race -shuffle=on -count=1 ./...
 
 check:
 	./scripts/check.sh

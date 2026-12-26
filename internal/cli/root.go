@@ -55,8 +55,8 @@ func NewRootCmd(svc *app.Service, out, errOut io.Writer) *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Version:       Version,
-		PersistentPreRun: func(cmd *cobra.Command, _ []string) {
-			if r.Service != nil && cmd.Flags().Changed("workspaces-root") {
+		PersistentPreRun: func(_ *cobra.Command, _ []string) {
+			if r.Service != nil {
 				r.Service.SetWorkspacesRoot(r.Flags.WorkspacesRoot)
 			}
 		},

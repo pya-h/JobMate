@@ -133,7 +133,10 @@ func TestMineProjectsAndProblemsWithETagAndSHACursor(t *testing.T) {
 
 	compiled := domain.CompiledKB{
 		Identity: domain.Identity{
-			Links: domain.IdentityLinks{GitHub: "https://github.com/alice"},
+			Links: domain.IdentityLinks{GitHub: "github.com/alice"},
+		},
+		Projects: []domain.Project{
+			{Name: "Example Project", RepoURL: "https://github.com/example/project"},
 		},
 	}
 	st := &miner.State{

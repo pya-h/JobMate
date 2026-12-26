@@ -7,8 +7,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/kb"
@@ -17,6 +19,12 @@ import (
 	"github.com/pya-h/JobMate/internal/store"
 	"github.com/pya-h/JobMate/internal/store/backup"
 	"github.com/pya-h/JobMate/internal/workspace"
+)
+
+const (
+	dbSyncMarkerFile  = "db_synced.hash"
+	workspaceLockName = "workspace"
+	workspaceLockTTL  = 5 * time.Minute
 )
 
 type CollectSummary struct {
@@ -63,11 +71,58 @@ func (s *Service) InitKB(userSlug string) ([]string, error) {
 	return created, nil
 }
 
-func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummary, error) {
-	return s.collectKBInternal(ctx, userSlug, true)
+func (s *Service) withWorkspaceLock(ctx context.Context, st ports.Store, userID int64, fn func() error) error {
+	if st == nil {
+		return fn()
+	}
+	holder := fmt.Sprintf("pid-%d-%d", os.Getpid(), time.Now().UnixNano())
+	_, acquired, err := st.AcquireLock(ctx, userID, workspaceLockName, holder, workspaceLockTTL)
+	if err != nil {
+		return fmt.Errorf("acquire workspace lock: %w", err)
+	}
+	if !acquired {
+		return domain.NewError(domain.ErrKindConflict, "app.Lock", "workspace is locked by another running operation", domain.ErrConflict)
+	}
+	defer func() {
+		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if relErr := st.ReleaseLock(relCtx, userID, workspaceLockName, holder); relErr != nil {
+			s.emitWarning("lock", "", fmt.Sprintf("release workspace lock: %v", relErr))
+		}
+	}()
+	return fn()
 }
 
-func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowAutoMine bool) (CollectSummary, error) {
+func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummary, error) {
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return CollectSummary{}, err
+	}
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("skipping postgres KB sync: %v", dbErr))
+		return s.collectKBInternal(ctx, userSlug, true, nil, 0)
+	}
+	if st == nil {
+		return s.collectKBInternal(ctx, userSlug, true, nil, 0)
+	}
+	if owned {
+		defer st.Close()
+	}
+	user, err := st.EnsureUser(ctx, ws.UserSlug)
+	if err != nil {
+		return CollectSummary{}, fmt.Errorf("ensure user for collect: %w", err)
+	}
+	var out CollectSummary
+	err = s.withWorkspaceLock(ctx, st, user.ID, func() error {
+		var cErr error
+		out, cErr = s.collectKBInternal(ctx, userSlug, true, st, user.ID)
+		return cErr
+	})
+	return out, err
+}
+
+func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowAutoMine bool, st ports.Store, userID int64) (CollectSummary, error) {
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return CollectSummary{}, err
@@ -93,25 +148,32 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 		CompiledKBPath: res.CompiledKBPath,
 	}
 
-	if !res.WarmLoad {
-		st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
-		if dbErr != nil {
-			s.events.Emit(Event{
-				Kind:      EventWarning,
-				Stage:     "collect",
-				Message:   fmt.Sprintf("skipping postgres KB sync: %v", dbErr),
-				UserSlug:  ws.UserSlug,
-				Timestamp: time.Now().UTC(),
-			})
-		} else if st != nil {
+	compiledHash := fileBLAKE3Hex(res.CompiledKBPath)
+	markerPath := filepath.Join(ws.StateDir, dbSyncMarkerFile)
+	needsDBSync := !res.WarmLoad || readTrimmedFile(markerPath) != compiledHash
+
+	if needsDBSync {
+		owned := false
+		if st == nil {
+			var dbErr error
+			st, owned, _, dbErr = s.openStoreIfAvailable(ctx, cfg)
+			if dbErr != nil {
+				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("skipping postgres KB sync: %v", dbErr))
+				st = nil
+			}
+		}
+		if st != nil {
 			if owned {
 				defer st.Close()
 			}
-			user, uErr := st.EnsureUser(ctx, ws.UserSlug)
-			if uErr != nil {
-				return summary, fmt.Errorf("ensure user for kb sync: %w", uErr)
+			if userID == 0 {
+				user, uErr := st.EnsureUser(ctx, ws.UserSlug)
+				if uErr != nil {
+					return summary, fmt.Errorf("ensure user for kb sync: %w", uErr)
+				}
+				userID = user.ID
 			}
-			if err := st.DeleteMemoryBySourcePrefix(ctx, user.ID, "answer_bank", "kb:"); err != nil {
+			if err := st.DeleteMemoryBySourcePrefix(ctx, userID, "answer_bank", "kb:"); err != nil {
 				return summary, fmt.Errorf("clear stale answer bank: %w", err)
 			}
 			for _, ab := range res.AnswerBank {
@@ -123,21 +185,52 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 					SourceRef:  "kb:" + ab.Provenance.File,
 					Confidence: 1.0,
 				}
-				if err := st.UpsertMemoryEntry(ctx, user.ID, entry); err != nil {
+				if err := st.UpsertMemoryEntry(ctx, userID, entry); err != nil {
 					return summary, fmt.Errorf("sync answer bank item: %w", err)
 				}
 				summary.AnswerBankSync++
 			}
+			if err := st.DeleteMemoryBySourcePrefix(ctx, userID, "preference", "kb:"); err != nil {
+				return summary, fmt.Errorf("clear stale preferences: %w", err)
+			}
+			for _, pref := range res.Preferences {
+				entry := ports.MemoryEntry{
+					ID:         "pref-" + compute.HashBLAKE3Hex([]byte(pref))[:10],
+					Kind:       "preference",
+					Title:      pref,
+					Body:       pref,
+					SourceRef:  "kb:" + kb.PreferencesFile,
+					Confidence: 1.0,
+				}
+				if err := st.UpsertMemoryEntry(ctx, userID, entry); err != nil {
+					return summary, fmt.Errorf("sync preference item: %w", err)
+				}
+			}
 			if ps, ok := st.(ports.PortfolioStore); ok {
+				keepProj := make([]string, 0, len(res.Compiled.ProudProjects))
 				for _, pp := range res.Compiled.ProudProjects {
-					if err := ps.UpsertProudProject(ctx, user.ID, pp, ""); err != nil {
+					if err := ps.UpsertProudProject(ctx, userID, pp, ""); err != nil {
 						return summary, fmt.Errorf("sync proud project: %w", err)
 					}
+					keepProj = append(keepProj, pp.ID)
 				}
+				if err := ps.DeleteProudProjectsNotIn(ctx, userID, keepProj); err != nil {
+					return summary, fmt.Errorf("prune proud projects: %w", err)
+				}
+				keepProb := make([]string, 0, len(res.Compiled.SolvedProblems))
 				for _, sp := range res.Compiled.SolvedProblems {
-					if err := ps.UpsertSolvedProblem(ctx, user.ID, sp); err != nil {
+					if err := ps.UpsertSolvedProblem(ctx, userID, sp); err != nil {
 						return summary, fmt.Errorf("sync solved problem: %w", err)
 					}
+					keepProb = append(keepProb, sp.ID)
+				}
+				if err := ps.DeleteSolvedProblemsNotIn(ctx, userID, keepProb); err != nil {
+					return summary, fmt.Errorf("prune solved problems: %w", err)
+				}
+			}
+			if compiledHash != "" {
+				if err := os.WriteFile(markerPath, []byte(compiledHash+"\n"), 0o600); err != nil {
+					s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("write db sync marker: %v", err))
 				}
 			}
 		}
@@ -146,7 +239,7 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 	if allowAutoMine && !res.WarmLoad && miner.HasLinks(res.Compiled.Identity.Links) {
 		mst, mErr := miner.LoadState(ws.StateDir)
 		if mErr == nil && mst.LinksHash != miner.LinksHash(res.Compiled.Identity.Links) {
-			if _, mineErr := s.MinePortfolio(ctx, ws.UserSlug, true, true); mineErr != nil {
+			if _, mineErr := s.minePortfolioInternal(ctx, ws.UserSlug, true, true, st, userID); mineErr != nil {
 				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("stage 1.5 auto-mine skipped: %v", mineErr))
 			}
 		}
@@ -160,6 +253,32 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 		Timestamp: time.Now().UTC(),
 	})
 	return summary, nil
+}
+
+func fileBLAKE3Hex(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return compute.HashBLAKE3Hex(data)
+}
+
+func readTrimmedFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(data))
+}
+
+func hasImportableFile(paths []string) bool {
+	for _, p := range paths {
+		ext := strings.ToLower(filepath.Ext(p))
+		if ext == ".csv" || ext == ".json" {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) LintKB(ctx context.Context, userSlug string) (kb.LintReport, error) {
@@ -186,13 +305,50 @@ func (s *Service) ImportKB(userSlug string) (kb.ImportResult, error) {
 	return res, nil
 }
 
-func (s *Service) ResetKB(userSlug string, wipeKB bool) error {
-	ws, _, err := s.resolveUserAndConfig(userSlug)
+func (s *Service) ResetKB(ctx context.Context, userSlug string, wipeKB bool) error {
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return err
 	}
 	if err := kb.Reset(ws, wipeKB); err != nil {
 		return fmt.Errorf("reset kb: %w", err)
+	}
+	for _, marker := range []string{"miner_state.json", dbSyncMarkerFile} {
+		if err := os.Remove(filepath.Join(ws.StateDir, marker)); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove %s: %w", marker, err)
+		}
+	}
+	if wipeKB {
+		st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+		if dbErr != nil {
+			s.emitWarning("reset", ws.UserSlug, fmt.Sprintf("skipping postgres wipe: %v", dbErr))
+			return nil
+		}
+		if st != nil {
+			if owned {
+				defer st.Close()
+			}
+			user, found, fErr := st.FindUser(ctx, ws.UserSlug)
+			if fErr != nil {
+				return fmt.Errorf("find user for reset: %w", fErr)
+			}
+			if found {
+				if err := st.DeleteMemoryBySourcePrefix(ctx, user.ID, "answer_bank", "kb:"); err != nil {
+					return fmt.Errorf("clear answer bank: %w", err)
+				}
+				if err := st.DeleteMemoryBySourcePrefix(ctx, user.ID, "preference", "kb:"); err != nil {
+					return fmt.Errorf("clear preferences: %w", err)
+				}
+				if ps, ok := st.(ports.PortfolioStore); ok {
+					if err := ps.DeleteProudProjectsNotIn(ctx, user.ID, nil); err != nil {
+						return fmt.Errorf("clear proud projects: %w", err)
+					}
+					if err := ps.DeleteSolvedProblemsNotIn(ctx, user.ID, nil); err != nil {
+						return fmt.Errorf("clear solved problems: %w", err)
+					}
+				}
+			}
+		}
 	}
 	return nil
 }
@@ -244,6 +400,11 @@ func (s *Service) CommitStagedKB(ctx context.Context, userSlug string) ([]string
 	if err != nil {
 		return moved, CollectSummary{}, fmt.Errorf("commit staged kb: %w", err)
 	}
+	if hasImportableFile(moved) {
+		if _, impErr := kb.ImportFromDir(ws.KBImportsDir, ws.KBDir); impErr != nil {
+			return moved, CollectSummary{}, fmt.Errorf("auto-import staged files: %w", impErr)
+		}
+	}
 	summary, err := s.CollectKB(ctx, userSlug)
 	if err != nil {
 		return moved, summary, err
@@ -262,6 +423,11 @@ func (s *Service) UploadKBZip(ctx context.Context, userSlug, zipPath string) ([]
 	written, err := kb.ExtractZipUpload(zipPath, ws.KBDir, kb.DefaultUploadLimits())
 	if err != nil {
 		return nil, CollectSummary{}, fmt.Errorf("extract zip kb: %w", err)
+	}
+	if hasImportableFile(written) {
+		if _, impErr := kb.ImportFromDir(ws.KBImportsDir, ws.KBDir); impErr != nil {
+			return written, CollectSummary{}, fmt.Errorf("auto-import uploaded archive files: %w", impErr)
+		}
 	}
 	summary, err := s.CollectKB(ctx, userSlug)
 	if err != nil {
@@ -371,6 +537,9 @@ func (s *Service) AnswerQuestion(ctx context.Context, userSlug, id, answer strin
 		fact := fmt.Sprintf("%s -> %s", answered.Question, answer)
 		if err := kb.AppendLearnedFact(ws.KBDir, fact, confirmed, time.Now().UTC()); err != nil {
 			return answered, fmt.Errorf("append learned fact: %w", err)
+		}
+		if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
+			return answered, fmt.Errorf("sync kb after answer: %w", err)
 		}
 	}
 	return answered, nil

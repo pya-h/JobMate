@@ -3,6 +3,7 @@ package domain
 import (
 	"errors"
 	"fmt"
+	"time"
 )
 
 // ErrorKind categorizes failures so CLI exit codes, HTTP statuses, and router
@@ -59,10 +60,26 @@ func sentinelForKind(kind ErrorKind) error {
 
 // Error carries a typed ErrorKind alongside safe diagnostic context.
 type Error struct {
-	Kind ErrorKind
-	Op   string
-	Msg  string
-	Err  error
+	Kind       ErrorKind
+	Op         string
+	Msg        string
+	Err        error
+	RetryAfter time.Duration
+}
+
+func (e *Error) WithRetryAfter(d time.Duration) *Error {
+	if e != nil {
+		e.RetryAfter = d
+	}
+	return e
+}
+
+func RetryAfter(err error) time.Duration {
+	var de *Error
+	if errors.As(err, &de) {
+		return de.RetryAfter
+	}
+	return 0
 }
 
 func NewError(kind ErrorKind, op, msg string, cause error) *Error {

@@ -122,9 +122,6 @@ func newProjectsAddCmd(r *Runner) *cobra.Command {
 	cmd.Flags().StringVar(&stack, "stack", "", "comma-separated technologies")
 	cmd.Flags().StringVar(&arch, "architecture", "", "comma-separated architecture highlights")
 	cmd.Flags().StringVar(&impact, "impact", "", "comma-separated verified metrics")
-	if err := cmd.MarkFlagRequired("title"); err != nil {
-		panic(err)
-	}
 	return cmd
 }
 
@@ -306,9 +303,6 @@ func newProblemsAddCmd(r *Runner) *cobra.Command {
 	cmd.Flags().StringVar(&solution, "solution", "", "solution and tradeoffs")
 	cmd.Flags().StringVar(&impact, "impact", "", "measured impact")
 	cmd.Flags().StringVar(&tags, "tags", "", "comma-separated tags")
-	if err := cmd.MarkFlagRequired("title"); err != nil {
-		panic(err)
-	}
 	return cmd
 }
 

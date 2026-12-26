@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path"
 	"strings"
 	"time"
@@ -210,16 +211,50 @@ func exportTarZst(ctx context.Context, pool *pgxpool.Pool, userID int64, manifes
 	}
 
 	for _, td := range userTables {
-		// Buffer each table's JSONL via row-by-row encoding; for tar headers we
-		// stream into a temp buffer or count accurately first via Postgres json_agg?
-		// Keep O(1) memory per row in the common case via chunked row JSON export.
-		var buf bytes.Buffer
-		if err := streamTableJSONL(ctx, pool, userID, td, &buf); err != nil {
+		if err := writeTarStreamedTable(ctx, pool, userID, tw, td); err != nil {
 			return err
 		}
-		if err := writeTarBytes(tw, path.Join("tables", td.name+".jsonl"), buf.Bytes()); err != nil {
-			return err
+	}
+	return nil
+}
+
+// writeTarStreamedTable spools one table's JSONL to a temp file so tar.Header.Size
+// is exact without holding large tables in memory.
+func writeTarStreamedTable(ctx context.Context, pool *pgxpool.Pool, userID int64, tw *tar.Writer, td tableDef) (retErr error) {
+	tmp, err := os.CreateTemp("", "jobmate-export-*.jsonl")
+	if err != nil {
+		return fmt.Errorf("create export temp file for %s: %w", td.name, err)
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if cErr := tmp.Close(); cErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close export temp file for %s: %w", td.name, cErr)
 		}
+		if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) && retErr == nil {
+			retErr = fmt.Errorf("remove export temp file for %s: %w", td.name, rmErr)
+		}
+	}()
+
+	if err := streamTableJSONL(ctx, pool, userID, td, tmp); err != nil {
+		return err
+	}
+	info, err := tmp.Stat()
+	if err != nil {
+		return fmt.Errorf("stat export temp file for %s: %w", td.name, err)
+	}
+	if _, err := tmp.Seek(0, io.SeekStart); err != nil {
+		return fmt.Errorf("seek export temp file for %s: %w", td.name, err)
+	}
+	hdr := &tar.Header{
+		Name: path.Join("tables", td.name+".jsonl"),
+		Mode: 0o600,
+		Size: info.Size(),
+	}
+	if err := tw.WriteHeader(hdr); err != nil {
+		return fmt.Errorf("write tar header %s: %w", td.name, err)
+	}
+	if _, err := io.Copy(tw, tmp); err != nil {
+		return fmt.Errorf("write tar body %s: %w", td.name, err)
 	}
 	return nil
 }

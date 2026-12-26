@@ -2,10 +2,14 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/ai/redact"
 	"github.com/pya-h/JobMate/internal/ai/router"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
@@ -14,6 +18,7 @@ import (
 	"github.com/pya-h/JobMate/internal/kb/addfact"
 	"github.com/pya-h/JobMate/internal/kb/miner"
 	"github.com/pya-h/JobMate/internal/ports"
+	"github.com/pya-h/JobMate/internal/workspace"
 )
 
 type AddFactSummary struct {
@@ -60,6 +65,39 @@ type ProblemPatch struct {
 	Status               *domain.ItemStatus
 }
 
+func (s *Service) buildRouter(ws workspace.Paths, cfg config.Config, st ports.Store, userID int64) *router.Router {
+	provs, _, _ := s.BuildProviders(cfg)
+	if len(provs) == 0 {
+		return nil
+	}
+	var identity domain.Identity
+	if data, err := os.ReadFile(filepath.Join(ws.StateDir, "compiled_kb.json")); err == nil {
+		var compiled domain.CompiledKB
+		if json.Unmarshal(data, &compiled) == nil {
+			identity = compiled.Identity
+		}
+	}
+	var aiStore ports.AIStore
+	if as, ok := st.(ports.AIStore); ok {
+		aiStore = as
+	}
+	return router.New(router.Options{
+		Mode:                   domain.AIMode(cfg.AI.Mode),
+		PinnedModel:            cfg.AI.PinnedModel,
+		ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
+		AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
+		RedactPIIForCloud:      cfg.Privacy.RedactPIIForCloud,
+		MaxRequestsPerRun:      cfg.Limits.MaxAIRequestsPerRun,
+		DailyCloudTokenBudget:  cfg.Limits.DailyCloudTokenBudget,
+		Redactor:               redact.New(identity),
+		AIStore:                aiStore,
+		OnStoreError: func(err error) {
+			s.emitWarning("ai", ws.UserSlug, fmt.Sprintf("ai store error: %v", err))
+		},
+		UserID: userID,
+	}, provs...)
+}
+
 // AddFact classifies free-form text, routes it to the matching KB artifact,
 // persists Postgres projections when available, and runs an incremental KB sync.
 func (s *Service) AddFact(ctx context.Context, userSlug, text string, confirmed bool) (AddFactSummary, error) {
@@ -72,82 +110,116 @@ func (s *Service) AddFact(ctx context.Context, userSlug, text string, confirmed 
 		return AddFactSummary{}, fmt.Errorf("ensure dirs: %w", err)
 	}
 
-	var fallback addfact.FallbackClassifier
-	if provs, _, _ := s.BuildProviders(cfg); len(provs) > 0 {
-		fallback = router.New(router.Options{
-			Mode:                   domain.AIMode(cfg.AI.Mode),
-			ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
-			AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
-			RedactPIIForCloud:      cfg.Privacy.RedactPIIForCloud,
-		}, provs...)
-	}
-
-	res, err := addfact.Apply(ctx, ws.KBDir, text, confirmed, time.Now().UTC(), fallback)
-	if err != nil {
-		return AddFactSummary{}, fmt.Errorf("apply add-fact: %w", err)
-	}
-
-	sum := AddFactSummary{
-		UserSlug: ws.UserSlug,
-		Result:   res,
-	}
-
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
 		s.emitWarning("add-fact", ws.UserSlug, fmt.Sprintf("skipping postgres projection: %v", dbErr))
-	} else if st != nil {
+		st = nil
+	}
+	var userID int64
+	if st != nil {
 		if owned {
 			defer st.Close()
 		}
 		user, uErr := st.EnsureUser(ctx, ws.UserSlug)
 		if uErr != nil {
-			return sum, fmt.Errorf("ensure user for add-fact: %w", uErr)
+			return AddFactSummary{}, fmt.Errorf("ensure user for add-fact: %w", uErr)
 		}
-		switch res.Category {
-		case addfact.CategoryPreference:
-			entry := ports.MemoryEntry{
-				ID:         "pref-" + compute.HashBLAKE3Hex([]byte(res.Preference))[:10],
-				Kind:       "preference",
-				Title:      res.Preference,
-				Body:       res.Preference,
-				SourceRef:  "kb:" + kb.PreferencesFile,
-				Confidence: res.Confidence,
-			}
-			if err := st.UpsertMemoryEntry(ctx, user.ID, entry); err != nil {
-				return sum, fmt.Errorf("persist preference memory: %w", err)
-			}
-			sum.DBSynced = true
-		case addfact.CategoryProudProject:
-			if ps, ok := st.(ports.PortfolioStore); ok && res.ProudProject != nil {
-				if err := ps.UpsertProudProject(ctx, user.ID, *res.ProudProject, ""); err != nil {
-					return sum, fmt.Errorf("persist proud project: %w", err)
-				}
-				sum.DBSynced = true
-			}
-		case addfact.CategoryComplexProblem:
-			if ps, ok := st.(ports.PortfolioStore); ok && res.SolvedProblem != nil {
-				if err := ps.UpsertSolvedProblem(ctx, user.ID, *res.SolvedProblem); err != nil {
-					return sum, fmt.Errorf("persist solved problem: %w", err)
-				}
-				sum.DBSynced = true
-			}
-		case addfact.CategoryLearnedFact, addfact.CategoryAnswerBank:
-			// answer_bank syncs during CollectKB below.
-		}
+		userID = user.ID
 	}
 
-	if _, err := s.collectKBInternal(ctx, userSlug, false); err != nil {
-		return sum, err
-	}
-	sum.KBSynced = true
-	sum.DurationMs = time.Since(start).Milliseconds()
-	return sum, nil
+	var sum AddFactSummary
+	err = s.withWorkspaceLock(ctx, st, userID, func() error {
+		var fallback addfact.FallbackClassifier
+		if rt := s.buildRouter(ws, cfg, st, userID); rt != nil {
+			fallback = rt
+		}
+		res, err := addfact.Apply(ctx, ws.KBDir, text, confirmed, time.Now().UTC(), fallback)
+		if err != nil {
+			return fmt.Errorf("apply add-fact: %w", err)
+		}
+		sum = AddFactSummary{
+			UserSlug: ws.UserSlug,
+			Result:   res,
+		}
+		if st != nil {
+			switch res.Category {
+			case addfact.CategoryPreference:
+				entry := ports.MemoryEntry{
+					ID:         "pref-" + compute.HashBLAKE3Hex([]byte(res.Preference))[:10],
+					Kind:       "preference",
+					Title:      res.Preference,
+					Body:       res.Preference,
+					SourceRef:  "kb:" + kb.PreferencesFile,
+					Confidence: res.Confidence,
+				}
+				if err := st.UpsertMemoryEntry(ctx, userID, entry); err != nil {
+					return fmt.Errorf("persist preference memory: %w", err)
+				}
+				sum.DBSynced = true
+			case addfact.CategoryProudProject:
+				if ps, ok := st.(ports.PortfolioStore); ok && res.ProudProject != nil {
+					if err := ps.UpsertProudProject(ctx, userID, *res.ProudProject, ""); err != nil {
+						return fmt.Errorf("persist proud project: %w", err)
+					}
+					sum.DBSynced = true
+				}
+			case addfact.CategoryComplexProblem:
+				if ps, ok := st.(ports.PortfolioStore); ok && res.SolvedProblem != nil {
+					if err := ps.UpsertSolvedProblem(ctx, userID, *res.SolvedProblem); err != nil {
+						return fmt.Errorf("persist solved problem: %w", err)
+					}
+					sum.DBSynced = true
+				}
+			case addfact.CategoryLearnedFact, addfact.CategoryAnswerBank:
+			}
+		}
+		colSum, err := s.collectKBInternal(ctx, userSlug, false, st, userID)
+		if err != nil {
+			return err
+		}
+		sum.KBSynced = true
+		if res.Category == addfact.CategoryAnswerBank && colSum.AnswerBankSync > 0 {
+			sum.DBSynced = true
+		}
+		sum.DurationMs = time.Since(start).Milliseconds()
+		return nil
+	})
+	return sum, err
 }
 
 // MinePortfolio runs Stage 1.5 miners for proud projects and/or commit-history
 // solved problems, persisting grounded [AUTO-MINED — REVIEW] entries to both
 // Markdown and Postgres incrementally.
 func (s *Service) MinePortfolio(ctx context.Context, userSlug string, mineProjects, mineProblems bool) (MineSummary, error) {
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return MineSummary{}, err
+	}
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		s.emitWarning("miner", ws.UserSlug, fmt.Sprintf("postgres sync skipped: %v", dbErr))
+		return s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+	}
+	if st == nil {
+		return s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+	}
+	if owned {
+		defer st.Close()
+	}
+	user, uErr := st.EnsureUser(ctx, ws.UserSlug)
+	if uErr != nil {
+		return MineSummary{}, fmt.Errorf("ensure user for mining: %w", uErr)
+	}
+	var sum MineSummary
+	err = s.withWorkspaceLock(ctx, st, user.ID, func() error {
+		var mErr error
+		sum, mErr = s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, st, user.ID)
+		return mErr
+	})
+	return sum, err
+}
+
+func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mineProjects, mineProblems bool, st ports.Store, userID int64) (MineSummary, error) {
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return MineSummary{}, err
@@ -200,48 +272,67 @@ func (s *Service) MinePortfolio(ctx context.Context, userSlug string, mineProjec
 		Warnings:         mRes.Warnings,
 	}
 
+	savedProjects := make([]domain.ProudProject, 0, len(mRes.Projects))
 	etags := make(map[string]string, len(mRes.Projects))
 	for _, mp := range mRes.Projects {
-		saved, err := kb.UpsertProudProjectFile(ws.KBDir, mp.Project)
+		saved, changed, err := kb.UpsertProudProjectFile(ws.KBDir, mp.Project)
 		if err != nil {
 			return sum, fmt.Errorf("save mined project %s: %w", mp.Project.Title, err)
 		}
+		savedProjects = append(savedProjects, saved)
 		etags[saved.ID] = mp.SourceETag
-		sum.ProjectsAdded++
+		if changed {
+			sum.ProjectsAdded++
+		}
 	}
+	savedProblems := make([]domain.SolvedProblem, 0, len(mRes.Problems))
 	for _, prob := range mRes.Problems {
-		if _, err := kb.UpsertSolvedProblemFile(ws.KBDir, prob); err != nil {
+		saved, changed, err := kb.UpsertSolvedProblemFile(ws.KBDir, prob)
+		if err != nil {
 			return sum, fmt.Errorf("save mined problem %s: %w", prob.Title, err)
 		}
-		sum.ProblemsAdded++
+		savedProblems = append(savedProblems, saved)
+		if changed {
+			sum.ProblemsAdded++
+		}
 	}
 
 	if sum.ProjectsAdded > 0 || sum.ProblemsAdded > 0 {
 		// Recompile without re-triggering Stage 1.5 recursion.
-		if _, err := s.collectKBInternal(ctx, ws.UserSlug, false); err != nil {
+		if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, st, userID); err != nil {
 			return sum, err
 		}
 	}
 
-	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
-	if dbErr != nil {
-		sum.Warnings = append(sum.Warnings, fmt.Sprintf("postgres sync skipped: %v", dbErr))
-	} else if st != nil {
+	owned := false
+	if st == nil {
+		var dbErr error
+		st, owned, _, dbErr = s.openStoreIfAvailable(ctx, cfg)
+		if dbErr != nil {
+			sum.Warnings = append(sum.Warnings, fmt.Sprintf("postgres sync skipped: %v", dbErr))
+			st = nil
+		}
+	}
+	if st != nil {
 		if owned {
 			defer st.Close()
 		}
 		if ps, ok := st.(ports.PortfolioStore); ok {
-			user, uErr := st.EnsureUser(ctx, ws.UserSlug)
-			if uErr != nil {
-				return sum, fmt.Errorf("ensure user for mining sync: %w", uErr)
+			if userID == 0 {
+				user, uErr := st.EnsureUser(ctx, ws.UserSlug)
+				if uErr != nil {
+					return sum, fmt.Errorf("ensure user for mining sync: %w", uErr)
+				}
+				userID = user.ID
 			}
-			for _, mp := range mRes.Projects {
-				if err := ps.UpsertProudProject(ctx, user.ID, mp.Project, etags[mp.Project.ID]); err != nil {
+			for _, sp := range savedProjects {
+				// Persist saved (not raw mp.Project) so user-confirmed edits stay intact.
+				if err := ps.UpsertProudProject(ctx, userID, sp, etags[sp.ID]); err != nil {
 					return sum, fmt.Errorf("upsert mined project: %w", err)
 				}
 			}
-			for _, prob := range mRes.Problems {
-				if err := ps.UpsertSolvedProblem(ctx, user.ID, prob); err != nil {
+			for _, sp := range savedProblems {
+				if err := ps.UpsertSolvedProblem(ctx, userID, sp); err != nil {
 					return sum, fmt.Errorf("upsert mined problem: %w", err)
 				}
 			}
@@ -290,14 +381,14 @@ func (s *Service) AddProudProject(ctx context.Context, userSlug string, p domain
 	if p.Status == "" {
 		p.Status = domain.ItemConfirmed
 	}
-	saved, err := kb.UpsertProudProjectFile(ws.KBDir, p)
+	saved, _, err := kb.UpsertProudProjectFile(ws.KBDir, p)
 	if err != nil {
 		return domain.ProudProject{}, fmt.Errorf("upsert proud project file: %w", err)
 	}
 	if err := s.syncPortfolioItemDB(ctx, cfg, ws.UserSlug, &saved, nil); err != nil {
 		return saved, err
 	}
-	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false); err != nil {
+	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
 		return saved, err
 	}
 	return saved, nil
@@ -354,7 +445,7 @@ func (s *Service) EditProudProject(ctx context.Context, userSlug, idOrTitle stri
 	if err := s.syncPortfolioItemDB(ctx, cfg, ws.UserSlug, &p, nil); err != nil {
 		return p, err
 	}
-	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false); err != nil {
+	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
 		return p, err
 	}
 	return p, nil
@@ -385,7 +476,7 @@ func (s *Service) RemoveProudProject(ctx context.Context, userSlug, idOrTitle st
 			}
 		}
 	}
-	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false); err != nil {
+	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
 		return removed, err
 	}
 	return removed, nil
@@ -427,14 +518,14 @@ func (s *Service) AddSolvedProblem(ctx context.Context, userSlug string, p domai
 	if p.Status == "" {
 		p.Status = domain.ItemConfirmed
 	}
-	saved, err := kb.UpsertSolvedProblemFile(ws.KBDir, p)
+	saved, _, err := kb.UpsertSolvedProblemFile(ws.KBDir, p)
 	if err != nil {
 		return domain.SolvedProblem{}, fmt.Errorf("upsert solved problem file: %w", err)
 	}
 	if err := s.syncPortfolioItemDB(ctx, cfg, ws.UserSlug, nil, &saved); err != nil {
 		return saved, err
 	}
-	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false); err != nil {
+	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
 		return saved, err
 	}
 	return saved, nil
@@ -497,7 +588,7 @@ func (s *Service) EditSolvedProblem(ctx context.Context, userSlug, idOrTitle str
 	if err := s.syncPortfolioItemDB(ctx, cfg, ws.UserSlug, nil, &p); err != nil {
 		return p, err
 	}
-	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false); err != nil {
+	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
 		return p, err
 	}
 	return p, nil
@@ -528,7 +619,7 @@ func (s *Service) RemoveSolvedProblem(ctx context.Context, userSlug, idOrTitle s
 			}
 		}
 	}
-	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false); err != nil {
+	if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
 		return removed, err
 	}
 	return removed, nil

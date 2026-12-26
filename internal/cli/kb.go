@@ -9,6 +9,8 @@ import (
 
 	"github.com/charmbracelet/huh"
 	"github.com/spf13/cobra"
+
+	"github.com/pya-h/JobMate/internal/domain"
 )
 
 func newCollectCmd(r *Runner) *cobra.Command {
@@ -213,6 +215,24 @@ func newKBCmd(r *Runner) *cobra.Command {
 	})
 
 	cmd.AddCommand(&cobra.Command{
+		Use:   "unstage <name>",
+		Short: "Remove a file from state/staging/ before committing",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(_ *cobra.Command, args []string) error {
+			if err := r.serviceForFlags().RemoveStagedKBFile(r.Flags.UserSlug, args[0]); err != nil {
+				return fmt.Errorf("kb unstage: %w", err)
+			}
+			if r.Flags.JSON {
+				return writeJSON(r.Out, map[string]any{"removed": args[0]})
+			}
+			if _, err := fmt.Fprintf(r.Out, "Unstaged %s\n", args[0]); err != nil {
+				return fmt.Errorf("write unstage output: %w", err)
+			}
+			return nil
+		},
+	})
+
+	cmd.AddCommand(&cobra.Command{
 		Use:   "commit",
 		Short: "Move staged files into kb/ and run collect",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -237,8 +257,10 @@ func newKBCmd(r *Runner) *cobra.Command {
 	resetCmd := &cobra.Command{
 		Use:   "reset",
 		Short: "Reset compiled KB cache and staging (pass --wipe-kb to also clear kb/)",
-		RunE: func(_ *cobra.Command, _ []string) error {
-			if err := r.serviceForFlags().ResetKB(r.Flags.UserSlug, wipeKB); err != nil {
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			cctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+			defer cancel()
+			if err := r.serviceForFlags().ResetKB(cctx, r.Flags.UserSlug, wipeKB); err != nil {
 				return fmt.Errorf("kb reset: %w", err)
 			}
 			if r.Flags.JSON {
@@ -268,6 +290,9 @@ func newAnswerCmd(r *Runner) *cobra.Command {
 			defer cancel()
 
 			svc := r.serviceForFlags()
+			if (id != "") != (text != "") {
+				return domain.NewError(domain.ErrKindValidationFailed, "cli.answer", "both --id and --text must be provided together", domain.ErrValidationFailed)
+			}
 			if id != "" && text != "" {
 				q, err := svc.AnswerQuestion(cctx, r.Flags.UserSlug, id, text, confirm)
 				if err != nil {

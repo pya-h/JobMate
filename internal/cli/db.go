@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -25,6 +26,9 @@ func newDBCmd(r *Runner) *cobra.Command {
 			cctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 			defer cancel()
 
+			if !cmd.Flags().Changed("format") && strings.HasSuffix(strings.ToLower(exportOut), ".json") {
+				exportFmt = backup.FormatJSON
+			}
 			if exportOut == "" {
 				exportOut = fmt.Sprintf("jobmate-%s.%s", r.Flags.UserSlug, exportFmt)
 			}
@@ -69,6 +73,9 @@ func newDBCmd(r *Runner) *cobra.Command {
 
 			if importIn == "" {
 				return fmt.Errorf("db import: --in is required")
+			}
+			if !cmd.Flags().Changed("format") && strings.HasSuffix(strings.ToLower(importIn), ".json") {
+				importFmt = backup.FormatJSON
 			}
 			f, err := os.Open(importIn)
 			if err != nil {

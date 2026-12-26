@@ -18,14 +18,9 @@ import (
 	"github.com/pya-h/JobMate/internal/ports"
 )
 
-const CompiledSchemaVersion uint32 = 1
+const CompiledSchemaVersion uint32 = 2
 
-type AnswerBankItem struct {
-	ID         string            `json:"id"`
-	Question   string            `json:"question"`
-	Answer     string            `json:"answer"`
-	Provenance domain.Provenance `json:"provenance"`
-}
+type AnswerBankItem = domain.AnswerBankEntry
 
 type CompileResult struct {
 	Compiled        domain.CompiledKB
@@ -64,6 +59,8 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 		chunksTotal := len(prev.ChunkHashes)
 		return CompileResult{
 			Compiled:        prev,
+			AnswerBank:      prev.AnswerBank,
+			Preferences:     prev.Preferences,
 			FilesScanned:    len(rawFiles),
 			FilesRehashed:   0,
 			ChunksTotal:     chunksTotal,
@@ -166,6 +163,8 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 		}
 	}
 
+	compiled.AnswerBank = answerBank
+	compiled.Preferences = preferences
 	compiled.VoiceProfile = extractVoiceProfile(voiceSamples)
 	if err := writeJSONAtomic(compiledPath, compiled); err != nil {
 		return CompileResult{}, err
@@ -391,21 +390,55 @@ func parseIdentity(id *domain.Identity, body string) {
 }
 
 func parseLinks(links *domain.IdentityLinks, body string) {
-	kv := parseKVLines(body)
-	for k, v := range kv {
-		switch k {
+	seenCustom := make(map[string]bool, len(links.Custom))
+	for _, existing := range links.Custom {
+		seenCustom[strings.ToLower(strings.TrimSpace(existing))] = true
+	}
+	appendCustom := func(val string) {
+		v := strings.TrimSpace(val)
+		if v == "" {
+			return
+		}
+		key := strings.ToLower(v)
+		if seenCustom[key] {
+			return
+		}
+		seenCustom[key] = true
+		links.Custom = append(links.Custom, v)
+	}
+	for _, rawLine := range strings.Split(body, "\n") {
+		line := strings.TrimSpace(rawLine)
+		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "- "), "* "))
+		if line == "" {
+			continue
+		}
+		lowerLine := strings.ToLower(line)
+		if strings.HasPrefix(lowerLine, "http://") || strings.HasPrefix(lowerLine, "https://") {
+			appendCustom(line)
+			continue
+		}
+		k, v, ok := strings.Cut(line, ":")
+		if !ok || strings.HasPrefix(v, "//") {
+			continue
+		}
+		key := strings.ToLower(strings.TrimSpace(strings.Trim(k, "*_")))
+		val := strings.TrimSpace(v)
+		if key == "" || val == "" {
+			continue
+		}
+		switch key {
 		case "github":
-			links.GitHub = v
+			links.GitHub = val
 		case "linkedin":
-			links.LinkedIn = v
+			links.LinkedIn = val
 		case "portfolio":
-			links.Portfolio = v
+			links.Portfolio = val
 		case "website":
-			links.Website = v
+			links.Website = val
 		case "x", "twitter":
-			links.X = v
+			links.X = val
 		default:
-			links.Custom = append(links.Custom, v)
+			appendCustom(val)
 		}
 	}
 }
@@ -490,12 +523,17 @@ func parseExperience(body string, prov domain.Provenance) ([]domain.Experience, 
 			dates = strings.TrimSuffix(company[idx+1:], ")")
 			company = strings.TrimSpace(company[:idx])
 		}
-		startDate, endDate, _ := strings.Cut(dates, "–")
-		if endDate == "" {
-			startDate, endDate, _ = strings.Cut(dates, "-")
-		}
+		startDate, endDate := splitDateRange(dates)
 		bullets := make([]domain.BulletFact, 0)
 		for j, text := range parseBulletLines(sec.content) {
+			lower := strings.ToLower(text)
+			if strings.HasPrefix(lower, "situation:") ||
+				strings.HasPrefix(lower, "task:") ||
+				strings.HasPrefix(lower, "action:") ||
+				strings.HasPrefix(lower, "result:") ||
+				strings.HasPrefix(lower, "skills:") {
+				continue
+			}
 			bullets = append(bullets, domain.BulletFact{
 				ID:              fmt.Sprintf("exp-%d-b-%d", i+1, j+1),
 				Text:            text,
@@ -563,7 +601,10 @@ func parseProudProjects(body string, prov domain.Provenance) []domain.ProudProje
 		}
 		summary := kv["summary"]
 		if summary == "" {
-			summary = sec.content
+			summary = nonKVSummary(sec.content, "id:", "repo:", "live:", "summary:", "stack:", "architecture:", "impact:", "status:")
+		}
+		if summary == "" {
+			summary = sec.title
 		}
 		id := kv["id"]
 		if id == "" {
@@ -583,6 +624,56 @@ func parseProudProjects(body string, prov domain.Provenance) []domain.ProudProje
 		})
 	}
 	return out
+}
+
+func splitDateRange(dates string) (start, end string) {
+	d := strings.TrimSpace(dates)
+	if d == "" {
+		return "", ""
+	}
+	for _, sep := range []string{" – ", " — ", " - ", "–", "—"} {
+		if left, right, ok := strings.Cut(d, sep); ok {
+			return strings.TrimSpace(left), strings.TrimSpace(right)
+		}
+	}
+	lower := strings.ToLower(d)
+	if idx := strings.Index(lower, " to "); idx >= 0 {
+		return strings.TrimSpace(d[:idx]), strings.TrimSpace(d[idx+len(" to "):])
+	}
+	// Avoid splitting single YYYY-MM dates on their internal hyphen.
+	if strings.Count(d, "-") == 1 {
+		left, right, _ := strings.Cut(d, "-")
+		left = strings.TrimSpace(left)
+		right = strings.TrimSpace(right)
+		if len(left) != 4 || len(right) != 2 {
+			return left, right
+		}
+	}
+	return d, ""
+}
+
+func nonKVSummary(content string, prefixes ...string) string {
+	var parts []string
+	for _, rawLine := range strings.Split(content, "\n") {
+		t := strings.TrimSpace(rawLine)
+		t = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(t, "- "), "* "))
+		if t == "" {
+			continue
+		}
+		lower := strings.ToLower(t)
+		skip := false
+		for _, p := range prefixes {
+			if strings.HasPrefix(lower, p) {
+				skip = true
+				break
+			}
+		}
+		if skip {
+			continue
+		}
+		parts = append(parts, t)
+	}
+	return strings.Join(parts, " ")
 }
 
 func parseSolvedProblems(body string, prov domain.Provenance) []domain.SolvedProblem {

@@ -20,14 +20,17 @@ const (
 	ModeOpenCodeServe  Mode = "serve"
 	ModeOpenCodeRunCLI Mode = "run_cli"
 	ModeGeminiCLI      Mode = "gemini_cli"
+	ModeCustom         Mode = "custom"
 )
 
 type Config struct {
 	Name             string
 	Mode             Mode
 	Binary           string
+	Command          []string
 	ServeURL         string
 	DefaultModel     string
+	Local            bool
 	TrainsOnFreeTier bool
 	Timeout          time.Duration
 }
@@ -42,19 +45,34 @@ func NewAdapter(cfg Config) *Adapter {
 	if cfg.Timeout <= 0 {
 		cfg.Timeout = 90 * time.Second
 	}
+	if len(cfg.Command) > 0 && cfg.Binary == "" {
+		cfg.Binary = cfg.Command[0]
+	}
+	if cfg.Mode == "" {
+		probe := strings.ToLower(cfg.Binary + " " + cfg.Name)
+		switch {
+		case strings.Contains(probe, "gemini"):
+			cfg.Mode = ModeGeminiCLI
+		case strings.Contains(probe, "opencode"):
+			cfg.Mode = ModeOpenCodeRunCLI
+		default:
+			cfg.Mode = ModeCustom
+		}
+	}
 	if cfg.Binary == "" {
 		switch cfg.Mode {
 		case ModeOpenCodeServe, ModeOpenCodeRunCLI:
 			cfg.Binary = "opencode"
 		case ModeGeminiCLI:
 			cfg.Binary = "gemini"
+		case ModeCustom:
 		}
 	}
 	return &Adapter{cfg: cfg}
 }
 
 func (a *Adapter) Name() string           { return a.cfg.Name }
-func (a *Adapter) IsLocal() bool          { return a.cfg.Mode == ModeOpenCodeServe }
+func (a *Adapter) IsLocal() bool          { return a.cfg.Local }
 func (a *Adapter) TrainsOnFreeTier() bool { return a.cfg.TrainsOnFreeTier }
 func (a *Adapter) CostTier() string       { return "cli_agent_free" }
 
@@ -103,18 +121,35 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 	}
 
 	var args []string
-	switch a.cfg.Mode {
-	case ModeOpenCodeServe, ModeOpenCodeRunCLI:
-		args = []string{"run", "--format", "json"}
-		if model != "" {
-			args = append(args, "-m", model)
+	if len(a.cfg.Command) > 0 {
+		hasPrompt := false
+		for _, tok := range a.cfg.Command[1:] {
+			if strings.Contains(tok, "{{prompt}}") {
+				hasPrompt = true
+			}
+			replaced := strings.ReplaceAll(tok, "{{prompt}}", prompt)
+			replaced = strings.ReplaceAll(replaced, "{{model}}", model)
+			args = append(args, replaced)
 		}
-		if a.cfg.Mode == ModeOpenCodeServe && a.cfg.ServeURL != "" {
-			args = append(args, "--attach", a.cfg.ServeURL)
+		if !hasPrompt {
+			args = append(args, safePositionalPrompt(prompt))
 		}
-		args = append(args, prompt)
-	case ModeGeminiCLI:
-		args = []string{"-p", prompt, "--output-format", "json"}
+	} else {
+		switch a.cfg.Mode {
+		case ModeOpenCodeServe, ModeOpenCodeRunCLI:
+			args = []string{"run", "--format", "json"}
+			if model != "" {
+				args = append(args, "-m", model)
+			}
+			if a.cfg.Mode == ModeOpenCodeServe && a.cfg.ServeURL != "" {
+				args = append(args, "--attach", a.cfg.ServeURL)
+			}
+			args = append(args, safePositionalPrompt(prompt))
+		case ModeGeminiCLI:
+			args = []string{"-p", prompt, "--output-format", "json"}
+		case ModeCustom:
+			return provider.GenerateResponse{}, domain.NewError(domain.ErrKindValidationFailed, a.cfg.Name+".Generate", "custom cli_agent requires command template", domain.ErrValidationFailed)
+		}
 	}
 
 	cmd := exec.CommandContext(cctx, a.cfg.Binary, args...)
@@ -126,10 +161,18 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 
 	start := time.Now()
 	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg == "" {
+			msg = strings.TrimSpace(stdout.String())
+		}
+		kind := domain.ErrKindTransport
+		if cctx.Err() == nil {
+			kind = classifyCLIError(msg)
+		}
 		return provider.GenerateResponse{}, domain.NewError(
-			domain.ErrKindTransport,
+			kind,
 			a.cfg.Name+".Generate",
-			fmt.Sprintf("cli_agent failed: %s", strings.TrimSpace(stderr.String())),
+			fmt.Sprintf("cli_agent failed: %s", msg),
 			err,
 		)
 	}
@@ -140,6 +183,28 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 		Model:     model,
 		LatencyMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func safePositionalPrompt(prompt string) string {
+	// Prefix leading hyphens so positional prompt text is not parsed as a CLI flag.
+	if strings.HasPrefix(prompt, "-") {
+		return " " + prompt
+	}
+	return prompt
+}
+
+func classifyCLIError(detail string) domain.ErrorKind {
+	lower := strings.ToLower(detail)
+	switch {
+	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "quota"):
+		return domain.ErrKindRateLimited
+	case strings.Contains(lower, "403") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "unsupported region"):
+		return domain.ErrKindRegionRefused
+	case strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized"):
+		return domain.ErrKindAuthRequired
+	default:
+		return domain.ErrKindTransport
+	}
 }
 
 func parseCLIOutput(mode Mode, raw []byte) string {
@@ -175,6 +240,19 @@ func parseCLIOutput(mode Mode, raw []byte) string {
 		}
 		if json.Unmarshal(bytes.TrimSpace(raw), &doc) == nil && doc.Response != "" {
 			return doc.Response
+		}
+	case ModeCustom:
+		var doc struct {
+			Response string `json:"response"`
+			Text     string `json:"text"`
+		}
+		if json.Unmarshal(bytes.TrimSpace(raw), &doc) == nil {
+			if doc.Response != "" {
+				return doc.Response
+			}
+			if doc.Text != "" {
+				return doc.Text
+			}
 		}
 	}
 	return strings.TrimSpace(string(raw))

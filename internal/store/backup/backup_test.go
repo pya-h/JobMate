@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/store"
 	"github.com/pya-h/JobMate/internal/store/backup"
@@ -59,6 +60,55 @@ func TestBackupRoundTripTarZstAndJSON(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("UpsertPendingQuestion: %v", err)
 	}
+	if err := st.UpsertProudProject(ctx, user.ID, domain.ProudProject{
+		ID:      "pp-1",
+		Title:   "StreamQueue",
+		RepoURL: "https://github.com/example/streamqueue",
+		Summary: "Bounded Go queue",
+		Stack:   []string{"Go", "PostgreSQL"},
+		Status:  domain.ItemConfirmed,
+	}, `"etag-1"`); err != nil {
+		t.Fatalf("UpsertProudProject: %v", err)
+	}
+	if err := st.UpsertSolvedProblem(ctx, user.ID, domain.SolvedProblem{
+		ID:                   "sp-1",
+		Title:                "Deadlock fix",
+		ProjectRef:           "example/streamqueue",
+		CommitSHA:            "abc1234",
+		Symptom:              "Hung shutdown",
+		RootCause:            "Nested mutex",
+		SolutionAndTradeoffs: "Ordered lock acquisition",
+		Tags:                 []string{"deadlock"},
+		Status:               domain.ItemConfirmed,
+	}); err != nil {
+		t.Fatalf("UpsertSolvedProblem: %v", err)
+	}
+	if err := st.RecordAICall(ctx, user.ID, ports.AICallRecord{
+		ID:         "call-1",
+		RunID:      "run-1",
+		PromptHash: "hash-1",
+		Tier:       "T1_NANO",
+		Provider:   "strata",
+		Model:      "qwen",
+		TokensIn:   12,
+		TokensOut:  6,
+		LatencyMs:  40,
+		Outcome:    "ok",
+	}); err != nil {
+		t.Fatalf("RecordAICall: %v", err)
+	}
+	cd := time.Now().UTC().Add(5 * time.Minute)
+	rs := time.Now().UTC().Add(6 * time.Hour)
+	if err := st.UpsertQuotaLedger(ctx, user.ID, ports.QuotaLedgerEntry{
+		Provider:      "groq",
+		Model:         "free-m",
+		RPDUsedToday:  3,
+		TokensUsedDay: 120,
+		CooldownUntil: &cd,
+		ResetAt:       &rs,
+	}); err != nil {
+		t.Fatalf("UpsertQuotaLedger: %v", err)
+	}
 
 	beforeCounts, err := backup.RowCounts(ctx, st.Pool(), user.ID)
 	if err != nil {
@@ -71,12 +121,10 @@ func TestBackupRoundTripTarZstAndJSON(t *testing.T) {
 			t.Fatalf("Export(%s): %v", format, err)
 		}
 
-		// Wipe via replace mode into same user using empty stream? Better: import replace.
-		if _, err := st.Pool().Exec(ctx, "DELETE FROM memory_entries WHERE user_id = $1", user.ID); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := st.Pool().Exec(ctx, "DELETE FROM pending_questions WHERE user_id = $1", user.ID); err != nil {
-			t.Fatal(err)
+		for _, tbl := range []string{"memory_entries", "pending_questions", "proud_projects", "solved_problems", "ai_calls", "quota_ledger"} {
+			if _, err := st.Pool().Exec(ctx, "DELETE FROM "+tbl+" WHERE user_id = $1", user.ID); err != nil {
+				t.Fatal(err)
+			}
 		}
 
 		if _, err := backup.Import(ctx, st.Pool(), user.ID, user.Slug, format, backup.ModeReplace, bytes.NewReader(buf.Bytes())); err != nil {

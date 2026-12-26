@@ -158,6 +158,13 @@ type WritingRules struct {
 	FormattingOverrides string   `json:"formatting_overrides,omitempty"`
 }
 
+type AnswerBankEntry struct {
+	ID         string     `json:"id"`
+	Question   string     `json:"question"`
+	Answer     string     `json:"answer"`
+	Provenance Provenance `json:"provenance"`
+}
+
 type BaseTemplate struct {
 	ID       string            `json:"id"`
 	Kind     string            `json:"kind"`
@@ -182,6 +189,8 @@ type CompiledKB struct {
 	STARStories     []STARStory       `json:"star_stories,omitempty"`
 	NeverClaims     []NeverClaim      `json:"never_claims,omitempty"`
 	WritingRules    WritingRules      `json:"writing_rules"`
+	Preferences     []string          `json:"preferences,omitempty"`
+	AnswerBank      []AnswerBankEntry `json:"answer_bank,omitempty"`
 	BaseTemplates   []BaseTemplate    `json:"base_templates,omitempty"`
 }
 

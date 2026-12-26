@@ -407,7 +407,8 @@ func classifyHTTPError(op string, resp *http.Response, body []byte) error {
 	}
 	switch resp.StatusCode {
 	case http.StatusTooManyRequests:
-		return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http 429: %s", snippet), domain.ErrRateLimited)
+		snap := parseRateLimitHeaders(resp.Header)
+		return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http 429: %s", snippet), domain.ErrRateLimited).WithRetryAfter(snap.RetryAfter)
 	case http.StatusUnauthorized:
 		return domain.NewError(domain.ErrKindAuthRequired, op, fmt.Sprintf("http 401: %s", snippet), domain.ErrAuthRequired)
 	case http.StatusForbidden:

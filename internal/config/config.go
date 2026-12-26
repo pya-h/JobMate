@@ -375,12 +375,103 @@ func Load(path string) (Config, error) {
 	return Parse(data)
 }
 
+type rawAIConfig struct {
+	Mode                   domain.AIMode             `toml:"mode"`
+	PinnedModel            string                    `toml:"pinned_model"`
+	ForceCheapForTrivial   bool                      `toml:"force_cheap_for_trivial"`
+	AutoDiscoverFreeModels bool                      `toml:"auto_discover_free_models"`
+	Providers              map[string]toml.Primitive `toml:"providers"`
+	Custom                 []CustomProviderConfig    `toml:"custom"`
+	CLIAgents              []CLIAgentConfig          `toml:"cli_agent"`
+	Council                CouncilConfig             `toml:"council"`
+}
+
+type rawConfig struct {
+	Workspace    WorkspaceConfig    `toml:"workspace"`
+	Database     DatabaseConfig     `toml:"database"`
+	Discovery    DiscoveryConfig    `toml:"discovery"`
+	Humanizer    HumanizerConfig    `toml:"humanizer"`
+	Automation   AutomationConfig   `toml:"automation"`
+	Limits       LimitsConfig       `toml:"limits"`
+	Privacy      PrivacyConfig      `toml:"privacy"`
+	Answers      AnswersConfig      `toml:"answers"`
+	Resume       ResumeConfig       `toml:"resume"`
+	Schedule     ScheduleConfig     `toml:"schedule"`
+	Notify       NotifyConfig       `toml:"notify"`
+	Search       SearchConfig       `toml:"search"`
+	Browser      BrowserConfig      `toml:"browser"`
+	Sources      SourcesConfig      `toml:"sources"`
+	AI           rawAIConfig        `toml:"ai"`
+	Filters      FiltersConfig      `toml:"filters"`
+	Compensation CompensationConfig `toml:"compensation"`
+}
+
 func Parse(data []byte) (Config, error) {
-	cfg := Default()
-	meta, err := toml.Decode(string(data), &cfg)
+	defaults := Default()
+	raw := rawConfig{
+		Workspace:    defaults.Workspace,
+		Database:     defaults.Database,
+		Discovery:    defaults.Discovery,
+		Humanizer:    defaults.Humanizer,
+		Automation:   defaults.Automation,
+		Limits:       defaults.Limits,
+		Privacy:      defaults.Privacy,
+		Answers:      defaults.Answers,
+		Resume:       defaults.Resume,
+		Schedule:     defaults.Schedule,
+		Notify:       defaults.Notify,
+		Search:       defaults.Search,
+		Browser:      defaults.Browser,
+		Sources:      defaults.Sources,
+		Filters:      defaults.Filters,
+		Compensation: defaults.Compensation,
+		AI: rawAIConfig{
+			Mode:                   defaults.AI.Mode,
+			PinnedModel:            defaults.AI.PinnedModel,
+			ForceCheapForTrivial:   defaults.AI.ForceCheapForTrivial,
+			AutoDiscoverFreeModels: defaults.AI.AutoDiscoverFreeModels,
+			Custom:                 defaults.AI.Custom,
+			CLIAgents:              defaults.AI.CLIAgents,
+			Council:                defaults.AI.Council,
+		},
+	}
+
+	meta, err := toml.Decode(string(data), &raw)
 	if err != nil {
 		return Config{}, domain.NewError(domain.ErrKindValidationFailed, "config.Parse", "invalid TOML syntax", err)
 	}
+
+	providers := make(map[string]ProviderConfig, len(defaults.AI.Providers))
+	for k, v := range defaults.AI.Providers {
+		providers[k] = v
+	}
+	customs := append([]CustomProviderConfig(nil), raw.AI.Custom...)
+	cliAgents := append([]CLIAgentConfig(nil), raw.AI.CLIAgents...)
+
+	for key, prim := range raw.AI.Providers {
+		switch key {
+		case "custom":
+			var extra []CustomProviderConfig
+			if err := meta.PrimitiveDecode(prim, &extra); err != nil {
+				return Config{}, domain.NewError(domain.ErrKindValidationFailed, "config.Parse", "invalid ai.providers.custom", err)
+			}
+			customs = append(customs, extra...)
+		case "cli_agent":
+			var extra []CLIAgentConfig
+			if err := meta.PrimitiveDecode(prim, &extra); err != nil {
+				return Config{}, domain.NewError(domain.ErrKindValidationFailed, "config.Parse", "invalid ai.providers.cli_agent", err)
+			}
+			cliAgents = append(cliAgents, extra...)
+		default:
+			// Merge onto the default entry so partial overrides preserve privacy and endpoint fields.
+			base := providers[key]
+			if err := meta.PrimitiveDecode(prim, &base); err != nil {
+				return Config{}, domain.NewError(domain.ErrKindValidationFailed, "config.Parse", fmt.Sprintf("invalid ai.providers.%s", key), err)
+			}
+			providers[key] = base
+		}
+	}
+
 	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
 		keys := make([]string, 0, len(undecoded))
 		for _, k := range undecoded {
@@ -392,6 +483,35 @@ func Parse(data []byte) (Config, error) {
 			fmt.Sprintf("unknown config keys: %s", strings.Join(keys, ", ")),
 			domain.ErrValidationFailed,
 		)
+	}
+
+	cfg := Config{
+		Workspace:    raw.Workspace,
+		Database:     raw.Database,
+		Discovery:    raw.Discovery,
+		Humanizer:    raw.Humanizer,
+		Automation:   raw.Automation,
+		Limits:       raw.Limits,
+		Privacy:      raw.Privacy,
+		Answers:      raw.Answers,
+		Resume:       raw.Resume,
+		Schedule:     raw.Schedule,
+		Notify:       raw.Notify,
+		Search:       raw.Search,
+		Browser:      raw.Browser,
+		Sources:      raw.Sources,
+		Filters:      raw.Filters,
+		Compensation: raw.Compensation,
+		AI: AIConfig{
+			Mode:                   raw.AI.Mode,
+			PinnedModel:            raw.AI.PinnedModel,
+			ForceCheapForTrivial:   raw.AI.ForceCheapForTrivial,
+			AutoDiscoverFreeModels: raw.AI.AutoDiscoverFreeModels,
+			Providers:              providers,
+			Custom:                 customs,
+			CLIAgents:              cliAgents,
+			Council:                raw.AI.Council,
+		},
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -448,6 +568,26 @@ func (c Config) Validate() error {
 	for name, prov := range c.AI.Providers {
 		if looksLikeSecretValue(prov.APIKeyEnv) {
 			return domain.NewError(domain.ErrKindValidationFailed, "config.Validate", fmt.Sprintf("ai.providers.%s.api_key_env must name an env var, not contain a secret", name), domain.ErrValidationFailed)
+		}
+		if looksLikeSecretValue(prov.AccountIDEnv) {
+			return domain.NewError(domain.ErrKindValidationFailed, "config.Validate", fmt.Sprintf("ai.providers.%s.account_id_env must name an env var, not contain a secret", name), domain.ErrValidationFailed)
+		}
+	}
+	for i, custom := range c.AI.Custom {
+		if looksLikeSecretValue(custom.APIKeyEnv) {
+			return domain.NewError(domain.ErrKindValidationFailed, "config.Validate", fmt.Sprintf("ai.custom[%d].api_key_env must name an env var, not contain a secret", i), domain.ErrValidationFailed)
+		}
+	}
+	envFields := []struct{ field, val string }{
+		{"search.serper_api_key_env", c.Search.SerperAPIKeyEnv},
+		{"search.brave_api_key_env", c.Search.BraveAPIKeyEnv},
+		{"search.tavily_api_key_env", c.Search.TavilyAPIKeyEnv},
+		{"notify.telegram_token_env", c.Notify.TelegramTokenEnv},
+		{"notify.telegram_chat_id_env", c.Notify.TelegramChatIDEnv},
+	}
+	for _, ef := range envFields {
+		if looksLikeSecretValue(ef.val) {
+			return domain.NewError(domain.ErrKindValidationFailed, "config.Validate", fmt.Sprintf("%s must name an env var, not contain a secret", ef.field), domain.ErrValidationFailed)
 		}
 	}
 	return nil
