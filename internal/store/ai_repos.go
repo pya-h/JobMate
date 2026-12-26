@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"errors"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 
@@ -55,6 +56,22 @@ func (s *PostgresStore) RecordAICall(ctx context.Context, userID int64, rec port
 		return domain.NewError(domain.ErrKindTransport, "store.RecordAICall", "insert ai_calls", err)
 	}
 	return nil
+}
+
+func (s *PostgresStore) SummarizeAICallsSince(ctx context.Context, userID int64, since time.Time) (ports.AICallSummary, error) {
+	var sum ports.AICallSummary
+	err := s.pool.QueryRow(ctx, `
+		SELECT
+			COUNT(*)::int,
+			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') THEN 0 ELSE (tokens_in + tokens_out) END), 0)::bigint,
+			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') THEN (tokens_in + tokens_out) ELSE 0 END), 0)::bigint
+		FROM ai_calls
+		WHERE user_id = $1 AND created_at >= $2
+	`, userID, since).Scan(&sum.Calls, &sum.CloudTokens, &sum.LocalTokens)
+	if err != nil {
+		return ports.AICallSummary{}, domain.NewError(domain.ErrKindTransport, "store.SummarizeAICallsSince", "summarize ai_calls", err)
+	}
+	return sum, nil
 }
 
 func (s *PostgresStore) UpsertQuotaLedger(ctx context.Context, userID int64, entry ports.QuotaLedgerEntry) error {

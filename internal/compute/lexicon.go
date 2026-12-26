@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/pya-h/JobMate/internal/ports"
 )
@@ -24,13 +26,16 @@ var negativeContexts = map[string][]string{
 		"go beyond", "go above", "go through", "go from", "go deep",
 		"go well", "go further", "to go ", "will go ", "we go ", "they go ",
 		"let's go", "lets go", "go-to ", "go to ", "as we go", "where we go",
+		"can go", "would go", "should go", "must go", "may go", "let go",
+		"go into", "go fast", "go far", "go on ", "go out", "go back",
+		"go up", "go down",
 	},
 	"c": {
 		"c-level", "c level", "c-suite", "c suite", "option c", "appendix c",
-		"section c", "series c", "c&b",
+		"section c", "series c", "c&b", "(c)",
 	},
 	"r": {
-		"r&d", "r & d", "h&r", "p&r", "r.i.p",
+		"r&d", "r & d", "h&r", "p&r", "a/r", "r.i.p", "(r)",
 	},
 	"ts": {
 		"ts/sci",
@@ -154,10 +159,9 @@ func filterLexiconMatches(text string, raw []Match) []ports.LexiconMatch {
 	if len(raw) == 0 {
 		return nil
 	}
-	lower := strings.ToLower(text)
 	out := make([]ports.LexiconMatch, 0, len(raw))
 	for _, m := range raw {
-		if m.Kind == "skill" && isNegativeContext(lower, m) {
+		if m.Kind == "skill" && isNegativeContext(text, m) {
 			continue
 		}
 		out = append(out, ports.LexiconMatch{
@@ -171,25 +175,91 @@ func filterLexiconMatches(text string, raw []Match) []ports.LexiconMatch {
 	return out
 }
 
-func isNegativeContext(lowerText string, m Match) bool {
-	ctxs, ok := negativeContexts[strings.ToLower(m.Phrase)]
-	if !ok {
+func isNegativeContext(text string, m Match) bool {
+	phrase := strings.ToLower(m.Phrase)
+	start, end := m.Start, m.End
+	if start < 0 || end > len(text) || start > end {
 		return false
 	}
-	// Short token "Go" when written as lowercase verb inside prose is noisy,
-	// whereas "Go", "Golang", "go-kit" in skill lists match cleanly.
-	winStart := m.Start - 16
+
+	// Reject "C" when it is actually the prefix of "C++" / "C#" or "(c)" copyright.
+	if phrase == "c" {
+		if end < len(text) && (text[end] == '+' || text[end] == '#') {
+			return true
+		}
+		if start > 0 && end < len(text) && text[start-1] == '(' && text[end] == ')' {
+			return true
+		}
+	}
+	// Reject "(R)" trademark symbol or "r&d" style abbreviations.
+	if phrase == "r" {
+		if start > 0 && end < len(text) && text[start-1] == '(' && text[end] == ')' {
+			return true
+		}
+	}
+
+	// Slice on valid UTF-8 rune boundaries of the original text before lowercasing
+	// so multi-byte case-folding runes (e.g., Kelvin sign) never cause byte drift.
+	winStart := start - 16
 	if winStart < 0 {
 		winStart = 0
 	}
-	winEnd := m.End + 16
-	if winEnd > len(lowerText) {
-		winEnd = len(lowerText)
+	for winStart > 0 && !utf8.RuneStart(text[winStart]) {
+		winStart--
 	}
-	window := lowerText[winStart:winEnd]
-	for _, bad := range ctxs {
-		if strings.Contains(window, bad) {
-			return true
+	winEnd := end + 16
+	if winEnd > len(text) {
+		winEnd = len(text)
+	}
+	for winEnd < len(text) && !utf8.RuneStart(text[winEnd]) {
+		winEnd++
+	}
+	if winStart > winEnd {
+		winStart = winEnd
+	}
+	window := strings.ToLower(text[winStart:winEnd])
+
+	if ctxs, ok := negativeContexts[phrase]; ok {
+		for _, bad := range ctxs {
+			if strings.Contains(window, bad) {
+				return true
+			}
+		}
+	}
+
+	// Suppress lowercase prose verb "go" when surrounded purely by lowercase words
+	// with no list/code punctuation adjacent.
+	if phrase == "go" && text[start:end] == "go" {
+		hasListPunct := false
+		for _, ch := range []byte{',', '/', '(', ')', ':', ';', '"', '\''} {
+			if start > 0 && text[start-1] == ch {
+				hasListPunct = true
+			}
+			if end < len(text) && text[end] == ch {
+				hasListPunct = true
+			}
+		}
+		if !hasListPunct {
+			var prevRune, nextRune rune
+			if start > 0 {
+				prevIdx := start - 1
+				for prevIdx > 0 && text[prevIdx] == ' ' {
+					prevIdx--
+				}
+				prevRune, _ = utf8.DecodeLastRuneInString(text[:prevIdx+1])
+			}
+			if end < len(text) {
+				nextIdx := end
+				for nextIdx < len(text) && text[nextIdx] == ' ' {
+					nextIdx++
+				}
+				if nextIdx < len(text) {
+					nextRune, _ = utf8.DecodeRuneInString(text[nextIdx:])
+				}
+			}
+			if unicode.IsLower(prevRune) && unicode.IsLower(nextRune) {
+				return true
+			}
 		}
 	}
 	return false
@@ -222,7 +292,7 @@ func defaultSkillPatterns() []Pattern {
 		{"Kotlin", []string{"kotlin"}},
 		{"Scala", []string{"scala"}},
 		{"C", []string{"c"}},
-		{"C++", []string{"c++", "cpp"}},
+		{"C++", []string{"c++", "cpp", "c++11", "c++14", "c++17", "c++20", "c++23"}},
 		{"C#", []string{"c#", "csharp", ".net", "dotnet"}},
 		{"R", []string{"r"}},
 		{"Ruby", []string{"ruby", "rails", "ruby on rails"}},

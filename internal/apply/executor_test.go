@@ -166,4 +166,72 @@ func TestCheckPreconditionsCapAndCooldown(t *testing.T) {
 	}, now); bl != domain.BlockerDailyCapReached {
 		t.Fatalf("expected cooldown blocker, got %s", bl)
 	}
+	if bl, _, await := CheckPreconditions(Request{
+		Capture:      cleanCap,
+		QAClean:      true,
+		UserDeclined: true,
+		Policy:       Policy{ApplyMode: domain.ApplyModeConfirmEach},
+	}, now); bl != domain.BlockerUserDeclined || await {
+		t.Fatalf("expected USER_DECLINED when confirm_each declined, got bl=%s await=%v", bl, await)
+	}
+}
+
+func TestHandoffPreservesMetadataAndAwaitingStatus(t *testing.T) {
+	ws, err := workspace.Resolve(t.TempDir(), "tester")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ws.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(ws.PendingDir, "acme-1")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := WriteHandoff(dir, HandoffPayload{
+		Slug:           "acme-1",
+		JobID:          "job-meta-1",
+		Title:          "Senior Go Engineer",
+		Company:        "Acme Corp",
+		ATSScore:       91,
+		RequiredSkills: []string{"Go", "PostgreSQL"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	cleanCap := form.CaptureResult{
+		Schema: domain.CapturedFormSchema{
+			Capturability: domain.CapturabilityFull,
+			Fields: []domain.FormField{
+				{ID: ":r1:", Name: "email", Label: "Email", InputType: "email", Required: true, SuggestedValue: "a@b.test"},
+			},
+		},
+	}
+	out, err := Execute(context.Background(), Request{
+		Workspace: ws,
+		Slug:      "acme-1",
+		ApplyURL:  "http://127.0.0.1/f",
+		Capture:   cleanCap,
+		Policy:    Policy{ApplyMode: domain.ApplyModeConfirmEach},
+		QAClean:   true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(out.HandoffPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hp HandoffPayload
+	if err := json.Unmarshal(raw, &hp); err != nil {
+		t.Fatal(err)
+	}
+	if hp.Status != "AWAITING_APPROVAL" {
+		t.Fatalf("expected Status=AWAITING_APPROVAL, got %q", hp.Status)
+	}
+	if hp.JobID != "job-meta-1" || hp.Company != "Acme Corp" || hp.ATSScore != 91 || len(hp.RequiredSkills) != 2 {
+		t.Fatalf("expected existing handoff metadata preserved, got %+v", hp)
+	}
+	if len(hp.PrefillFields) != 1 || hp.PrefillFields[0].Selector != `[id=":r1:"]` {
+		t.Fatalf("expected attribute selector for special CSS id, got %+v", hp.PrefillFields)
+	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -155,4 +156,61 @@ func TestFetchPageTextTrafilatura(t *testing.T) {
 	if !strings.Contains(txt, "Berlin, Germany") || !strings.Contains(txt, "Deel") {
 		t.Fatalf("expected extracted body content, got: %q", txt)
 	}
+}
+
+func TestFetchPageTextKeepsShortTrafilaturaContent(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><article><p>Acme hires in Berlin via Deel EOR.</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	r := NewRouter(Options{HTTPClient: srv.Client(), AllowJinaReader: false})
+	txt, src, err := r.FetchPageText(context.Background(), srv.URL)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if src != "trafilatura" || !strings.Contains(txt, "Deel") {
+		t.Fatalf("expected short trafilatura text preserved, got src=%s txt=%q", src, txt)
+	}
+}
+
+func TestRouterConcurrentDailyQuotaAtomic(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	prov := &countingProvider{name: "capped"}
+	r := NewRouter(Options{}, ProviderEntry{Provider: prov, DailyLimit: 2})
+
+	var wg sync.WaitGroup
+	var okCount int
+	var mu sync.Mutex
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, err := r.SearchWithMeta(context.Background(), "q", 1); err == nil {
+				mu.Lock()
+				okCount++
+				mu.Unlock()
+			}
+		}()
+	}
+	wg.Wait()
+	if okCount != 2 || prov.calls != 2 {
+		t.Fatalf("expected exactly 2 allowed calls under concurrency, got ok=%d calls=%d", okCount, prov.calls)
+	}
+}
+
+type countingProvider struct {
+	name  string
+	mu    sync.Mutex
+	calls int
+}
+
+func (c *countingProvider) Name() string { return c.name }
+func (c *countingProvider) Search(_ context.Context, _ string, _ int) ([]discoverweb.SearchHit, error) {
+	c.mu.Lock()
+	c.calls++
+	c.mu.Unlock()
+	time.Sleep(10 * time.Millisecond)
+	return []discoverweb.SearchHit{{Title: "ok", URL: "https://example.test"}}, nil
 }

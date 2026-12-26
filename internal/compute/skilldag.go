@@ -109,7 +109,14 @@ func (d *SkillDAG) PropagateUserSkills(userSkills map[string]float64) map[string
 // ScoreCoverage evaluates required and optional JD skills against propagated
 // user skill maturities.
 func (d *SkillDAG) ScoreCoverage(userDirect map[string]float64, required, optional []string) CoverageResult {
-	implied := d.PropagateUserSkills(userDirect)
+	directNorm := make(map[string]float64, len(userDirect))
+	for k, w := range userDirect {
+		nk := normSkillKey(k)
+		if nk != "" && w > directNorm[nk] {
+			directNorm[nk] = w
+		}
+	}
+	implied := d.PropagateUserSkills(directNorm)
 	res := CoverageResult{Matched: make(map[string]float64)}
 	if len(required) == 0 && len(optional) == 0 {
 		res.Score = 0.5
@@ -125,7 +132,7 @@ func (d *SkillDAG) ScoreCoverage(userDirect map[string]float64, required, option
 		reqSum += val
 		if val > 0 {
 			res.Matched[s] = val
-			if userDirect[k] == 0 {
+			if directNorm[k] == 0 {
 				res.Propagated = append(res.Propagated, s)
 			}
 		} else {

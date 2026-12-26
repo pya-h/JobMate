@@ -17,6 +17,8 @@ import (
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/fetch"
 	"github.com/pya-h/JobMate/internal/filter"
+	"github.com/pya-h/JobMate/internal/form"
+	"github.com/pya-h/JobMate/internal/osint"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/sources/packs"
 	"github.com/pya-h/JobMate/internal/workspace"
@@ -29,6 +31,9 @@ type EvaluateOptions struct {
 	ExtraSkills     []string
 	ExtraAgencies   []string
 	RDAP            *filter.RDAPChecker
+	StateDir        string
+	HTMLCleaner     ports.HTMLCleaner
+	Ranker          ports.Ranker
 	Now             func() time.Time
 }
 
@@ -81,7 +86,7 @@ type DigestResult struct {
 	AICalls          int            `json:"ai_calls"`
 }
 
-// EvaluateJobs runs deterministic Stage-4 filtering, scam/agency detection,
+// EvaluateJobs runs deterministic filtering, scam/agency detection,
 // tri-state geopolitical triage, language detection, Skill-DAG coverage, and
 // section-weighted BM25F ranking with 0 LLM calls.
 func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts EvaluateOptions) (EvaluateResult, error) {
@@ -137,42 +142,58 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 	packSkills, packAgencies := loadLocalPackExtensions(ws)
 	opts.ExtraSkills = append(opts.ExtraSkills, packSkills...)
 	opts.ExtraAgencies = append(opts.ExtraAgencies, packAgencies...)
-
-	evals, _, err := EvaluateBatch(ctx, jobs, compiled, cfg, opts, st, userID, now)
-	if err != nil {
-		return EvaluateResult{}, err
+	if opts.StateDir == "" {
+		opts.StateDir = ws.StateDir
+	}
+	if opts.HTMLCleaner == nil {
+		opts.HTMLCleaner = s.seams.HTMLCleaner
+	}
+	if opts.Ranker == nil {
+		opts.Ranker = s.seams.Ranker
 	}
 
-	runID := fmt.Sprintf("eval-%d", now.Unix())
-	res := EvaluateResult{
-		UserSlug:         ws.UserSlug,
-		RunID:            runID,
-		JobsEvaluated:    len(evals),
-		RejectedByReason: make(map[string]int),
-		DurationMs:       time.Since(start).Milliseconds(),
-	}
-	for i := range evals {
-		evals[i].SelectionRunID = runID
-		switch evals[i].EligibilityStatus {
-		case domain.EligibilityEligible:
-			res.EligibleCount++
-		case domain.EligibilityNeedsDeepResearch:
-			res.NeedsResearchCnt++
-		case domain.EligibilityIneligible:
-			res.IneligibleCount++
-			for _, d := range evals[i].Disqualifiers {
-				res.RejectedByReason[d]++
+	var (
+		evals []domain.EvaluationResult
+		runID string
+		res   EvaluateResult
+	)
+	run := func() error {
+		var bErr error
+		evals, _, bErr = EvaluateBatch(ctx, jobs, compiled, cfg, opts, st, userID, now)
+		if bErr != nil {
+			return bErr
+		}
+		runID = fmt.Sprintf("eval-%d", now.Unix())
+		res = EvaluateResult{
+			UserSlug:         ws.UserSlug,
+			RunID:            runID,
+			JobsEvaluated:    len(evals),
+			RejectedByReason: make(map[string]int),
+			DurationMs:       time.Since(start).Milliseconds(),
+		}
+		for i := range evals {
+			evals[i].SelectionRunID = runID
+			switch evals[i].EligibilityStatus {
+			case domain.EligibilityEligible:
+				res.EligibleCount++
+			case domain.EligibilityNeedsDeepResearch:
+				res.NeedsResearchCnt++
+			case domain.EligibilityIneligible:
+				res.IneligibleCount++
+				for _, d := range evals[i].Disqualifiers {
+					res.RejectedByReason[d]++
+				}
+			}
+			if len(evals[i].ScamFlags) > 0 {
+				res.ScamFlaggedCount++
+			}
+			if evals[i].AgencyFlag {
+				res.AgencyCount++
 			}
 		}
-		if len(evals[i].ScamFlags) > 0 {
-			res.ScamFlaggedCount++
-		}
-		if evals[i].AgencyFlag {
-			res.AgencyCount++
-		}
+		return s.persistEvaluations(ctx, ws, st, userID, evals)
 	}
-
-	if err := s.persistEvaluations(ctx, ws, st, userID, evals); err != nil {
+	if err := s.withWorkspaceLock(ctx, st, userID, run); err != nil {
 		return res, err
 	}
 
@@ -186,7 +207,7 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 	return res, nil
 }
 
-// EvaluateBatch executes the pure-Go Stage-4 pipeline over a slice of jobs.
+// EvaluateBatch executes the pure-Go filtering and ranking pipeline over a slice of jobs.
 func EvaluateBatch(
 	ctx context.Context,
 	jobs []domain.NormalizedJob,
@@ -206,9 +227,16 @@ func EvaluateBatch(
 	extraSkills = append(extraSkills, opts.ExtraSkills...)
 	lex := compute.DefaultLexiconBundle(extraSkills...)
 	dag := compute.NewSkillDAG()
-	ranker := compute.NewRanker(dag)
+	defaultRanker := compute.NewRanker(dag)
+	var ranker ports.Ranker = defaultRanker
+	if opts.Ranker != nil {
+		ranker = opts.Ranker
+	}
 	langDet := compute.NewLanguageDetector()
-	cleaner := compute.NewHTMLCleaner()
+	var cleaner ports.HTMLCleaner = compute.NewHTMLCleaner()
+	if opts.HTMLCleaner != nil {
+		cleaner = opts.HTMLCleaner
+	}
 
 	targetLangs := opts.TargetLanguages
 	if len(targetLangs) == 0 {
@@ -216,6 +244,8 @@ func EvaluateBatch(
 	}
 	triageCfg := filter.TriageConfig{
 		ResidenceCountry:            cfg.Filters.Location.ResidenceCountry,
+		CitizenshipCountries:        kb.Identity.CitizenshipCountries,
+		RequiresEOROrContractor:     cfg.Filters.Location.RequiresEOROrContractor,
 		PrimaryTitles:               cfg.Filters.PrimaryTitles,
 		PlanBTitles:                 cfg.Filters.PlanBTitles,
 		ExcludedTerms:               cfg.Filters.ExcludedTerms,
@@ -245,6 +275,8 @@ func EvaluateBatch(
 	triageResults := make([]filter.TriageResult, len(jobs))
 	detectedLangs := make([]string, len(jobs))
 	candidates := make([]ports.CandidateDoc, len(jobs))
+	mustSkillLists := make([][]string, len(jobs))
+	optSkillLists := make([][]string, len(jobs))
 	sourceCounts := make(map[string]int)
 
 	for i, job := range jobs {
@@ -253,14 +285,26 @@ func EvaluateBatch(
 		detectedLangs[i] = det.Language
 
 		var cachedBrief *domain.CompanyIntelBrief
-		if evalStore != nil && job.CompanySlug != "" {
-			if b, found, bErr := evalStore.GetCompanyBrief(ctx, userID, job.CompanySlug); bErr == nil && found {
-				if b.TTLExpiresAt.IsZero() || now.Before(b.TTLExpiresAt) {
-					cp := b
-					cachedBrief = &cp
+		if job.CompanySlug != "" {
+			if evalStore != nil {
+				if b, found, bErr := evalStore.GetCompanyBrief(ctx, userID, job.CompanySlug); bErr == nil && found {
+					if b.TTLExpiresAt.IsZero() || now.Before(b.TTLExpiresAt) {
+						cp := b
+						cachedBrief = &cp
+					}
+				}
+			}
+			if cachedBrief == nil && opts.StateDir != "" {
+				if b, found := loadLocalBrief(opts.StateDir, job.CompanySlug); found {
+					if b.TTLExpiresAt.IsZero() || now.Before(b.TTLExpiresAt) {
+						cp := b
+						cachedBrief = &cp
+					}
 				}
 			}
 		}
+
+		cachedCanaryOK := loadCachedCanaryOK(opts.StateDir, job, now)
 
 		freshHrs := 48.0
 		if job.PostedAt != nil && !job.PostedAt.IsZero() {
@@ -270,11 +314,12 @@ func EvaluateBatch(
 		}
 
 		tr := filter.EvaluateTriage(ctx, filter.TriageInput{
-			Job:              job,
-			DetectedLanguage: det.Language,
-			FreshnessDays:    freshHrs / 24.0,
-			CachedBrief:      cachedBrief,
-			Lexicon:          lex,
+			Job:                   job,
+			DetectedLanguage:      det.Language,
+			FreshnessDays:         freshHrs / 24.0,
+			CachedBrief:           cachedBrief,
+			CachedCountryCanaryOK: cachedCanaryOK,
+			Lexicon:               lex,
 		}, triageCfg, opts.RDAP)
 		triageResults[i] = tr
 
@@ -292,28 +337,45 @@ func EvaluateBatch(
 		if len(nice) == 0 && job.DescriptionSections.NiceToHave != "" {
 			nice = []byte(job.DescriptionSections.NiceToHave)
 		}
+		if len(must) > 0 {
+			mustSkillLists[i] = uniqueEvalStrings(append(lex.ExtractSkills(string(must)), job.RequiredSkills...))
+		} else if len(job.RequiredSkills) > 0 {
+			mustSkillLists[i] = uniqueEvalStrings(job.RequiredSkills)
+		}
+		if len(nice) > 0 {
+			optSkillLists[i] = uniqueEvalStrings(append(lex.ExtractSkills(string(nice)), job.OptionalSkills...))
+		} else if len(job.OptionalSkills) > 0 {
+			optSkillLists[i] = uniqueEvalStrings(job.OptionalSkills)
+		}
+
+		scoreSkills := tr.ExtractedSkills
+		if len(mustSkillLists[i]) > 0 {
+			scoreSkills = mustSkillLists[i]
+		}
 		candidates[i] = ports.CandidateDoc{
 			ID:             job.CanonicalID,
 			Title:          []byte(job.Title),
 			MustHave:       must,
 			NiceToHave:     nice,
 			Body:           cd.Text,
-			Skills:         tr.ExtractedSkills,
-			SeniorityFit:   estimateSeniorityFit(job.Title),
-			TimezoneFit:    estimateTimezoneFit(job, cfg.Filters.Location.MinTimezoneOverlapHours),
+			Skills:         scoreSkills,
+			SeniorityFit:   estimateSeniorityFit(job.Title, cfg.Filters.PrimaryTitles),
+			TimezoneFit:    estimateTimezoneFit(job, kb.Identity.Timezone, cfg.Filters.Location.MinTimezoneOverlapHours),
 			CompFit:        estimateCompFit(job.CompensationParsed, cfg.Compensation.MinFloor),
 			FreshnessHours: freshHrs,
 			RepostCount:    job.RepostCount,
 		}
 	}
 
-	ranker.TotalSeen = len(jobs)
-	for _, job := range jobs {
-		srcKey := job.ATSType
-		if len(job.SourceRefs) > 0 && job.SourceRefs[0].SourceID != "" {
-			srcKey = job.SourceRefs[0].SourceID
+	if rConcrete, ok := ranker.(*compute.Ranker); ok {
+		rConcrete.TotalSeen = len(jobs)
+		for _, job := range jobs {
+			srcKey := job.ATSType
+			if len(job.SourceRefs) > 0 && job.SourceRefs[0].SourceID != "" {
+				srcKey = job.SourceRefs[0].SourceID
+			}
+			rConcrete.SourceCounts[job.CanonicalID] = sourceCounts[srcKey]
 		}
-		ranker.SourceCounts[job.CanonicalID] = sourceCounts[srcKey]
 	}
 
 	queryTerms := append([]string(nil), cfg.Filters.PrimaryTitles...)
@@ -375,7 +437,12 @@ func EvaluateBatch(
 			SponsorRegistryHits: tr.SponsorRegistryHits,
 			EvaluatedAt:         now,
 		}
-		cov := dag.ScoreCoverage(userSkills, tr.ExtractedSkills, nil)
+		reqCov := mustSkillLists[i]
+		optCov := optSkillLists[i]
+		if len(reqCov) == 0 && len(optCov) == 0 {
+			reqCov = tr.ExtractedSkills
+		}
+		cov := dag.ScoreCoverage(userSkills, reqCov, optCov)
 		matched := make([]string, 0, len(cov.Matched))
 		for k := range cov.Matched {
 			matched = append(matched, k)
@@ -467,11 +534,21 @@ func (s *Service) ExplainJob(ctx context.Context, userSlug, idOrURL string) (Why
 	_, whys, err := EvaluateBatch(ctx, []domain.NormalizedJob{job}, compiled, cfg, EvaluateOptions{
 		ExtraSkills:   packSkills,
 		ExtraAgencies: packAgencies,
+		StateDir:      ws.StateDir,
+		HTMLCleaner:   s.seams.HTMLCleaner,
+		Ranker:        s.seams.Ranker,
 	}, st, userID, time.Now().UTC())
 	if err != nil {
 		return WhyResult{}, err
 	}
-	return whys[0], nil
+	res := whys[0]
+
+	// Prefer persisted evaluation so corpus-level BM25F/UCB scores stay
+	// consistent with evaluate and digest output.
+	if persisted, ok := s.loadSingleEvaluation(ctx, ws, st, userID, job.CanonicalID); ok {
+		res.Evaluation = persisted
+	}
+	return res, nil
 }
 
 // BuildDigest generates Digest v1 summarizing top eligible candidates,
@@ -511,7 +588,14 @@ func (s *Service) BuildDigest(ctx context.Context, userSlug string, topN int) (D
 		if kbErr != nil {
 			s.emitWarning("digest", ws.UserSlug, fmt.Sprintf("continuing without compiled kb: %v", kbErr))
 		}
-		evals, _, err = EvaluateBatch(ctx, jobs, compiled, cfg, EvaluateOptions{}, st, userID, time.Now().UTC())
+		packSkills, packAgencies := loadLocalPackExtensions(ws)
+		evals, _, err = EvaluateBatch(ctx, jobs, compiled, cfg, EvaluateOptions{
+			ExtraSkills:   packSkills,
+			ExtraAgencies: packAgencies,
+			StateDir:      ws.StateDir,
+			HTMLCleaner:   s.seams.HTMLCleaner,
+			Ranker:        s.seams.Ranker,
+		}, st, userID, time.Now().UTC())
 		if err != nil {
 			return DigestResult{}, err
 		}
@@ -636,45 +720,217 @@ func (s *Service) persistEvaluations(ctx context.Context, ws workspace.Paths, st
 	if err != nil {
 		return fmt.Errorf("marshal evaluations.json: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(ws.StateDir, "evaluations.json"), data, 0o600); err != nil {
+	if err := atomicWriteFile(filepath.Join(ws.StateDir, "evaluations.json"), data, 0o600); err != nil {
 		return fmt.Errorf("write evaluations.json: %w", err)
 	}
 	return nil
 }
 
-func estimateSeniorityFit(title string) float64 {
-	t := strings.ToLower(title)
-	switch {
-	case strings.Contains(t, "intern") || strings.Contains(t, "trainee"):
-		return 0.4
-	case strings.Contains(t, "principal") || strings.Contains(t, "vp ") || strings.Contains(t, "director"):
-		return 0.7
-	case strings.Contains(t, "senior") || strings.Contains(t, "staff") || strings.Contains(t, "lead"):
-		return 1.0
-	default:
-		return 0.9
-	}
-}
-
-func estimateTimezoneFit(job domain.NormalizedJob, minOverlap int) float64 {
-	if job.WorkMode == "remote" && job.TimezoneBounds == "" {
-		return 0.85
-	}
-	if strings.Contains(strings.ToLower(job.LocationRaw), "worldwide") || strings.Contains(strings.ToLower(job.LocationRaw), "anywhere") {
-		return 1.0
-	}
-	if minOverlap > 0 && job.TimezoneBounds != "" {
-		if idx := strings.Index(job.TimezoneBounds, "UTC+"); idx >= 0 {
-			rest := job.TimezoneBounds[idx+4:]
-			fields := strings.FieldsFunc(rest, func(r rune) bool { return r < '0' || r > '9' })
-			if len(fields) > 0 {
-				if n, err := strconv.Atoi(fields[0]); err == nil && n >= 0 {
-					return 0.8
-				}
+func (s *Service) loadSingleEvaluation(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, jobID string) (domain.EvaluationResult, bool) {
+	if st != nil {
+		if es, ok := st.(ports.EvaluationStore); ok {
+			if ev, found, err := es.GetEvaluation(ctx, userID, jobID); err == nil && found {
+				return ev, true
 			}
 		}
 	}
+	evals, err := s.loadStoredEvaluations(ctx, ws, nil, 0, 1000)
+	if err != nil {
+		return domain.EvaluationResult{}, false
+	}
+	for _, ev := range evals {
+		if ev.JobID == jobID {
+			return ev, true
+		}
+	}
+	return domain.EvaluationResult{}, false
+}
+
+func loadLocalBrief(stateDir, slug string) (domain.CompanyIntelBrief, bool) {
+	p := filepath.Join(stateDir, "companies", slug+".json")
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return domain.CompanyIntelBrief{}, false
+	}
+	var brief domain.CompanyIntelBrief
+	if err := json.Unmarshal(raw, &brief); err != nil {
+		return domain.CompanyIntelBrief{}, false
+	}
+	return brief, true
+}
+
+func loadCachedCanaryOK(stateDir string, job domain.NormalizedJob, now time.Time) *bool {
+	if stateDir == "" {
+		return nil
+	}
+	keys := []string{
+		slugifyCompany(job.CanonicalID),
+		formCacheKey("", job.ApplyURL),
+		slugifyCompany(job.ApplyURL),
+	}
+	for _, k := range keys {
+		if k == "" || k == "unknown" {
+			continue
+		}
+		raw, err := os.ReadFile(filepath.Join(stateDir, "forms", k+".json"))
+		if err != nil {
+			continue
+		}
+		var capRes form.CaptureResult
+		if json.Unmarshal(raw, &capRes) != nil {
+			continue
+		}
+		if !capRes.Schema.CapturedAt.IsZero() && now.Sub(capRes.Schema.CapturedAt) > osint.TTLCanaryDefault {
+			continue
+		}
+		if capRes.Schema.CountryDropdownHasUsr != nil {
+			v := *capRes.Schema.CountryDropdownHasUsr
+			return &v
+		}
+	}
+	return nil
+}
+
+func seniorityRank(title string) int {
+	t := strings.ToLower(title)
+	switch {
+	case strings.Contains(t, "intern") || strings.Contains(t, "trainee"):
+		return 1
+	case strings.Contains(t, "junior") || strings.Contains(t, "entry") || strings.Contains(t, "associate"):
+		return 2
+	case strings.Contains(t, "principal") || strings.Contains(t, "distinguished") || strings.Contains(t, "vp ") || strings.Contains(t, "director"):
+		return 5
+	case strings.Contains(t, "staff") || strings.Contains(t, "lead") || strings.Contains(t, "senior") || strings.Contains(t, "sr."):
+		return 4
+	default:
+		return 3
+	}
+}
+
+func estimateSeniorityFit(title string, primaryTitles []string) float64 {
+	jobRank := seniorityRank(title)
+	targetRank := 4
+	if len(primaryTitles) > 0 {
+		sum := 0
+		for _, pt := range primaryTitles {
+			sum += seniorityRank(pt)
+		}
+		targetRank = int(math.Round(float64(sum) / float64(len(primaryTitles))))
+	}
+	diff := jobRank - targetRank
+	if diff < 0 {
+		diff = -diff
+	}
+	switch diff {
+	case 0:
+		return 1.0
+	case 1:
+		return 0.85
+	case 2:
+		return 0.6
+	default:
+		return 0.35
+	}
+}
+
+var tzCodeOffsets = map[string]float64{
+	"utc": 0, "gmt": 0,
+	"est": -5, "edt": -4, "cst": -6, "cdt": -5, "mst": -7, "mdt": -6, "pst": -8, "pdt": -7,
+	"cet": 1, "cest": 2, "eet": 2, "eest": 3, "ist": 5.5, "irst": 3.5, "irdt": 4.5, "jst": 9, "aest": 10,
+}
+
+func parseUTCOffset(raw string) (float64, bool) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		return 0, false
+	}
+	for _, pfx := range []string{"utc", "gmt"} {
+		if idx := strings.Index(s, pfx); idx >= 0 {
+			rest := s[idx+len(pfx):]
+			if len(rest) == 0 || (rest[0] != '+' && rest[0] != '-') {
+				return 0, true
+			}
+			sign := 1.0
+			if rest[0] == '-' {
+				sign = -1.0
+			}
+			rest = rest[1:]
+			numStr := ""
+			for i := 0; i < len(rest); i++ {
+				ch := rest[i]
+				if (ch >= '0' && ch <= '9') || ch == ':' || ch == '.' {
+					numStr += string(ch)
+				} else {
+					break
+				}
+			}
+			if numStr == "" {
+				return 0, false
+			}
+			if hStr, mStr, ok := strings.Cut(numStr, ":"); ok {
+				h, err1 := strconv.ParseFloat(hStr, 64)
+				m, err2 := strconv.ParseFloat(mStr, 64)
+				if err1 == nil && err2 == nil {
+					return sign * (h + m/60.0), true
+				}
+			}
+			if h, err := strconv.ParseFloat(numStr, 64); err == nil {
+				return sign * h, true
+			}
+		}
+	}
+	for _, tok := range strings.FieldsFunc(s, func(r rune) bool { return r < 'a' || r > 'z' }) {
+		if off, ok := tzCodeOffsets[tok]; ok {
+			return off, true
+		}
+	}
+	return 0, false
+}
+
+func estimateTimezoneFit(job domain.NormalizedJob, userTZ string, minOverlap int) float64 {
+	loc := strings.ToLower(job.LocationRaw)
+	if strings.Contains(loc, "worldwide") || strings.Contains(loc, "anywhere") {
+		return 1.0
+	}
+	if job.WorkMode == "remote" && job.TimezoneBounds == "" {
+		return 0.85
+	}
+	if jobOff, ok := parseUTCOffset(job.TimezoneBounds); ok {
+		if userOff, uok := parseUTCOffset(userTZ); uok {
+			diff := math.Abs(jobOff - userOff)
+			overlap := math.Max(0, 8.0-diff)
+			need := float64(minOverlap)
+			if need <= 0 {
+				need = 4.0
+			}
+			if overlap >= need {
+				return math.Min(1.0, 0.7+0.3*(overlap/8.0))
+			}
+			return math.Max(0.2, overlap/need*0.65)
+		}
+		return 0.8
+	}
 	return 0.65
+}
+
+func uniqueEvalStrings(in []string) []string {
+	if len(in) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		k := strings.ToLower(strings.TrimSpace(s))
+		if k == "" {
+			continue
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, s)
+	}
+	return out
 }
 
 func estimateCompFit(comp *domain.CompensationRange, minFloor float64) float64 {
@@ -702,7 +958,7 @@ func round3(v float64) float64 {
 }
 
 // loadLocalPackExtensions merges verified data-only registry pack payloads
-// saved under state/packs/*.json into Stage-4 lexicon and agency lists.
+// saved under state/packs/*.json into lexicon and agency lists.
 func loadLocalPackExtensions(ws workspace.Paths) (skills, agencies []string) {
 	dir := filepath.Join(ws.StateDir, "packs")
 	entries, err := os.ReadDir(dir)

@@ -138,6 +138,17 @@ func (e *CDPEngine) acquireTab(ctx context.Context) (func(), error) {
 	}
 }
 
+func closePageSafely(ctx context.Context, page *rod.Page) {
+	if page == nil {
+		return
+	}
+	closeCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	if cErr := page.Context(closeCtx).Close(); cErr != nil {
+		_ = cErr
+	}
+}
+
 func (e *CDPEngine) openLoadedPage(ctx context.Context, html string, scale float64) (*rod.Page, func(), error) {
 	release, err := e.acquireTab(ctx)
 	if err != nil {
@@ -151,9 +162,7 @@ func (e *CDPEngine) openLoadedPage(ctx context.Context, html string, scale float
 		return nil, nil, domain.NewError(domain.ErrKindTransport, "cdp.openLoadedPage", "create page", err)
 	}
 	cleanup := func() {
-		if cErr := page.Close(); cErr != nil {
-			_ = cErr
-		}
+		closePageSafely(ctx, page)
 		cancel()
 		release()
 	}
@@ -255,17 +264,18 @@ func (e *CDPEngine) CaptureForm(ctx context.Context, rawURL string) (PageCapture
 	if err != nil {
 		return PageCapture{}, domain.NewError(domain.ErrKindTransport, "cdp.CaptureForm", "create page", err)
 	}
-	defer func() {
-		if cErr := page.Close(); cErr != nil {
-			_ = cErr
-		}
-	}()
+	defer closePageSafely(ctx, page)
+
+	if err := (proto.NetworkEnable{}).Call(page); err != nil {
+		_ = err
+	}
 
 	var mu sync.Mutex
 	var xhrReqIDs []proto.NetworkRequestID
 	var xhrBodies []string
 
-	waitEvents := page.EachEvent(func(ev *proto.NetworkResponseReceived) {
+	evCtx, evCancel := context.WithCancel(opCtx)
+	waitEvents := page.Context(evCtx).EachEvent(func(ev *proto.NetworkResponseReceived) {
 		if ev.Type != proto.NetworkResourceTypeXHR && ev.Type != proto.NetworkResourceTypeFetch {
 			return
 		}
@@ -282,7 +292,16 @@ func (e *CDPEngine) CaptureForm(ctx context.Context, rawURL string) (PageCapture
 			mu.Unlock()
 		}
 	})
-	go waitEvents()
+	evDone := make(chan struct{})
+	go func() {
+		defer close(evDone)
+		waitEvents()
+	}()
+	// Declared after defer closePageSafely so LIFO stops the listener before closing the tab.
+	defer func() {
+		evCancel()
+		<-evDone
+	}()
 
 	if err := page.Navigate(rawURL); err != nil {
 		return PageCapture{}, domain.NewError(domain.ErrKindTransport, "cdp.CaptureForm", "navigate", err)

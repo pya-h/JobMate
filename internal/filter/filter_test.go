@@ -129,3 +129,71 @@ func TestTriStateGeopoliticalTriage(t *testing.T) {
 		t.Fatalf("expected stale_posting INELIGIBLE, got %+v", stale)
 	}
 }
+
+func TestRDAPTransientErrorNotCached(t *testing.T) {
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls++
+		if calls == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		_, _ = w.Write([]byte(`{"events":[{"eventAction":"registration","eventDate":"2026-12-01T00:00:00Z"}]}`))
+	}))
+	defer srv.Close()
+
+	rdap := NewRDAPChecker(srv.Client())
+	rdap.BaseURL = srv.URL
+	rdap.Now = func() time.Time { return time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC) }
+
+	if _, ok := rdap.DomainAgeDays(context.Background(), "retry.example"); ok {
+		t.Fatal("expected first 500 error to return unknown")
+	}
+	age, ok := rdap.DomainAgeDays(context.Background(), "retry.example")
+	if !ok || age != 19 || calls != 2 {
+		t.Fatalf("expected retry after transient 500 to succeed (age=19, calls=2), got ok=%v age=%d calls=%d", ok, age, calls)
+	}
+}
+
+func TestUserIndependentDisqualifiersAndHighNexusPrecedence(t *testing.T) {
+	lex := compute.DefaultLexiconBundle()
+
+	// US citizen residing in US should not be disqualified by US citizens only.
+	usCfg := TriageConfig{
+		ResidenceCountry:     "United States",
+		CitizenshipCountries: []string{"US"},
+		PrimaryTitles:        []string{"backend engineer"},
+		AllowedWorkModes:     []string{"onsite"},
+		TargetLanguages:      []string{"en"},
+	}
+	usRes := EvaluateTriage(context.Background(), TriageInput{
+		Job: domain.NormalizedJob{
+			Title:          "Backend Engineer",
+			WorkMode:       "onsite",
+			RawDescription: "US citizens only. Must reside in the US. 100% onsite.",
+		},
+		DetectedLanguage: "en",
+		Lexicon:          lex,
+	}, usCfg, nil)
+	if !usRes.HardFilterPassed || usRes.EligibilityStatus == domain.EligibilityIneligible {
+		t.Fatalf("expected US citizen with onsite allowed to pass, got %+v", usRes)
+	}
+
+	// Cached brief with EOR + high nexus risk MUST classify INELIGIBLE.
+	highRisk := &domain.CompanyIntelBrief{
+		HiringModelEvidence: domain.HiringModelEOR,
+		USEUNexusRisk:       "high",
+	}
+	hrRes := EvaluateTriage(context.Background(), TriageInput{
+		Job: domain.NormalizedJob{
+			Title:          "Backend Engineer",
+			RawDescription: "Remote worldwide via Deel.",
+		},
+		DetectedLanguage: "en",
+		CachedBrief:      highRisk,
+		Lexicon:          lex,
+	}, TriageConfig{PrimaryTitles: []string{"backend engineer"}, TargetLanguages: []string{"en"}}, nil)
+	if hrRes.EligibilityStatus != domain.EligibilityIneligible || hrRes.HardFilterPassed {
+		t.Fatalf("expected high nexus risk to override EOR and mark INELIGIBLE, got %+v", hrRes)
+	}
+}

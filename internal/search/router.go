@@ -175,6 +175,10 @@ func (r *Router) SearchWithMeta(ctx context.Context, query string, maxResults in
 			skipReason = "cooldown"
 		case st.dailyLimit > 0 && st.usedToday >= st.dailyLimit:
 			skipReason = "daily quota exhausted"
+		default:
+			// Reserve quota atomically before dispatching so concurrent callers
+			// cannot overshoot dailyLimit.
+			st.usedToday++
 		}
 		name := st.prov.Name()
 		r.mu.Unlock()
@@ -185,12 +189,16 @@ func (r *Router) SearchWithMeta(ctx context.Context, query string, maxResults in
 
 		hits, err := st.prov.Search(ctx, q, maxResults)
 		if err != nil {
+			r.mu.Lock()
+			if st.usedToday > 0 {
+				st.usedToday--
+			}
+			r.mu.Unlock()
 			r.recordFailure(st, err)
 			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 			continue
 		}
 		r.mu.Lock()
-		st.usedToday++
 		r.lastProvider = name
 		r.mu.Unlock()
 		if maxResults > 0 && len(hits) > maxResults {
@@ -230,10 +238,34 @@ func (r *Router) recordFailure(st *entryState, err error) {
 	case errors.Is(err, domain.ErrRegionRefused), strings.Contains(msg, "http 403"), strings.Contains(msg, "http 401"):
 		st.disabledReason = "auth/region refused"
 	case errors.Is(err, domain.ErrRateLimited), strings.Contains(msg, "http 429"):
-		st.cooldownUntil = now.Add(r.defaultCooldown * 2)
+		if secs, ok := parseRetryAfterSeconds(msg); ok {
+			st.cooldownUntil = now.Add(time.Duration(secs) * time.Second)
+		} else {
+			st.cooldownUntil = now.Add(r.defaultCooldown * 2)
+		}
 	default:
 		st.cooldownUntil = now.Add(r.defaultCooldown)
 	}
+}
+
+func parseRetryAfterSeconds(msg string) (int, bool) {
+	idx := strings.Index(msg, "retry-after=")
+	if idx < 0 {
+		return 0, false
+	}
+	rest := msg[idx+len("retry-after="):]
+	end := 0
+	for end < len(rest) && rest[end] >= '0' && rest[end] <= '9' {
+		end++
+	}
+	if end == 0 {
+		return 0, false
+	}
+	n, err := strconv.Atoi(rest[:end])
+	if err != nil || n <= 0 {
+		return 0, false
+	}
+	return n, true
 }
 
 // FetchPageText retrieves a page and extracts main text locally with
@@ -248,6 +280,7 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 	rawHTML, fetchErr := r.httpGet(ctx, u.String(), map[string]string{
 		"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
 	})
+	var shortText string
 	if fetchErr == nil && len(rawHTML) > 0 {
 		parsed, extErr := trafilatura.Extract(strings.NewReader(string(rawHTML)), trafilatura.Options{
 			OriginalURL:    u,
@@ -260,6 +293,7 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 			if len([]rune(txt)) >= minLocalExtractRunes {
 				return txt, "trafilatura", nil
 			}
+			shortText = txt
 		}
 	}
 
@@ -274,11 +308,14 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 				return txt, "jina_reader", nil
 			}
 		}
-		if fetchErr == nil {
+		if fetchErr == nil && shortText == "" {
 			fetchErr = jErr
 		}
 	}
 
+	if shortText != "" {
+		return shortText, "trafilatura", nil
+	}
 	if fetchErr != nil {
 		return "", "", fetchErr
 	}
@@ -307,7 +344,7 @@ func (r *Router) httpGet(ctx context.Context, rawURL string, headers map[string]
 		}
 	}()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, domain.NewError(domain.ErrKindRateLimited, "search.httpGet", "http 429", domain.ErrRateLimited)
+		return nil, rateLimitedError("search.httpGet", resp.Header.Get("Retry-After"))
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
 		return nil, domain.NewError(domain.ErrKindRegionRefused, "search.httpGet", fmt.Sprintf("http %d", resp.StatusCode), domain.ErrRegionRefused)
@@ -361,7 +398,7 @@ func (c JinaSearchClient) Search(ctx context.Context, query string, maxResults i
 			return
 		}
 	}()
-	if err := mapSearchHTTPStatus("jina", resp.StatusCode); err != nil {
+	if err := mapSearchHTTPStatus("jina", resp.StatusCode, resp.Header.Get("Retry-After")); err != nil {
 		return nil, err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
@@ -434,7 +471,7 @@ func (c HNAlgoliaClient) Search(ctx context.Context, query string, maxResults in
 			return
 		}
 	}()
-	if err := mapSearchHTTPStatus("hn_algolia", resp.StatusCode); err != nil {
+	if err := mapSearchHTTPStatus("hn_algolia", resp.StatusCode, resp.Header.Get("Retry-After")); err != nil {
 		return nil, err
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
@@ -477,17 +514,26 @@ func (c HNAlgoliaClient) Search(ctx context.Context, query string, maxResults in
 	return hits, nil
 }
 
-func mapSearchHTTPStatus(provider string, status int) error {
+func mapSearchHTTPStatus(provider string, status int, retryAfter string) error {
 	switch status {
 	case http.StatusOK:
 		return nil
 	case http.StatusTooManyRequests:
-		return domain.NewError(domain.ErrKindRateLimited, provider, "http 429", domain.ErrRateLimited)
+		return rateLimitedError(provider, retryAfter)
 	case http.StatusForbidden, http.StatusUnauthorized:
 		return domain.NewError(domain.ErrKindRegionRefused, provider, fmt.Sprintf("http %d", status), domain.ErrRegionRefused)
 	default:
 		return domain.NewError(domain.ErrKindTransport, provider, fmt.Sprintf("http %d", status), nil)
 	}
+}
+
+func rateLimitedError(op, retryAfter string) error {
+	msg := "http 429"
+	ra := strings.TrimSpace(retryAfter)
+	if n, err := strconv.Atoi(ra); err == nil && n > 0 {
+		msg = fmt.Sprintf("http 429 retry-after=%d", n)
+	}
+	return domain.NewError(domain.ErrKindRateLimited, op, msg, domain.ErrRateLimited)
 }
 
 var _ discoverweb.SearchProvider = (*Router)(nil)

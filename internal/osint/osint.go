@@ -66,14 +66,15 @@ type ResearchRequest struct {
 
 // ResearchResult returns the brief, selected passages, and telemetry.
 type ResearchResult struct {
-	Brief         domain.CompanyIntelBrief `json:"brief"`
-	FactTTLs      FactExpiry               `json:"fact_ttls"`
-	Passages      []Passage                `json:"passages,omitempty"`
-	SourcesUsed   []string                 `json:"sources_used,omitempty"`
-	SearchBackend string                   `json:"search_backend,omitempty"`
-	AICalls       int                      `json:"ai_calls"`
-	UsedCouncil   bool                     `json:"used_council"`
-	JudgeSkipped  bool                     `json:"judge_skipped,omitempty"`
+	Brief              domain.CompanyIntelBrief `json:"brief"`
+	FactTTLs           FactExpiry               `json:"fact_ttls"`
+	EligibilityVerdict domain.EligibilityStatus `json:"eligibility_verdict,omitempty"`
+	Passages           []Passage                `json:"passages,omitempty"`
+	SourcesUsed        []string                 `json:"sources_used,omitempty"`
+	SearchBackend      string                   `json:"search_backend,omitempty"`
+	AICalls            int                      `json:"ai_calls"`
+	UsedCouncil        bool                     `json:"used_council"`
+	JudgeSkipped       bool                     `json:"judge_skipped,omitempty"`
 }
 
 var osintQueryTerms = []string{
@@ -87,16 +88,30 @@ var osintQueryTerms = []string{
 }
 
 var (
-	reGitHubOrg   = regexp.MustCompile(`https?://github\.com/([a-zA-Z0-9][a-zA-Z0-9-]{0,38})`)
-	reSalaryToken = regexp.MustCompile(`(?i)(\$|€|£)\s?\d{2,3}(?:,\d{3})?(?:\s?[kK])?(?:\s?[-–]\s?(?:\$|€|£)?\s?\d{2,3}(?:,\d{3})?(?:\s?[kK])?)?`)
-	reHQPattern   = regexp.MustCompile(`(?i)(?:headquartered in|based in|incorporated in|headquarters[: ]+)([A-Z][a-zA-Z]+(?:[\s,]+[A-Z][a-zA-Z]+){0,3})`)
-	reParentPat   = regexp.MustCompile(`(?i)(?:subsidiary of|owned by|parent company[: ]+|part of)\s+([A-Z][a-zA-Z0-9&., ]{2,40})`)
-	reWordSplit   = regexp.MustCompile(`[a-z0-9.+#-]+`)
-	reSentenceEnd = regexp.MustCompile(`\n{2,}`)
+	reGitHubOrg      = regexp.MustCompile(`https?://github\.com/([a-zA-Z0-9][a-zA-Z0-9-]{0,38})`)
+	reSalaryToken    = regexp.MustCompile(`(?i)(\$|€|£)\s?\d{2,3}(?:,\d{3})?(?:\s?[kK])?(?:\s?[-–]\s?(?:\$|€|£)?\s?\d{2,3}(?:,\d{3})?(?:\s?[kK])?)?`)
+	reHQPattern      = regexp.MustCompile(`(?i:headquartered in|based in|incorporated in|headquarters[: ]+)\s*([A-Z][a-zA-Z]+(?:[\s,]+[A-Z][a-zA-Z]+){0,3})`)
+	reParentPat      = regexp.MustCompile(`(?i:subsidiary of|owned by|parent company[: ]+|acquired by|division of)\s+([A-Z][A-Za-z0-9&.-]+(?:\s+[A-Z][A-Za-z0-9&.-]+){0,4})`)
+	reWordSplit      = regexp.MustCompile(`[a-z0-9.+#-]+`)
+	reSentenceEnd    = regexp.MustCompile(`\n{2,}`)
+	reVerdictPending = regexp.MustCompile(`\bNEEDS_DEEP_RESEARCH\b`)
+	reVerdictInelig  = regexp.MustCompile(`\b(?:INELIGIBLE|NOT ELIGIBLE)\b`)
+	reVerdictElig    = regexp.MustCompile(`\bELIGIBLE\b`)
 )
 
-var knownEORPartners = []string{
-	"deel", "remote.com", "oyster", "papaya global", "rippling", "velocity global", "globalization partners", "multiplier", "omnipresent",
+var knownEORPartners = []struct {
+	name string
+	re   *regexp.Regexp
+}{
+	{"deel", regexp.MustCompile(`(?i)\bdeel\b`)},
+	{"remote.com", regexp.MustCompile(`(?i)\bremote\.com\b`)},
+	{"oyster hr", regexp.MustCompile(`(?i)\boyster\s*hr\b`)},
+	{"usemultiplier", regexp.MustCompile(`(?i)\b(?:usemultiplier|multiplier\s+eor)\b`)},
+	{"papaya global", regexp.MustCompile(`(?i)\bpapaya global\b`)},
+	{"rippling", regexp.MustCompile(`(?i)\brippling\b`)},
+	{"velocity global", regexp.MustCompile(`(?i)\bvelocity global\b`)},
+	{"globalization partners", regexp.MustCompile(`(?i)\bglobalization partners\b`)},
+	{"omnipresent", regexp.MustCompile(`(?i)\bomnipresent\b`)},
 }
 
 var assessmentKeywords = []string{
@@ -314,13 +329,21 @@ func Research(ctx context.Context, router *search.Router, req ResearchRequest) (
 		if err == nil {
 			res.UsedCouncil = true
 			res.JudgeSkipped = cRes.JudgeSkipped
-			res.AICalls += len(req.CouncilProposer)
+			res.AICalls += len(cRes.Proposals)
 			if !cRes.JudgeSkipped && req.CouncilJudge != nil {
 				res.AICalls++
 			}
 			mergeSynthesisText(&res.Brief, cRes.FinalText)
 			if cRes.FinalVerdict != "" {
-				res.Brief.USEUNexusRisk = cRes.FinalVerdict
+				res.EligibilityVerdict = domain.EligibilityStatus(cRes.FinalVerdict)
+				switch res.EligibilityVerdict {
+				case domain.EligibilityIneligible:
+					res.Brief.USEUNexusRisk = "high"
+				case domain.EligibilityEligible:
+					res.Brief.USEUNexusRisk = "low"
+				case domain.EligibilityNeedsDeepResearch:
+					res.Brief.USEUNexusRisk = "review_required"
+				}
 			}
 			return res, nil
 		}
@@ -375,8 +398,8 @@ func ExtractDeterministicBrief(slug, company string, passages []Passage, hits []
 	}
 
 	for _, eor := range knownEORPartners {
-		if strings.Contains(lower, eor) {
-			brief.EORPartnersSeen = appendUnique(brief.EORPartnersSeen, eor)
+		if eor.re.MatchString(full) {
+			brief.EORPartnersSeen = appendUnique(brief.EORPartnersSeen, eor.name)
 			brief.HiringModelEvidence = domain.HiringModelEOR
 		}
 	}
@@ -484,7 +507,16 @@ func mergeSynthesisText(brief *domain.CompanyIntelBrief, raw string) {
 				brief.USEUNexusRisk = patch.USEUNexusRisk
 			}
 			if patch.HiringModelEvidence != "" {
-				brief.HiringModelEvidence = domain.HiringModel(patch.HiringModelEvidence)
+				switch strings.ToLower(strings.TrimSpace(patch.HiringModelEvidence)) {
+				case "eor", "eor_confirmed":
+					brief.HiringModelEvidence = domain.HiringModelEOR
+				case "b2b_contractor", "contractor":
+					brief.HiringModelEvidence = domain.HiringModelB2BContractor
+				case "entity_only":
+					brief.HiringModelEvidence = domain.HiringModelEntityOnly
+				case "unknown":
+					brief.HiringModelEvidence = domain.HiringModelUnknown
+				}
 			}
 			for _, e := range patch.EORPartnersSeen {
 				brief.EORPartnersSeen = appendUnique(brief.EORPartnersSeen, e)
@@ -508,15 +540,36 @@ func mergeSynthesisText(brief *domain.CompanyIntelBrief, raw string) {
 }
 
 func parseEligibilityVerdict(raw string) (string, []string) {
-	upper := strings.ToUpper(raw)
 	verdict := ""
-	switch {
-	case strings.Contains(upper, "NEEDS_DEEP_RESEARCH"):
-		verdict = string(domain.EligibilityNeedsDeepResearch)
-	case strings.Contains(upper, "INELIGIBLE"):
-		verdict = string(domain.EligibilityIneligible)
-	case strings.Contains(upper, "ELIGIBLE"):
-		verdict = string(domain.EligibilityEligible)
+	trimmed := strings.TrimSpace(raw)
+	if start := strings.IndexByte(trimmed, '{'); start >= 0 {
+		if end := strings.LastIndexByte(trimmed, '}'); end > start {
+			var obj struct {
+				Verdict string `json:"verdict"`
+			}
+			if json.Unmarshal([]byte(trimmed[start:end+1]), &obj) == nil && obj.Verdict != "" {
+				upper := strings.ToUpper(strings.TrimSpace(obj.Verdict))
+				switch upper {
+				case string(domain.EligibilityNeedsDeepResearch):
+					verdict = string(domain.EligibilityNeedsDeepResearch)
+				case string(domain.EligibilityIneligible), "NOT ELIGIBLE":
+					verdict = string(domain.EligibilityIneligible)
+				case string(domain.EligibilityEligible):
+					verdict = string(domain.EligibilityEligible)
+				}
+			}
+		}
+	}
+	if verdict == "" {
+		upper := strings.ToUpper(raw)
+		switch {
+		case reVerdictPending.MatchString(upper):
+			verdict = string(domain.EligibilityNeedsDeepResearch)
+		case reVerdictInelig.MatchString(upper):
+			verdict = string(domain.EligibilityIneligible)
+		case reVerdictElig.MatchString(upper):
+			verdict = string(domain.EligibilityEligible)
+		}
 	}
 	var urls []string
 	for _, tok := range strings.Fields(raw) {

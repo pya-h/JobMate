@@ -117,3 +117,44 @@ func TestResearchDeterministicAndCouncil(t *testing.T) {
 		t.Fatalf("expected brief to be fresh after 1 day")
 	}
 }
+
+func TestCouncilIneligibleAndDeterministicNoiseGuards(t *testing.T) {
+	defer goleak.VerifyNone(t)
+	now := time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC)
+
+	// Lowercase prose and ambiguous English nouns must not fabricate HQ/parent/EOR.
+	noisy := ExtractDeterministicBrief("acme", "Acme", []Passage{
+		{URL: "https://acme.test", Text: "We are based in our distributed culture, part of our mission to be a force multiplier for engineers eating oyster soup."},
+	}, nil, now)
+	if noisy.LegalJurisdiction != "" || noisy.ParentEntity != "" || noisy.HiringModelEvidence != domain.HiringModelUnknown {
+		t.Fatalf("unexpected false-positive extraction: %+v", noisy)
+	}
+
+	// Council INELIGIBLE maps to canonical USEUNexusRisk="high" + EligibilityVerdict.
+	article := strings.Repeat("Acme requires strict local entity hiring only and enforces export control restrictions. ", 4)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><article><p>` + article + `</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	sr := search.NewRouter(search.Options{HTTPClient: srv.Client()}, search.ProviderEntry{
+		Provider: fakeSearch{hits: []discoverweb.SearchHit{{Title: "Policy", URL: srv.URL, Snippet: "export control entity only"}}},
+	})
+	res, err := Research(context.Background(), sr, ResearchRequest{
+		CompanyName:   "Acme",
+		CompanySlug:   "acme",
+		AmbiguousElig: true,
+		CouncilProposer: []provider.Provider{
+			fakeLLM{name: "p1", text: `{"verdict":"INELIGIBLE"} ` + srv.URL},
+			fakeLLM{name: "p2", text: "NOT ELIGIBLE per " + srv.URL},
+		},
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("Research failed: %v", err)
+	}
+	if res.EligibilityVerdict != domain.EligibilityIneligible || res.Brief.USEUNexusRisk != "high" {
+		t.Fatalf("expected INELIGIBLE + high nexus, got verdict=%s nexus=%q", res.EligibilityVerdict, res.Brief.USEUNexusRisk)
+	}
+}

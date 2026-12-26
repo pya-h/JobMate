@@ -135,11 +135,11 @@ func Lint(c domain.CompiledKB) LintReport {
 		score -= 10
 	}
 	if len(c.ProudProjects) == 0 {
-		r.Warnings = append(r.Warnings, "no proud projects yet (add or run Stage 1.5 miner)")
+		r.Warnings = append(r.Warnings, "no proud projects yet (add or run portfolio miner)")
 		score -= 5
 	}
 	if len(c.SolvedProblems) == 0 {
-		r.Warnings = append(r.Warnings, "no complex problems yet (add or run Stage 1.5 miner)")
+		r.Warnings = append(r.Warnings, "no complex problems yet (add or run commit miner)")
 		score -= 5
 	}
 	if score < 0 {

@@ -14,10 +14,10 @@ import (
 )
 
 var (
-	mustHeadingRE = regexp.MustCompile(`(?i)^(?:requirements|qualifications|what you(?:'ll| will) bring|what we(?:'re| are) looking for|must[- ]have|you have|skills)\b`)
-	niceHeadingRE = regexp.MustCompile(`(?i)^(?:nice[- ]to[- ]have|bonus|preferred|plus|good to have|extra credit)\b`)
-	beneHeadingRE = regexp.MustCompile(`(?i)^(?:benefits|perks|what we offer|compensation)\b`)
-	abtHeadingRE  = regexp.MustCompile(`(?i)^(?:about|overview|the role|who we are|mission|responsibilities)\b`)
+	mustHeadingRE = regexp.MustCompile(`(?i)^(?:requirements|qualifications|what you(?:'ll| will) bring|what we(?:'re| are) looking for|must[- ]have(?:s)?|you have|skills|technical skills|required skills)\s*:?\s*$`)
+	niceHeadingRE = regexp.MustCompile(`(?i)^(?:nice[- ]to[- ]have(?:s)?|bonus(?: points)?|preferred(?: qualifications)?|plus(?:es)?|good to have|extra credit)\s*:?\s*$`)
+	beneHeadingRE = regexp.MustCompile(`(?i)^(?:benefits|perks|what we offer|compensation(?: & benefits)?)\s*:?\s*$`)
+	abtHeadingRE  = regexp.MustCompile(`(?i)^(?:about(?: us| the role| the company)?|overview|the role|who we are|mission|responsibilities)\s*:?\s*$`)
 )
 
 // HTMLCleaner strips HTML boilerplate and splits cleaned postings into weighted

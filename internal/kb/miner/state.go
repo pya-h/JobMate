@@ -12,7 +12,7 @@ import (
 
 const stateFileName = "miner_state.json"
 
-// State tracks incremental ETag and commit SHA cursors so Stage 1.5 only
+// State tracks incremental ETag and commit SHA cursors so portfolio mining only
 // processes new or modified repositories and commits.
 type State struct {
 	LinksHash     string            `json:"links_hash"`

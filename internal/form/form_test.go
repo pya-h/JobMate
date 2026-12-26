@@ -220,3 +220,143 @@ func TestJaroWinkler(t *testing.T) {
 		t.Fatalf("expected low similarity for different countries, got %.3f", s)
 	}
 }
+
+func TestCountryOptionNoCollisions(t *testing.T) {
+	cases := []struct {
+		residence string
+		options   []string
+		want      string
+	}{
+		{"Iran", []string{"United States", "Iraq", "Germany"}, ""},
+		{"Austria", []string{"Australia", "Germany"}, ""},
+		{"Oman", []string{"Romania", "Spain"}, ""},
+		{"Niger", []string{"Nigeria", "Kenya"}, ""},
+		{"Slovakia", []string{"Slovenia", "Poland"}, ""},
+		{"Iran", []string{"United States", "Iran, Islamic Republic of"}, "Iran, Islamic Republic of"},
+		{"Germany", []string{"Select...", "Deutschland (DE)", "France"}, "Deutschland (DE)"},
+		{"Iran", []string{"United States", "Other"}, "Other"},
+		{"Iran", []string{"United States", "Motherland"}, ""},
+	}
+	for _, tc := range cases {
+		got, _, _ := MatchCountryOption(tc.residence, tc.options)
+		if got != tc.want {
+			t.Fatalf("MatchCountryOption(%q, %v) = %q, want %q", tc.residence, tc.options, got, tc.want)
+		}
+	}
+}
+
+func TestSecondCountryDropdownCannotEraseExclusion(t *testing.T) {
+	mockHTML := `<form>
+		<label for="c1">Country of residence</label>
+		<select id="c1"><option>United States</option><option>Iraq</option></select>
+		<label for="c2">Country code</label>
+		<select id="c2"><option>Iran</option><option>Germany</option></select>
+	</form>`
+	capRes, err := CaptureForm(context.Background(), "http://example.test", CaptureOptions{
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: ioNopCloser(mockHTML), Header: make(http.Header)}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := syntheticKB()
+	kb.Identity.ResidenceCountry = "Iran"
+	ClassifyAndSuggest(context.Background(), &capRes, ClassifyOptions{KB: kb})
+	if capRes.Schema.CountryDropdownHasUsr == nil || *capRes.Schema.CountryDropdownHasUsr {
+		t.Fatalf("expected exclusion from first dropdown to stick, got %+v", capRes.Schema.CountryDropdownHasUsr)
+	}
+}
+
+func TestGreenhouseOwnWordsAndRadioAndOverlapGuards(t *testing.T) {
+	ghRaw := []byte(`{
+		"questions": [
+			{"label":"Why Acme?","description":"<p>Please answer using only my own words.</p>","required":true,"fields":[{"name":"q1","type":"textarea"}]}
+		],
+		"compliance": [
+			{"type":"ai","description":"No AI-generated answers permitted.","required":true}
+		]
+	}`)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(ghRaw)
+	}))
+	defer srv.Close()
+
+	// Directly validate helper + applyGateDetectors via ParseGreenhouseQuestionsWithText.
+	fields, _, extra, err := ParseGreenhouseQuestionsWithText(ghRaw)
+	if err != nil || len(fields) != 1 {
+		t.Fatalf("unexpected gh parse: len=%d err=%v", len(fields), err)
+	}
+	var cr CaptureResult
+	applyGateDetectors(&cr, extra, extra, fields)
+	if !cr.Schema.HasOwnWordsClause || cr.PrimaryBlocker != domain.BlockerOwnWordsRequired {
+		t.Fatalf("expected own-words clause from Greenhouse description/compliance, got %+v", cr)
+	}
+
+	// Radio grouping + employer name guard + overlap guard.
+	htmlDoc := `<form>
+		<label for="emp">Name of current employer</label><input id="emp" name="employer" type="text">
+		<fieldset><legend>Work Authorization</legend>
+			<label><input type="radio" name="auth" value="yes"> Yes</label>
+			<label><input type="radio" name="auth" value="no"> No</label>
+		</fieldset>
+		<label for="short">Remote timezone</label><textarea id="short"></textarea>
+	</form>`
+	parsed, _, _ := ParseHTMLForm(htmlDoc)
+	var radioCount int
+	for _, f := range parsed {
+		if f.InputType == "radio" {
+			radioCount++
+			if f.Label != "Work Authorization" || len(f.Options) != 2 {
+				t.Fatalf("unexpected radio group: %+v", f)
+			}
+		}
+	}
+	if radioCount != 1 {
+		t.Fatalf("expected 1 grouped radio field, got %d", radioCount)
+	}
+
+	cr2 := CaptureResult{Schema: domain.CapturedFormSchema{Fields: parsed}}
+	ClassifyAndSuggest(context.Background(), &cr2, ClassifyOptions{KB: syntheticKB()})
+	for _, f := range cr2.Schema.Fields {
+		if f.ID == "emp" && f.SuggestedValue == "Jordan Example" {
+			t.Fatalf("employer name must not be populated with applicant full name")
+		}
+		if f.ID == "short" && f.SuggestedValue != "" {
+			t.Fatalf("2-word question sharing 1 generic word must not false-match answer_bank: %q", f.SuggestedValue)
+		}
+	}
+}
+
+func FuzzParseHTMLForm(f *testing.F) {
+	f.Add(`<form><label for="a">Name</label><input id="a" type="text" required><select><option>Iran</option></select></form>`)
+	f.Fuzz(func(_ *testing.T, raw string) {
+		_, _, _ = ParseHTMLForm(raw)
+	})
+}
+
+func FuzzParseGreenhouseQuestionsJSON(f *testing.F) {
+	f.Add(`{"questions":[{"label":"Email","required":true,"fields":[{"name":"email","type":"input_text"}]}]}`)
+	f.Fuzz(func(_ *testing.T, raw string) {
+		_, _, _, _ = ParseGreenhouseQuestionsWithText([]byte(raw))
+	})
+}
+
+func FuzzParseSPAXHRJSON(f *testing.F) {
+	f.Add(`{"fields":[{"label":"Country","name":"country","type":"valueSelect","options":["Germany","Spain"]}]}`)
+	f.Fuzz(func(_ *testing.T, raw string) {
+		_, _ = ParseSPAXHRJSON([]byte(raw))
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return fn(req) }
+
+func ioNopCloser(s string) *stringReadCloser { return &stringReadCloser{r: strings.NewReader(s)} }
+
+type stringReadCloser struct{ r *strings.Reader }
+
+func (s *stringReadCloser) Read(p []byte) (int, error) { return s.r.Read(p) }
+func (s *stringReadCloser) Close() error               { return nil }

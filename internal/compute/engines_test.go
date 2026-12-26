@@ -139,6 +139,82 @@ func TestScore250JobsUnder50ms(t *testing.T) {
 	}
 }
 
+func TestHTMLCleanerPreservesShortYouHaveBullet(t *testing.T) {
+	raw := `<div><h2>Requirements</h2><ul><li>You have 5+ years of Go experience</li><li>PostgreSQL</li></ul></div>`
+	cleaner := NewHTMLCleaner()
+	out, err := cleaner.CleanBatch(context.Background(), []ports.RawHTML{{ID: "1", Body: []byte(raw)}})
+	if err != nil {
+		t.Fatalf("CleanBatch: %v", err)
+	}
+	must := string(out[0].Sections["must_have"])
+	if !containsSubstr(must, "5+ years of Go experience") {
+		t.Fatalf("expected short requirement bullet preserved, got %q", must)
+	}
+}
+
+func TestLexiconUnicodeAndShortTokenCollisions(t *testing.T) {
+	lex := DefaultLexiconBundle()
+
+	// Kelvin sign (\u212a) expands UTF-8 bytes when lowercased and must not panic.
+	tricky := "KKKKK we can go fast and deliver C++20, C#, product(R), and trademark (R) safely."
+	skills := lex.ExtractSkills(tricky)
+	hasCPP := false
+	for _, s := range skills {
+		if s == "C++" {
+			hasCPP = true
+		}
+		if s == "C" || s == "R" || s == "Go" {
+			t.Fatalf("unexpected false-positive short token %q in %q (all=%v)", s, tricky, skills)
+		}
+	}
+	if !hasCPP {
+		t.Fatalf("expected C++20 extracted as C++, got %v", skills)
+	}
+}
+
+func TestSkillDAGMixedCaseDirectSkillNotPropagated(t *testing.T) {
+	dag := NewSkillDAG()
+	cov := dag.ScoreCoverage(map[string]float64{"PostgreSQL": 1.0}, []string{"PostgreSQL", "SQL"}, nil)
+	if len(cov.Propagated) != 1 || cov.Propagated[0] != "SQL" {
+		t.Fatalf("expected only SQL propagated (not PostgreSQL), got %v", cov.Propagated)
+	}
+}
+
+func FuzzHTMLCleanerAndLexicon(f *testing.F) {
+	f.Add("<h1>Go Engineer</h1><h2>Requirements</h2><p>Go, C++20, Kelvin</p>")
+	f.Add("You have 3 years of Rust and PostgreSQL.")
+	cleaner := NewHTMLCleaner()
+	lex := DefaultLexiconBundle()
+	f.Fuzz(func(t *testing.T, raw string) {
+		_, err := cleaner.CleanBatch(context.Background(), []ports.RawHTML{{ID: "f", Body: []byte(raw)}})
+		if err != nil {
+			t.Fatalf("CleanBatch err: %v", err)
+		}
+		_ = lex.ExtractSkills(raw)
+	})
+}
+
+func FuzzRankerTokenize(f *testing.F) {
+	f.Add("C++20 / Go / C# / UTC+3:30 K")
+	f.Add("")
+	f.Fuzz(func(_ *testing.T, raw string) {
+		_ = tokenizeBM25(raw)
+	})
+}
+
+func containsSubstr(s, sub string) bool {
+	return len(s) >= len(sub) && (s == sub || indexSubstr(s, sub) >= 0)
+}
+
+func indexSubstr(s, sub string) int {
+	for i := 0; i+len(sub) <= len(s); i++ {
+		if s[i:i+len(sub)] == sub {
+			return i
+		}
+	}
+	return -1
+}
+
 func BenchmarkScore250Jobs(b *testing.B) {
 	ranker := NewRanker(NewSkillDAG())
 	docs := makeBenchCandidates(250)

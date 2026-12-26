@@ -2,12 +2,16 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/workspace"
 )
 
 func TestEvaluateWhyAndDigestOver220Jobs(t *testing.T) {
@@ -102,7 +106,72 @@ func TestEvaluateWhyAndDigestOver220Jobs(t *testing.T) {
 	}
 
 	// Timezone string with bare "UTC+" must not panic.
-	if got := estimateTimezoneFit(domain.NormalizedJob{TimezoneBounds: "UTC+ (flexible)"}, 4); got <= 0 {
+	if got := estimateTimezoneFit(domain.NormalizedJob{TimezoneBounds: "UTC+ (flexible)"}, "UTC+1", 4); got <= 0 {
 		t.Fatalf("unexpected timezone fit: %v", got)
 	}
+
+	// Verify ExplainJob returns persisted corpus-consistent evaluation score.
+	if err := svc.persistEvaluations(context.Background(), mustResolveWS(t, tmp, "eval-user"), nil, 0, []domain.EvaluationResult{
+		{
+			JobID:             "job-005",
+			Track:             domain.TrackPrimary,
+			HardFilterPassed:  true,
+			EligibilityStatus: domain.EligibilityEligible,
+			ScoreTotal:        77.77,
+			SelectionRunID:    "run-persisted",
+			EvaluatedAt:       now,
+		},
+	}); err != nil {
+		t.Fatalf("persistEvaluations: %v", err)
+	}
+	if err := writeJSONFileForTest(mustResolveWS(t, tmp, "eval-user").StateDir+"/jobs.json", jobs[:10]); err != nil {
+		t.Fatalf("write jobs.json: %v", err)
+	}
+	why, err := svc.ExplainJob(context.Background(), "eval-user", "job-005")
+	if err != nil {
+		t.Fatalf("ExplainJob: %v", err)
+	}
+	if why.Evaluation.ScoreTotal != 77.77 || why.Evaluation.SelectionRunID != "run-persisted" {
+		t.Fatalf("expected persisted evaluation preserved, got %+v", why.Evaluation)
+	}
+
+	// Verify cached country canary exclusion from state/forms/ short-circuits triage.
+	no := false
+	ws := mustResolveWS(t, tmp, "eval-user")
+	formDir := ws.StateDir + "/forms"
+	if err := mkDirWrite(formDir+"/job-009.json", `{"schema":{"country_dropdown_has_user_country":false}}`); err != nil {
+		t.Fatalf("write canary cache: %v", err)
+	}
+	canaryEvals, _, err := EvaluateBatch(context.Background(), []domain.NormalizedJob{jobs[9]}, domain.CompiledKB{}, config.Default(), EvaluateOptions{StateDir: ws.StateDir}, nil, 0, now)
+	if err != nil {
+		t.Fatalf("EvaluateBatch canary: %v", err)
+	}
+	_ = no
+	if canaryEvals[0].EligibilityStatus != domain.EligibilityIneligible {
+		t.Fatalf("expected cached canary to mark job-009 INELIGIBLE, got %+v", canaryEvals[0])
+	}
+}
+
+func mustResolveWS(t *testing.T, root, user string) workspace.Paths {
+	t.Helper()
+	ws, err := workspace.Resolve(root, user)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ws
+}
+
+func writeJSONFileForTest(path string, v any) error {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	return atomicWriteFile(path, raw, 0o600)
+}
+
+func mkDirWrite(path, body string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	return atomicWriteFile(path, []byte(body), 0o600)
 }

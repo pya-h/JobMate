@@ -26,6 +26,20 @@ const (
 	StateArchived            ApplicationState = "archived"
 )
 
+// IsValidApplicationState reports whether s is a recognized lifecycle state.
+func IsValidApplicationState(s ApplicationState) bool {
+	switch s {
+	case StateDiscovered, StateFilteredOut, StateCandidate, StateEligibilityRejected,
+		StateExpired, StateSkipped, StateResearching, StateNeedsUserInput,
+		StateTailoring, StateQAFailed, StateReadyPending, StateAwaitingApproval,
+		StateSubmitting, StateManualHandoff, StateApplied, StateAssessmentPrep,
+		StateInterviewing, StateOffer, StateRejected, StateWithdrawn, StateArchived:
+		return true
+	default:
+		return false
+	}
+}
+
 type EligibilityStatus string
 
 const (

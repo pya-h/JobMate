@@ -42,10 +42,17 @@ type QuotaLedgerEntry struct {
 	ResetAt        *time.Time
 }
 
+type AICallSummary struct {
+	Calls       int
+	CloudTokens int64
+	LocalTokens int64
+}
+
 type AIStore interface {
 	PromptCacheGet(ctx context.Context, userID int64, promptHash string) (PromptCacheEntry, bool, error)
 	PromptCachePut(ctx context.Context, userID int64, entry PromptCacheEntry) error
 	RecordAICall(ctx context.Context, userID int64, rec AICallRecord) error
+	SummarizeAICallsSince(ctx context.Context, userID int64, since time.Time) (AICallSummary, error)
 	UpsertQuotaLedger(ctx context.Context, userID int64, entry QuotaLedgerEntry) error
 	ListQuotaLedger(ctx context.Context, userID int64) ([]QuotaLedgerEntry, error)
 }

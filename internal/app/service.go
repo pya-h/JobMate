@@ -111,6 +111,12 @@ func (s *Service) SetWorkspacesRoot(root string) {
 	}
 }
 
+func (s *Service) SetEventSink(sink EventSink) {
+	if sink != nil {
+		s.events = sink
+	}
+}
+
 func (s *Service) SetCommandCatalog(catalog CommandCatalog) {
 	s.catalog = catalog
 }

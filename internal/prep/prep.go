@@ -54,10 +54,10 @@ func Generate(bundleDir string, in Input) (Result, error) {
 	appPath := filepath.Join(bundleDir, "prep-app", "index.html")
 	guidePath := filepath.Join(bundleDir, "study-guide.md")
 
-	if err := os.WriteFile(appPath, []byte(renderInteractiveHTML(in, topics, questions, genAt)), 0o600); err != nil {
+	if err := writeAtomic(appPath, []byte(renderInteractiveHTML(in, topics, questions, genAt))); err != nil {
 		return Result{}, fmt.Errorf("write prep-app/index.html: %w", err)
 	}
-	if err := os.WriteFile(guidePath, []byte(renderStudyGuide(in, topics, questions, genAt)), 0o600); err != nil {
+	if err := writeAtomic(guidePath, []byte(renderStudyGuide(in, topics, questions, genAt))); err != nil {
 		return Result{}, fmt.Errorf("write study-guide.md: %w", err)
 	}
 	return Result{
@@ -66,6 +66,53 @@ func Generate(bundleDir string, in Input) (Result, error) {
 		StudyGuide: guidePath,
 		Questions:  len(questions),
 	}, nil
+}
+
+func writeAtomic(path string, data []byte) error {
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, ".prep-*")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		if rErr := os.Remove(tmpName); rErr != nil && !os.IsNotExist(rErr) {
+			return
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			cleanup()
+			return fmt.Errorf("write temp file: %w", err)
+		}
+		cleanup()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			cleanup()
+			return fmt.Errorf("chmod temp file: %w", err)
+		}
+		cleanup()
+		return fmt.Errorf("chmod temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			cleanup()
+			return fmt.Errorf("sync temp file: %w", err)
+		}
+		cleanup()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		cleanup()
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	return nil
 }
 
 func normalizeTopics(skills, assessments []string) []string {
@@ -119,6 +166,78 @@ func buildPracticeQuestions(topics []string) []Question {
 			Options:     []string{"Any number of mutable references", "Either one mutable reference or any number of immutable references", "Raw pointers everywhere", "Global mutable statics"},
 			AnswerIndex: 1,
 			Explanation: "Rust enforces aliasing XOR mutability at compile time, preventing unsynchronized concurrent writes.",
+		})
+	}
+	if strings.Contains(lower, "python") || strings.Contains(lower, "fastapi") || strings.Contains(lower, "django") {
+		qs = append(qs, Question{
+			Topic:       "Python Runtime",
+			Prompt:      "When scaling CPU-bound work in CPython, why does threading alone often fail to improve throughput?",
+			Options:     []string{"Python lacks sockets", "The GIL serializes Python bytecode execution within a single process", "Threads cannot read files", "Lists are immutable"},
+			AnswerIndex: 1,
+			Explanation: "CPython's Global Interpreter Lock limits parallel bytecode execution to one thread per process; multiprocessing or native extensions bypass it.",
+		})
+	}
+	if strings.Contains(lower, "typescript") || strings.Contains(lower, "javascript") || strings.Contains(lower, "react") {
+		qs = append(qs, Question{
+			Topic:       "TypeScript & React",
+			Prompt:      "Why should list items in React use stable domain IDs instead of array indices as keys?",
+			Options:     []string{"Indices are syntax errors", "Reordering or inserting shifts indices and causes React to reuse wrong component state", "Strings are faster to parse", "CSS disables index keys"},
+			AnswerIndex: 1,
+			Explanation: "Stable keys preserve component identity across insertions, deletions, and reordering.",
+		})
+	}
+	if strings.Contains(lower, "kubernetes") || strings.Contains(lower, "k8s") || strings.Contains(lower, "docker") {
+		qs = append(qs, Question{
+			Topic:       "Containers & Kubernetes",
+			Prompt:      "What is the operational difference between a Kubernetes readiness probe and a liveness probe?",
+			Options:     []string{"Both restart the container immediately", "Readiness removes the pod from Service endpoints; liveness restarts the container", "Liveness only runs during image builds", "Readiness deletes persistent volumes"},
+			AnswerIndex: 1,
+			Explanation: "Failing readiness temporarily stops traffic routing without restarting the pod, whereas failing liveness triggers a container restart.",
+		})
+	}
+	if strings.Contains(lower, "kafka") || strings.Contains(lower, "grpc") || strings.Contains(lower, "distributed") {
+		qs = append(qs, Question{
+			Topic:       "Distributed Systems",
+			Prompt:      "How do you safely handle at-least-once message delivery in a consumer service?",
+			Options:     []string{"Assume networks never retry", "Make handlers idempotent using deduplication keys or conditional writes", "Drop messages on any timeout", "Disable acknowledgements"},
+			AnswerIndex: 1,
+			Explanation: "At-least-once brokers redeliver on ambiguous failures; idempotent state transitions prevent duplicate side effects.",
+		})
+	}
+	if strings.Contains(lower, "aws") || strings.Contains(lower, "gcp") || strings.Contains(lower, "azure") || strings.Contains(lower, "cloud") {
+		qs = append(qs, Question{
+			Topic:       "Cloud Reliability",
+			Prompt:      "Which retry policy prevents cascading retry storms during downstream outages?",
+			Options:     []string{"Tight infinite retries", "Exponential backoff with jitter and a bounded retry budget", "Disable timeouts", "Retry every 400 validation error"},
+			AnswerIndex: 1,
+			Explanation: "Jittered exponential backoff spreads retry traffic out and retry budgets cap amplification.",
+		})
+	}
+	if strings.Contains(lower, "c++") || strings.Contains(lower, "cpp") {
+		qs = append(qs, Question{
+			Topic:       "Modern C++",
+			Prompt:      "Why is RAII preferred over manual new/delete in exception-safe C++ code?",
+			Options:     []string{"It eliminates all heap usage", "Destructors run deterministically on scope exit, preventing resource leaks on early returns or exceptions", "It disables type checking", "It replaces compilers"},
+			AnswerIndex: 1,
+			Explanation: "Binding resource lifetime to stack objects guarantees deterministic cleanup across every exit path.",
+		})
+	}
+	if strings.Contains(lower, "hackerrank") || strings.Contains(lower, "codility") || strings.Contains(lower, "codesignal") {
+		qs = append(qs, Question{
+			Topic:       "Timed Coding Drill",
+			Prompt:      "Before submitting a timed assessment solution, which edge-case check catches the most hidden-test failures?",
+			Options:     []string{"Adding more comments", "Empty inputs, single-element inputs, integer overflow, and maximum input complexity", "Renaming variables to single letters", "Removing helper functions"},
+			AnswerIndex: 1,
+			Explanation: "Automated grading suites specifically test boundary values and worst-case O(N) / O(N log N) constraints.",
+		})
+	}
+	if strings.Contains(lower, "take-home") || strings.Contains(lower, "take home") {
+		qs = append(qs, Question{
+			Topic:       "Take-Home Review",
+			Prompt:      "What makes a take-home engineering submission stand out cleanly to reviewers?",
+			Options:     []string{"Adding unrequested microservices", "Clear README trade-offs, reproducible tests, clean error handling, and focused scope", "Skipping tests for speed", "Hardcoding absolute local paths"},
+			AnswerIndex: 1,
+			Explanation: "Reviewers prioritize maintainability, explicit trade-offs, and easy verification over speculative complexity.",
 		})
 	}
 	qs = append(qs,
@@ -175,6 +294,8 @@ func renderInteractiveHTML(in Input, topics []string, qs []Question, genAt time.
 	if err != nil {
 		qJSON = []byte("[]")
 	}
+	// Prevent embedded "</script>" sequences from breaking out of the inline script element.
+	safeJSON := strings.ReplaceAll(string(qJSON), "</", `<\/`)
 	title := strings.TrimSpace(in.Company + " - " + in.Role)
 	if strings.Trim(title, " -") == "" {
 		title = in.Slug
@@ -248,5 +369,5 @@ questions.forEach((q, qi) => {
 </script>
 </body>
 </html>
-`, safeTitle, safeTitle, safeTopics, genAt.Format("2006-01-02"), len(qs), string(qJSON))
+`, safeTitle, safeTitle, safeTopics, genAt.Format("2006-01-02"), len(qs), safeJSON)
 }

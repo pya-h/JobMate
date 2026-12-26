@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -142,7 +143,18 @@ func newDigestCmd(r *Runner) *cobra.Command {
 				return fmt.Errorf("write eligible header: %w", err)
 			}
 			for _, e := range dig.TopEligible {
-				if _, err := fmt.Fprintf(r.Out, "  %5.1f  %s @ %s  [%s]\n", e.Score, e.Title, e.Company, e.ApplyURL); err != nil {
+				var tags []string
+				if len(e.ScamFlags) > 0 {
+					tags = append(tags, "SCAM")
+				}
+				if e.Agency {
+					tags = append(tags, "AGENCY")
+				}
+				suffix := ""
+				if len(tags) > 0 {
+					suffix = " [" + strings.Join(tags, ",") + "]"
+				}
+				if _, err := fmt.Fprintf(r.Out, "  %5.1f  %s @ %s%s  [%s]\n", e.Score, e.Title, e.Company, suffix, e.ApplyURL); err != nil {
 					return fmt.Errorf("write eligible row: %w", err)
 				}
 			}
@@ -151,8 +163,39 @@ func newDigestCmd(r *Runner) *cobra.Command {
 					return fmt.Errorf("write research header: %w", err)
 				}
 				for _, e := range dig.NeedsResearch {
-					if _, err := fmt.Fprintf(r.Out, "  %5.1f  %s @ %s  [%s]\n", e.Score, e.Title, e.Company, e.ApplyURL); err != nil {
+					var tags []string
+					if len(e.ScamFlags) > 0 {
+						tags = append(tags, "SCAM")
+					}
+					if e.Agency {
+						tags = append(tags, "AGENCY")
+					}
+					suffix := ""
+					if len(tags) > 0 {
+						suffix = " [" + strings.Join(tags, ",") + "]"
+					}
+					if _, err := fmt.Fprintf(r.Out, "  %5.1f  %s @ %s%s  [%s]\n", e.Score, e.Title, e.Company, suffix, e.ApplyURL); err != nil {
 						return fmt.Errorf("write research row: %w", err)
+					}
+				}
+			}
+			if dig.ScamCount > 0 || dig.AgencyCount > 0 {
+				if _, err := fmt.Fprintf(r.Out, "Flags: scam=%d agency=%d\n", dig.ScamCount, dig.AgencyCount); err != nil {
+					return fmt.Errorf("write flags summary: %w", err)
+				}
+			}
+			if len(dig.RejectedByReason) > 0 {
+				if _, err := fmt.Fprintln(r.Out, "Rejected Summary:"); err != nil {
+					return fmt.Errorf("write rejected header: %w", err)
+				}
+				reasons := make([]string, 0, len(dig.RejectedByReason))
+				for k := range dig.RejectedByReason {
+					reasons = append(reasons, k)
+				}
+				sort.Strings(reasons)
+				for _, reason := range reasons {
+					if _, err := fmt.Fprintf(r.Out, "  %4d  %s\n", dig.RejectedByReason[reason], reason); err != nil {
+						return fmt.Errorf("write rejected row: %w", err)
 					}
 				}
 			}

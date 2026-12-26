@@ -28,21 +28,130 @@ var (
 )
 
 var countryAliases = map[string][]string{
-	"germany":        {"de", "deu", "federal republic of germany", "deutschland"},
-	"united states":  {"us", "usa", "united states of america", "u.s.", "u.s.a."},
-	"united kingdom": {"uk", "gb", "gbr", "great britain", "england", "britain"},
-	"canada":         {"ca", "can"},
-	"netherlands":    {"nl", "nld", "the netherlands", "holland"},
-	"france":         {"fr", "fra"},
-	"spain":          {"es", "esp"},
-	"poland":         {"pl", "pol"},
-	"iran":           {"ir", "irn", "islamic republic of iran", "persia"},
-	"turkey":         {"tr", "tur", "turkiye", "türkiye"},
-	"uae":            {"ae", "are", "united arab emirates"},
-	"india":          {"in", "ind"},
-	"brazil":         {"br", "bra"},
-	"australia":      {"au", "aus"},
+	"afghanistan":                      {"af", "afg"},
+	"albania":                          {"al", "alb"},
+	"algeria":                          {"dz", "dza"},
+	"argentina":                        {"ar", "arg"},
+	"armenia":                          {"am", "arm"},
+	"australia":                        {"au", "aus"},
+	"austria":                          {"at", "aut", "osterreich", "österreich"},
+	"azerbaijan":                       {"az", "aze"},
+	"bahrain":                          {"bh", "bhr"},
+	"bangladesh":                       {"bd", "bgd"},
+	"belarus":                          {"by", "blr"},
+	"belgium":                          {"be", "bel"},
+	"bolivia":                          {"bo", "bol"},
+	"bosnia and herzegovina":           {"ba", "bih", "bosnia"},
+	"brazil":                           {"br", "bra", "brasil"},
+	"bulgaria":                         {"bg", "bgr"},
+	"cambodia":                         {"kh", "khm"},
+	"cameroon":                         {"cm", "cmr"},
+	"canada":                           {"ca", "can"},
+	"chile":                            {"cl", "chl"},
+	"china":                            {"cn", "chn", "prc"},
+	"colombia":                         {"co", "col"},
+	"congo":                            {"cg", "cog", "republic of the congo"},
+	"costa rica":                       {"cr", "cri"},
+	"croatia":                          {"hr", "hrv"},
+	"cuba":                             {"cu", "cub"},
+	"cyprus":                           {"cy", "cyp"},
+	"czechia":                          {"cz", "cze", "czech republic"},
+	"democratic republic of the congo": {"cd", "cod", "dr congo", "drc"},
+	"denmark":                          {"dk", "dnk"},
+	"dominica":                         {"dm", "dma"},
+	"dominican republic":               {"do", "dom"},
+	"ecuador":                          {"ec", "ecu"},
+	"egypt":                            {"eg", "egy"},
+	"equatorial guinea":                {"gq", "gnq"},
+	"estonia":                          {"ee", "est"},
+	"ethiopia":                         {"et", "eth"},
+	"finland":                          {"fi", "fin"},
+	"france":                           {"fr", "fra"},
+	"georgia":                          {"ge", "geo"},
+	"germany":                          {"de", "deu", "federal republic of germany", "deutschland"},
+	"ghana":                            {"gh", "gha"},
+	"greece":                           {"gr", "grc"},
+	"guinea":                           {"gn", "gin"},
+	"guinea-bissau":                    {"gw", "gnb"},
+	"hong kong":                        {"hk", "hkg"},
+	"hungary":                          {"hu", "hun"},
+	"iceland":                          {"is", "isl"},
+	"india":                            {"in", "ind"},
+	"indonesia":                        {"id", "idn"},
+	"iran":                             {"ir", "irn", "islamic republic of iran", "iran, islamic republic of", "persia"},
+	"iraq":                             {"iq", "irq", "republic of iraq"},
+	"ireland":                          {"ie", "irl"},
+	"israel":                           {"il", "isr"},
+	"italy":                            {"it", "ita"},
+	"japan":                            {"jp", "jpn"},
+	"jordan":                           {"jo", "jor"},
+	"kazakhstan":                       {"kz", "kaz"},
+	"kenya":                            {"ke", "ken"},
+	"kuwait":                           {"kw", "kwt"},
+	"kyrgyzstan":                       {"kg", "kgz"},
+	"latvia":                           {"lv", "lva"},
+	"lebanon":                          {"lb", "lbn"},
+	"libya":                            {"ly", "lby"},
+	"lithuania":                        {"lt", "ltu"},
+	"luxembourg":                       {"lu", "lux"},
+	"malawi":                           {"mw", "mwi"},
+	"malaysia":                         {"my", "mys"},
+	"mali":                             {"ml", "mli"},
+	"malta":                            {"mt", "mlt"},
+	"mexico":                           {"mx", "mex"},
+	"moldova":                          {"md", "mda"},
+	"montenegro":                       {"me", "mne"},
+	"morocco":                          {"ma", "mar"},
+	"nepal":                            {"np", "npl"},
+	"netherlands":                      {"nl", "nld", "the netherlands", "holland"},
+	"new zealand":                      {"nz", "nzl"},
+	"niger":                            {"ne", "ner"},
+	"nigeria":                          {"ng", "nga"},
+	"north korea":                      {"kp", "prk", "democratic people's republic of korea", "dprk"},
+	"north macedonia":                  {"mk", "mkd", "macedonia"},
+	"norway":                           {"no", "nor"},
+	"oman":                             {"om", "omn"},
+	"pakistan":                         {"pk", "pak"},
+	"papua new guinea":                 {"pg", "png"},
+	"peru":                             {"pe", "per"},
+	"philippines":                      {"ph", "phl"},
+	"poland":                           {"pl", "pol"},
+	"portugal":                         {"pt", "prt"},
+	"qatar":                            {"qa", "qat"},
+	"romania":                          {"ro", "rou"},
+	"russia":                           {"ru", "rus", "russian federation"},
+	"saudi arabia":                     {"sa", "sau"},
+	"serbia":                           {"rs", "srb"},
+	"singapore":                        {"sg", "sgp"},
+	"slovakia":                         {"sk", "svk", "slovak republic"},
+	"slovenia":                         {"si", "svn"},
+	"somalia":                          {"so", "som"},
+	"south africa":                     {"za", "zaf"},
+	"south korea":                      {"kr", "kor", "republic of korea"},
+	"south sudan":                      {"ss", "ssd"},
+	"spain":                            {"es", "esp"},
+	"sri lanka":                        {"lk", "lka"},
+	"sudan":                            {"sd", "sdn"},
+	"sweden":                           {"se", "swe"},
+	"switzerland":                      {"ch", "che"},
+	"syria":                            {"sy", "syr", "syrian arab republic"},
+	"taiwan":                           {"tw", "twn"},
+	"thailand":                         {"th", "tha"},
+	"tunisia":                          {"tn", "tun"},
+	"turkey":                           {"tr", "tur", "turkiye", "türkiye"},
+	"uae":                              {"ae", "are", "united arab emirates"},
+	"ukraine":                          {"ua", "ukr"},
+	"united kingdom":                   {"uk", "gb", "gbr", "great britain", "england", "britain"},
+	"united states":                    {"us", "usa", "united states of america", "u.s.", "u.s.a."},
+	"uruguay":                          {"uy", "ury"},
+	"uzbekistan":                       {"uz", "uzb"},
+	"venezuela":                        {"ve", "ven"},
+	"vietnam":                          {"vn", "vnm", "viet nam"},
+	"yemen":                            {"ye", "yem"},
+	"zimbabwe":                         {"zw", "zwe"},
 }
+
+var reParenCode = regexp.MustCompile(`\s*\(([^)]+)\)\s*$`)
 
 var countryFallbacks = []string{
 	"other", "worldwide", "international", "not listed", "anywhere", "global", "remote - global", "all countries",
@@ -148,15 +257,15 @@ func ClassifyAndSuggest(ctx context.Context, res *CaptureResult, opts ClassifyOp
 		if mapFactualField(f, text, kb, residence, opts) {
 			// Check pre-apply country dropdown canary.
 			if f.MappedKBKey == "identity.residence_country" && len(f.Options) > 0 && residence != "" {
-				matched, score, usedFallback := MatchCountryOption(residence, f.Options)
+				matched, score, _ := MatchCountryOption(residence, f.Options)
 				if matched != "" {
 					f.SuggestedValue = matched
 					f.Confidence = score
-					has := !usedFallback || strings.EqualFold(matched, residence)
-					if usedFallback {
-						has = true
+					// Never let a second dropdown erase a prior exclusion verdict.
+					if res.Schema.CountryDropdownHasUsr == nil {
+						has := true
+						res.Schema.CountryDropdownHasUsr = &has
 					}
-					res.Schema.CountryDropdownHasUsr = &has
 				} else {
 					missing := false
 					res.Schema.CountryDropdownHasUsr = &missing
@@ -166,6 +275,14 @@ func ClassifyAndSuggest(ctx context.Context, res *CaptureResult, opts ClassifyOp
 						res.PrimaryBlocker = domain.BlockerCountryExcluded
 						res.PrimaryBlockerNotes = fmt.Sprintf("residence country %q not found in dropdown (%d options)", residence, len(f.Options))
 					}
+				}
+			} else if f.MappedKBKey == "identity.work_authorization_facts" && len(f.Options) > 0 {
+				if opt, ok := matchWorkAuthOption(text, f.SuggestedValue, f.Options); ok {
+					f.SuggestedValue = opt
+					f.Confidence = 0.85
+				} else {
+					// Avoid suggesting a prose sentence when the field expects a dropdown choice.
+					f.SuggestedValue = ""
 				}
 			} else if len(f.Options) > 0 && f.SuggestedValue != "" {
 				if opt, score := BestOptionMatch(f.SuggestedValue, f.Options); opt != "" && score >= JaroWinklerThreshold {
@@ -207,7 +324,10 @@ func mapFactualField(f *domain.FormField, text string, kb domain.CompiledKB, res
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.first_name", first, 0.98
 	case strings.Contains(text, "last name") || strings.Contains(text, "last_name") || strings.Contains(text, "family name") || strings.Contains(text, "surname"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.last_name", last, 0.98
-	case strings.Contains(text, "full name") || text == "name" || strings.HasPrefix(text, "name "):
+	case strings.Contains(text, "full name") || ((text == "name" || strings.HasPrefix(text, "name ")) &&
+		!strings.Contains(text, "employer") && !strings.Contains(text, "company") &&
+		!strings.Contains(text, "organization") && !strings.Contains(text, "reference") &&
+		!strings.Contains(text, "manager")):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.full_name", kb.Identity.FullName, 0.95
 	case f.InputType == "email" || strings.Contains(text, "email") || strings.Contains(text, "e-mail"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.email", kb.Identity.Email, 0.99
@@ -402,10 +522,28 @@ func formatSolvedProblemAnswer(p domain.SolvedProblem) string {
 	return strings.TrimSpace(sb.String())
 }
 
-// MatchCountryOption checks residence against dropdown options using ISO aliases
-// and Jaro-Winkler (>= 0.88), returning fallback options only when explicitly present.
+// MatchCountryOption checks residence against dropdown options using canonical
+// ISO-3166 names/aliases, word-bounded matching, and collision-safe Jaro-Winkler
+// (>= 0.88) so distinct countries such as Iran/Iraq or Austria/Australia never collide.
 func MatchCountryOption(residence string, options []string) (matched string, score float64, usedFallback bool) {
+	targetCanon := canonicalCountry(residence)
 	candidates := expandCountryAliases(residence)
+
+	// Pass 1: exact match on whole option, stripped base name, or trailing parenthetical code.
+	for _, opt := range options {
+		clean := strings.TrimSpace(opt)
+		if clean == "" || isPlaceholderOption(clean) {
+			continue
+		}
+		low, base, code := parseCountryOption(clean)
+		for _, c := range candidates {
+			if low == c || base == c || (code != "" && code == c) {
+				return clean, 1.0, false
+			}
+		}
+	}
+
+	// Pass 2: word-bounded phrase match for aliases >= 4 chars (prevents "oman" in "romania").
 	bestOpt := ""
 	bestScore := 0.0
 	for _, opt := range options {
@@ -413,18 +551,47 @@ func MatchCountryOption(residence string, options []string) (matched string, sco
 		if clean == "" || isPlaceholderOption(clean) {
 			continue
 		}
-		low := strings.ToLower(clean)
+		low, base, _ := parseCountryOption(clean)
+		optCanon := canonicalCountry(base)
+		if optCanon != "" && targetCanon != "" && optCanon != targetCanon {
+			continue
+		}
 		for _, c := range candidates {
-			if low == c {
-				return clean, 1.0, false
-			}
-			if len(c) >= 4 && strings.Contains(low, c) {
-				if 0.94 > bestScore {
-					bestScore = 0.94
+			if len(c) >= 4 && (containsWordPhrase(low, c) || containsWordPhrase(base, c)) {
+				if 0.95 > bestScore {
+					bestScore = 0.95
 					bestOpt = clean
 				}
 			}
-			if s := JaroWinkler(c, low); s > bestScore {
+		}
+	}
+	if bestOpt != "" {
+		return bestOpt, bestScore, false
+	}
+
+	// Pass 3: Jaro-Winkler typo tolerance ONLY when the option does not resolve
+	// to a different canonical ISO country (prevents Iran<->Iraq, Austria<->Australia).
+	for _, opt := range options {
+		clean := strings.TrimSpace(opt)
+		if clean == "" || isPlaceholderOption(clean) {
+			continue
+		}
+		_, base, code := parseCountryOption(clean)
+		optCanon := canonicalCountry(base)
+		if optCanon == "" && code != "" {
+			optCanon = canonicalCountry(code)
+		}
+		if optCanon != "" && targetCanon != "" && optCanon != targetCanon {
+			continue
+		}
+		if optCanon != "" && targetCanon == "" {
+			continue
+		}
+		for _, c := range candidates {
+			if len(c) < 4 {
+				continue
+			}
+			if s := JaroWinkler(c, base); s > bestScore {
 				bestScore = s
 				bestOpt = clean
 			}
@@ -433,16 +600,101 @@ func MatchCountryOption(residence string, options []string) (matched string, sco
 	if bestScore >= JaroWinklerThreshold {
 		return bestOpt, bestScore, false
 	}
+
+	// Pass 4: explicit word-bounded fallback entries.
 	for _, opt := range options {
 		clean := strings.TrimSpace(opt)
 		low := strings.ToLower(clean)
 		for _, fb := range countryFallbacks {
-			if low == fb || strings.Contains(low, fb) {
+			if low == fb || containsWordPhrase(low, fb) {
 				return clean, 0.75, true
 			}
 		}
 	}
 	return "", bestScore, false
+}
+
+func parseCountryOption(clean string) (low, base, code string) {
+	low = strings.ToLower(strings.TrimSpace(clean))
+	base = low
+	if m := reParenCode.FindStringSubmatchIndex(low); len(m) >= 4 {
+		code = strings.TrimSpace(low[m[2]:m[3]])
+		base = strings.TrimSpace(low[:m[0]])
+	}
+	return low, base, code
+}
+
+func canonicalCountry(raw string) string {
+	low := strings.ToLower(strings.TrimSpace(raw))
+	if low == "" {
+		return ""
+	}
+	if _, ok := countryAliases[low]; ok {
+		return low
+	}
+	for canon, aliases := range countryAliases {
+		if containsLower(aliases, low) {
+			return canon
+		}
+	}
+	return ""
+}
+
+func containsWordPhrase(text, phrase string) bool {
+	if phrase == "" {
+		return false
+	}
+	idx := 0
+	for {
+		pos := strings.Index(text[idx:], phrase)
+		if pos < 0 {
+			return false
+		}
+		start := idx + pos
+		end := start + len(phrase)
+		leftOK := start == 0 || !isASCIILetterOrDigit(text[start-1])
+		rightOK := end == len(text) || !isASCIILetterOrDigit(text[end])
+		if leftOK && rightOK {
+			return true
+		}
+		idx = start + 1
+	}
+}
+
+func isASCIILetterOrDigit(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func matchWorkAuthOption(labelLower, fact string, options []string) (string, bool) {
+	if opt, score := BestOptionMatch(fact, options); opt != "" && score >= JaroWinklerThreshold {
+		return opt, true
+	}
+	fl := strings.ToLower(fact)
+	want := ""
+	switch {
+	case strings.Contains(labelLower, "require sponsorship") || strings.Contains(labelLower, "visa sponsorship"):
+		if strings.Contains(fl, "no sponsorship") || strings.Contains(fl, "without sponsorship") || strings.Contains(fl, "do not require") {
+			want = "no"
+		} else if strings.Contains(fl, "require") && strings.Contains(fl, "sponsorship") {
+			want = "yes"
+		}
+	case strings.Contains(labelLower, "legally authorized") || strings.Contains(labelLower, "work authorization"):
+		if strings.Contains(fl, "not authorized") || strings.Contains(fl, "not legally authorized") {
+			want = "no"
+		} else if strings.Contains(fl, "authorized") {
+			want = "yes"
+		}
+	}
+	if want == "" {
+		return "", false
+	}
+	for _, opt := range options {
+		ol := strings.ToLower(strings.TrimSpace(opt))
+		if ol == want || strings.HasPrefix(ol, want+" ") || strings.HasPrefix(ol, want+",") {
+			return opt, true
+		}
+	}
+	return "", false
 }
 
 // BestOptionMatch returns the highest Jaro-Winkler matching dropdown option.
@@ -583,8 +835,10 @@ func overlapScore(a, b map[string]struct{}) float64 {
 			shared++
 		}
 	}
-	denom := float64(min(len(a), len(b)))
-	score := float64(shared) / denom
+	if len(a) >= 2 && len(b) >= 2 && shared < 2 {
+		return 0
+	}
+	score := float64(2*shared) / float64(len(a)+len(b))
 	if score > 1 {
 		return 1
 	}

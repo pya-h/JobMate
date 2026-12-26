@@ -42,3 +42,28 @@ func TestGenerateSelfContainedOfflinePrep(t *testing.T) {
 		t.Fatalf("expected practice-only disclaimer in study-guide.md")
 	}
 }
+
+func TestGenerateEscapesScriptBreakoutAndMatchesStack(t *testing.T) {
+	dir := t.TempDir()
+	res, err := Generate(dir, Input{
+		Slug:        "xss-check",
+		Company:     "Acme",
+		Role:        "</script>Engineer",
+		Skills:      []string{"Python", "Kubernetes", "C++"},
+		Assessments: []string{"take-home"},
+	})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	raw, err := os.ReadFile(res.AppHTML)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := string(raw)
+	if strings.Contains(s, "</script>Engineer") {
+		t.Fatal("unescaped closing script tag leaked into HTML")
+	}
+	if !strings.Contains(s, "Python Runtime") || !strings.Contains(s, "Modern C++") || !strings.Contains(s, "Take-Home Review") {
+		t.Fatalf("expected stack and assessment specific questions")
+	}
+}

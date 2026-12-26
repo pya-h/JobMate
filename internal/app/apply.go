@@ -13,6 +13,8 @@ import (
 
 	"github.com/pya-h/JobMate/internal/apply"
 	"github.com/pya-h/JobMate/internal/browser/cdp"
+	"github.com/pya-h/JobMate/internal/compute"
+	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/form"
 	"github.com/pya-h/JobMate/internal/ports"
@@ -22,15 +24,17 @@ import (
 
 // BatchTarget describes one role processed during a non-blocking run batch.
 type BatchTarget struct {
-	Slug       string
-	JobID      string
-	Company    string
-	CompanyURL string
-	ApplyURL   string
-	ApplyMode  domain.ApplyMode // optional per-target override for tests/policies
-	QAClean    bool
-	ATSScore   int
-	HumanHits  int
+	Slug           string
+	JobID          string
+	Title          string
+	Company        string
+	CompanyURL     string
+	ApplyURL       string
+	ApplyMode      domain.ApplyMode // optional per-target override for tests/policies
+	QAClean        bool
+	ATSScore       int
+	HumanHits      int
+	RequiredSkills []string
 }
 
 // RunBatchOptions configures jobmate run.
@@ -41,6 +45,7 @@ type RunBatchOptions struct {
 	HTTPClient *http.Client
 	Browser    form.BrowserCapturer
 	Submitter  cdp.FormSubmitter
+	Events     EventSink
 	Now        func() time.Time
 }
 
@@ -90,230 +95,280 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 		}
 	}
 
-	// Open plain-CDP browser lazily only when no custom submitter is provided
-	// and at least one target could actually auto-submit.
-	submitter := opts.Submitter
-	var ownedCDP *cdp.CDPEngine
-	defaultMode := opts.ApplyMode
-	if defaultMode == "" {
-		defaultMode = cfg.Automation.ApplyMode
-	}
-	if submitter == nil && anyAutoEligibleMode(opts.Targets, defaultMode) {
-		if eng, cErr := cdp.Open(ctx, cdp.Options{
-			ChromiumPath: cfg.Browser.ChromiumPath,
-			Headless:     cfg.Browser.Headless,
-			MaxTabs:      cfg.Browser.MaxTabs,
-		}); cErr == nil {
-			ownedCDP = eng
-			submitter = eng
-			defer func() {
-				if closeErr := ownedCDP.Close(); closeErr != nil {
-					s.emitWarning("run", ws.UserSlug, fmt.Sprintf("close browser: %v", closeErr))
-				}
-			}()
-		} else {
-			s.emitWarning("run", ws.UserSlug, fmt.Sprintf("CDP unavailable, falling back to handoff: %v", cErr))
-		}
+	sink := s.events
+	if opts.Events != nil {
+		sink = opts.Events
 	}
 
-	ledger := loadApplicationsLedger(ws.StateDir)
-	appliedToday := countAppliedSince(ledger, started.Truncate(24*time.Hour))
-
-	runID := fmt.Sprintf("run-%s", started.Format("20060102T150405Z"))
-	report := RunReportPayload{
-		RunReport: domain.RunReport{
-			RunID:            runID,
-			UserSlug:         ws.UserSlug,
-			StartedAt:        started,
-			DiscoveredCount:  len(opts.Targets),
-			RejectedByReason: make(map[string]int),
-		},
-		BlockerBreakdown: make(map[string]int),
-		ATSScores:        make(map[string]int),
-	}
-
-	for _, tgt := range opts.Targets {
-		slug := strings.TrimSpace(tgt.Slug)
-		if slug == "" {
-			slug = slugifyCompany(tgt.Company + "-" + tgt.ApplyURL)
+	var report RunReportPayload
+	execBatch := func() error {
+		targets := opts.Targets
+		ledger := s.loadMergedApplicationsLedger(ctx, ws, st, userID)
+		storedJobs, sjErr := s.loadStoredJobs(ctx, ws, st, userID, 500)
+		if sjErr != nil {
+			s.emitWarning("run", ws.UserSlug, fmt.Sprintf("load stored jobs: %v", sjErr))
 		}
-		mode := tgt.ApplyMode
-		if mode == "" {
-			mode = defaultMode
-		}
-		s.events.Emit(Event{
-			Kind:      EventProgress,
-			Stage:     "run",
-			Message:   fmt.Sprintf("processing %s (%s)", slug, mode),
-			UserSlug:  ws.UserSlug,
-			Timestamp: nowFn().UTC(),
-		})
-
-		capRes, capErr := form.CaptureForm(ctx, tgt.ApplyURL, form.CaptureOptions{
-			JobID:      tgt.JobID,
-			HTTPClient: opts.HTTPClient,
-			Browser:    opts.Browser,
-			Now:        nowFn,
-		})
-		if capErr != nil {
-			capRes = form.CaptureResult{
-				Schema: domain.CapturedFormSchema{
-					JobID:         tgt.JobID,
-					ApplyURL:      tgt.ApplyURL,
-					CapturedAt:    nowFn().UTC(),
-					Capturability: domain.CapturabilityBlockedSPA,
-					BlockerDetail: capErr.Error(),
-				},
-			}
-		}
-		form.ClassifyAndSuggest(ctx, &capRes, form.ClassifyOptions{
-			KB:                compiled,
-			MemoryStore:       st,
-			UserID:            userID,
-			HowDidYouHear:     cfg.Answers.HowDidYouHear,
-			EEOPolicy:         cfg.Answers.EEOPolicy,
-			ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
-		})
-		// Save capture cache for subsequent approve/retry reuse without re-fetching.
-		cachePath := filepath.Join(ws.StateDir, "forms", slugifyCompany(slug)+".json")
-		if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err == nil {
-			if raw, mErr := json.MarshalIndent(capRes, "", "  "); mErr == nil {
-				if wErr := atomicWriteFile(cachePath, raw, 0o600); wErr != nil {
-					s.emitWarning("run", ws.UserSlug, fmt.Sprintf("persist form cache failed: %v", wErr))
-				}
+		jobCompanySlug := make(map[string]string, len(storedJobs))
+		for _, j := range storedJobs {
+			if j.CanonicalID != "" && j.CompanySlug != "" {
+				jobCompanySlug[j.CanonicalID] = j.CompanySlug
 			}
 		}
 
-		approved := false
-		if mode == domain.ApplyModeConfirmEach && !opts.Unattended {
-			ok, answered, aErr := s.interactor.RequestApproval(ctx, ApprovalRequest{
-				Slug:    slug,
-				Company: tgt.Company,
-				Role:    slug,
-				Summary: tgt.ApplyURL,
+		if len(targets) == 0 {
+			targets = s.selectStoredBatchTargets(ctx, ws, st, userID, compiled, cfg, storedJobs, ledger, nowFn().UTC())
+		}
+
+		// Open plain-CDP browser lazily only when no custom submitter is provided
+		// and at least one target could actually auto-submit.
+		submitter := opts.Submitter
+		browserCap := opts.Browser
+		defaultMode := opts.ApplyMode
+		if defaultMode == "" {
+			defaultMode = cfg.Automation.ApplyMode
+		}
+		if submitter == nil && anyAutoEligibleMode(targets, defaultMode) {
+			if eng, cErr := cdp.Open(ctx, cdp.Options{
+				ChromiumPath: cfg.Browser.ChromiumPath,
+				Headless:     cfg.Browser.Headless,
+				MaxTabs:      cfg.Browser.MaxTabs,
+			}); cErr == nil {
+				submitter = eng
+				if browserCap == nil {
+					browserCap = eng
+				}
+				defer func() {
+					if closeErr := eng.Close(); closeErr != nil {
+						s.emitWarning("run", ws.UserSlug, fmt.Sprintf("close browser: %v", closeErr))
+					}
+				}()
+			} else {
+				s.emitWarning("run", ws.UserSlug, fmt.Sprintf("CDP unavailable, falling back to handoff: %v", cErr))
+			}
+		}
+
+		appliedToday := countAppliedSince(ledger, started.Truncate(24*time.Hour))
+		runID := fmt.Sprintf("run-%s", started.Format("20060102T150405Z"))
+		report = RunReportPayload{
+			RunReport: domain.RunReport{
+				RunID:            runID,
+				UserSlug:         ws.UserSlug,
+				StartedAt:        started,
+				DiscoveredCount:  len(targets),
+				RejectedByReason: make(map[string]int),
+			},
+			BlockerBreakdown: make(map[string]int),
+			ATSScores:        make(map[string]int),
+		}
+
+		for _, tgt := range targets {
+			slug := strings.TrimSpace(tgt.Slug)
+			if slug == "" {
+				slug = slugifyCompany(tgt.Company + "-" + tgt.ApplyURL)
+			}
+			mode := tgt.ApplyMode
+			if mode == "" {
+				mode = defaultMode
+			}
+			sink.Emit(Event{
+				Kind:      EventProgress,
+				Stage:     "run",
+				Message:   fmt.Sprintf("processing %s (%s)", slug, mode),
+				UserSlug:  ws.UserSlug,
+				Timestamp: nowFn().UTC(),
 			})
-			if aErr == nil && answered {
-				approved = ok
+
+			resumePDF, coverPDF := existingBundlePDFs(ws, slug)
+
+			capRes, capErr := form.CaptureForm(ctx, tgt.ApplyURL, form.CaptureOptions{
+				JobID:      tgt.JobID,
+				HTTPClient: opts.HTTPClient,
+				Browser:    browserCap,
+				Now:        nowFn,
+			})
+			if capErr != nil {
+				capRes = form.CaptureResult{
+					Schema: domain.CapturedFormSchema{
+						JobID:         tgt.JobID,
+						ApplyURL:      tgt.ApplyURL,
+						CapturedAt:    nowFn().UTC(),
+						Capturability: domain.CapturabilityBlockedSPA,
+						BlockerDetail: capErr.Error(),
+					},
+				}
 			}
+			s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF)
+
+			// Save capture cache for subsequent approve/retry reuse without re-fetching.
+			cachePath := filepath.Join(ws.StateDir, "forms", slugifyCompany(slug)+".json")
+			if mkErr := os.MkdirAll(filepath.Dir(cachePath), 0o700); mkErr == nil {
+				if raw, mErr := json.MarshalIndent(capRes, "", "  "); mErr == nil {
+					if wErr := atomicWriteFile(cachePath, raw, 0o600); wErr != nil {
+						s.emitWarning("run", ws.UserSlug, fmt.Sprintf("persist form cache failed: %v", wErr))
+					}
+				}
+			}
+
+			approved := false
+			declined := false
+			if mode == domain.ApplyModeConfirmEach && !opts.Unattended {
+				roleLabel := tgt.Title
+				if roleLabel == "" {
+					roleLabel = slug
+				}
+				ok, answered, aErr := s.interactor.RequestApproval(ctx, ApprovalRequest{
+					Slug:    slug,
+					Company: tgt.Company,
+					Role:    roleLabel,
+					Summary: tgt.ApplyURL,
+				})
+				if aErr == nil && answered {
+					if ok {
+						approved = true
+					} else {
+						declined = true
+					}
+				}
+			}
+
+			out, exErr := apply.Execute(ctx, apply.Request{
+				Workspace:      ws,
+				Slug:           slug,
+				JobID:          tgt.JobID,
+				Title:          tgt.Title,
+				Company:        tgt.Company,
+				CompanyURL:     tgt.CompanyURL,
+				ApplyURL:       tgt.ApplyURL,
+				Capture:        capRes,
+				QAClean:        tgt.QAClean,
+				ATSScore:       tgt.ATSScore,
+				RequiredSkills: tgt.RequiredSkills,
+				UserApproved:   approved,
+				UserDeclined:   declined,
+				Submitter:      submitter,
+				ResumePDFPath:  resumePDF,
+				CoverPDFPath:   coverPDF,
+				Policy: apply.Policy{
+					ApplyMode:              mode,
+					DailyApplyCap:          cfg.Limits.DailyApplyCap,
+					PerCompanyCooldownDays: cfg.Limits.PerCompanyCooldownDays,
+					AppliedToday:           appliedToday,
+					AlreadyAppliedJob:      isAlreadyApplied(ledger, tgt.JobID, slug),
+					CompanyLastAppliedAt:   lastAppliedForCompany(ws, ledger, jobCompanySlug, tgt.Company),
+				},
+				Now: nowFn,
+			})
+			if exErr != nil {
+				s.emitWarning("run", ws.UserSlug, fmt.Sprintf("execute %s failed: %v", slug, exErr))
+				report.PendingSlugs = append(report.PendingSlugs, slug)
+				report.BlockerBreakdown["EXEC_ERROR"]++
+				continue
+			}
+
+			report.HumanizerHits += tgt.HumanHits
+			if tgt.ATSScore > 0 {
+				report.ATSScores[slug] = tgt.ATSScore
+			}
+			report.DeterministicSaved++
+
+			now := nowFn().UTC()
+			rec := domain.ApplicationRecord{
+				JobID:        tgt.JobID,
+				Slug:         slug,
+				State:        out.State,
+				Channel:      out.Channel,
+				DiscoveredAt: now,
+				UpdatedAt:    now,
+				Blocker:      out.Blocker,
+				Outcome:      domain.OutcomePending,
+			}
+			if out.Submitted {
+				rec.SubmittedAt = &now
+				appliedToday++
+				report.AppliedSlugs = append(report.AppliedSlugs, slug)
+			} else {
+				report.PendingSlugs = append(report.PendingSlugs, slug)
+				blKey := string(out.Blocker)
+				if out.AwaitApproval {
+					blKey = "AWAITING_APPROVAL"
+				}
+				if blKey != "" {
+					report.BlockerBreakdown[blKey]++
+				}
+			}
+			ledger[slug] = rec
+			if js, ok := st.(ports.JobApplicationStore); ok && userID > 0 {
+				if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
+					s.emitWarning("run", ws.UserSlug, fmt.Sprintf("persist application %s: %v", slug, uErr))
+				}
+			}
+
+			sink.Emit(Event{
+				Kind:      EventJobCompleted,
+				Stage:     "run",
+				Message:   fmt.Sprintf("%s -> %s", slug, out.State),
+				UserSlug:  ws.UserSlug,
+				Timestamp: now,
+				Data: map[string]any{
+					"slug":    slug,
+					"state":   string(out.State),
+					"blocker": string(out.Blocker),
+				},
+			})
 		}
 
-		out, exErr := apply.Execute(ctx, apply.Request{
-			Workspace:    ws,
-			Slug:         slug,
-			JobID:        tgt.JobID,
-			Company:      tgt.Company,
-			CompanyURL:   tgt.CompanyURL,
-			ApplyURL:     tgt.ApplyURL,
-			Capture:      capRes,
-			QAClean:      tgt.QAClean,
-			UserApproved: approved,
-			Submitter:    submitter,
-			Policy: apply.Policy{
-				ApplyMode:              mode,
-				DailyApplyCap:          cfg.Limits.DailyApplyCap,
-				PerCompanyCooldownDays: cfg.Limits.PerCompanyCooldownDays,
-				AppliedToday:           appliedToday,
-				AlreadyAppliedJob:      isAlreadyApplied(ledger, tgt.JobID, slug),
-				CompanyLastAppliedAt:   lastAppliedForCompany(ledger, tgt.Company),
-			},
-			Now: nowFn,
-		})
-		if exErr != nil {
-			s.emitWarning("run", ws.UserSlug, fmt.Sprintf("execute %s failed: %v", slug, exErr))
-			report.PendingSlugs = append(report.PendingSlugs, slug)
-			report.BlockerBreakdown["EXEC_ERROR"]++
-			continue
-		}
-
-		report.HumanizerHits += tgt.HumanHits
-		if tgt.ATSScore > 0 {
-			report.ATSScores[slug] = tgt.ATSScore
-		}
-		report.DeterministicSaved++
-
-		now := nowFn().UTC()
-		rec := domain.ApplicationRecord{
-			JobID:        tgt.JobID,
-			Slug:         slug,
-			State:        out.State,
-			Channel:      out.Channel,
-			DiscoveredAt: now,
-			UpdatedAt:    now,
-			Blocker:      out.Blocker,
-			Outcome:      domain.OutcomePending,
-		}
-		if out.Submitted {
-			rec.SubmittedAt = &now
-			appliedToday++
-			report.AppliedSlugs = append(report.AppliedSlugs, slug)
+		// Pull pending questions, never-silent rejected summary, and AI call stats (with offline fallback).
+		if st != nil && userID > 0 {
+			if qs, qErr := st.ListPendingQuestions(ctx, userID, true); qErr == nil {
+				report.PendingQuestionsCount = len(qs)
+			}
+			if ais, ok := st.(ports.AIStore); ok {
+				if aiSum, aErr := ais.SummarizeAICallsSince(ctx, userID, started); aErr == nil {
+					report.AICallsCount = aiSum.Calls
+					report.CloudTokensUsed = aiSum.CloudTokens
+					report.LocalTokensUsed = aiSum.LocalTokens
+				}
+			}
 		} else {
-			report.PendingSlugs = append(report.PendingSlugs, slug)
-			blKey := string(out.Blocker)
-			if out.AwaitApproval {
-				blKey = "AWAITING_APPROVAL"
-			}
-			if blKey != "" {
-				report.BlockerBreakdown[blKey]++
+			if qs, qErr := readPendingQuestionsJSON(ws.StateDir, true); qErr == nil {
+				report.PendingQuestionsCount = len(qs)
 			}
 		}
-		ledger[slug] = rec
-		if js, ok := st.(ports.JobApplicationStore); ok && userID > 0 {
-			if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
-				s.emitWarning("run", ws.UserSlug, fmt.Sprintf("persist application %s: %v", slug, uErr))
-			}
-		}
-
-		s.events.Emit(Event{
-			Kind:      EventJobCompleted,
-			Stage:     "run",
-			Message:   fmt.Sprintf("%s -> %s", slug, out.State),
-			UserSlug:  ws.UserSlug,
-			Timestamp: now,
-			Data: map[string]any{
-				"slug":    slug,
-				"state":   string(out.State),
-				"blocker": string(out.Blocker),
-			},
-		})
-	}
-
-	// Pull pending questions count and never-silent rejected summary when available.
-	if st != nil && userID > 0 {
-		if qs, qErr := st.ListPendingQuestions(ctx, userID, true); qErr == nil {
-			report.PendingQuestionsCount = len(qs)
-		}
-		if es, ok := st.(ports.EvaluationStore); ok {
-			if evals, eErr := es.ListEvaluations(ctx, userID, 500); eErr == nil {
-				for _, ev := range evals {
-					if !ev.HardFilterPassed || ev.EligibilityStatus == domain.EligibilityIneligible {
-						report.RejectedCount++
-						for _, d := range ev.Disqualifiers {
-							report.RejectedByReason[d]++
-						}
+		if evals, eErr := s.loadStoredEvaluations(ctx, ws, st, userID, 500); eErr == nil {
+			for _, ev := range evals {
+				if !ev.HardFilterPassed || ev.EligibilityStatus == domain.EligibilityIneligible {
+					report.RejectedCount++
+					for _, d := range ev.Disqualifiers {
+						report.RejectedByReason[d]++
 					}
 				}
 			}
 		}
+
+		if err := saveApplicationsLedger(ws.StateDir, ledger); err != nil {
+			s.emitWarning("run", ws.UserSlug, fmt.Sprintf("save applications ledger: %v", err))
+		}
+
+		report.FinishedAt = nowFn().UTC()
+		reportPath, rErr := writeRunReport(ws, report)
+		if rErr != nil {
+			return fmt.Errorf("write run report: %w", rErr)
+		}
+		report.ReportPath = reportPath
+
+		sink.Emit(Event{
+			Kind:      EventRunSummary,
+			Stage:     "run",
+			Message:   fmt.Sprintf("applied=%d pending=%d report=%s", len(report.AppliedSlugs), len(report.PendingSlugs), reportPath),
+			UserSlug:  ws.UserSlug,
+			Timestamp: report.FinishedAt,
+		})
+		return nil
 	}
 
-	if err := saveApplicationsLedger(ws.StateDir, ledger); err != nil {
-		s.emitWarning("run", ws.UserSlug, fmt.Sprintf("save applications ledger: %v", err))
+	if err := s.withWorkspaceLock(ctx, st, userID, execBatch); err != nil {
+		return report, err
 	}
-
-	report.FinishedAt = nowFn().UTC()
-	reportPath, err := writeRunReport(ws, report)
-	if err != nil {
-		return report, fmt.Errorf("write run report: %w", err)
-	}
-	report.ReportPath = reportPath
-
-	s.events.Emit(Event{
-		Kind:      EventRunSummary,
-		Stage:     "run",
-		Message:   fmt.Sprintf("applied=%d pending=%d report=%s", len(report.AppliedSlugs), len(report.PendingSlugs), reportPath),
-		UserSlug:  ws.UserSlug,
-		Timestamp: report.FinishedAt,
-	})
 	return report, nil
 }
 
@@ -326,7 +381,23 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 	if err := ws.EnsureDirs(); err != nil {
 		return apply.Outcome{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
-	ledger := loadApplicationsLedger(ws.StateDir)
+
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		st = nil
+		owned = false
+	}
+	if owned && st != nil {
+		defer st.Close()
+	}
+	var userID int64
+	if st != nil {
+		if u, uErr := st.EnsureUser(ctx, ws.UserSlug); uErr == nil {
+			userID = u.ID
+		}
+	}
+
+	ledger := s.loadMergedApplicationsLedger(ctx, ws, st, userID)
 	if slug == "" {
 		// Pick the first awaiting_approval application when omitted.
 		var keys []string
@@ -340,6 +411,10 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 			return apply.Outcome{}, domain.NewError(domain.ErrKindNotFound, "app.ApproveApplication", "no applications awaiting approval", domain.ErrNotFound)
 		}
 		slug = keys[0]
+	}
+
+	if rec, exists := ledger[slug]; exists && rec.State != domain.StateAwaitingApproval {
+		return apply.Outcome{}, domain.NewError(domain.ErrKindConflict, "app.ApproveApplication", fmt.Sprintf("application %q is in state %s (expected awaiting_approval)", slug, rec.State), domain.ErrConflict)
 	}
 
 	pendingDir, err := workspace.Confine(ws.PendingDir, slug)
@@ -357,6 +432,7 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 
 	now := time.Now().UTC()
 	if !approve {
+		hp.Status = "MANUAL_HANDOFF"
 		hp.Blocker = domain.BlockerUserDeclined
 		hp.BlockerDetail = "user declined submission"
 		handoffPath, hErr := apply.WriteHandoff(pendingDir, hp)
@@ -365,12 +441,21 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 		}
 		rec := ledger[slug]
 		rec.Slug = slug
+		rec.JobID = firstNonEmptyStr(rec.JobID, hp.JobID)
 		rec.State = domain.StateManualHandoff
 		rec.Blocker = domain.BlockerUserDeclined
 		rec.UpdatedAt = now
+		if rec.Outcome == "" {
+			rec.Outcome = domain.OutcomePending
+		}
 		ledger[slug] = rec
 		if wErr := saveApplicationsLedger(ws.StateDir, ledger); wErr != nil {
 			s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("save applications ledger: %v", wErr))
+		}
+		if js, ok := st.(ports.JobApplicationStore); ok && userID > 0 {
+			if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
+				s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("db upsert application: %v", uErr))
+			}
 		}
 		return apply.Outcome{
 			Slug:        slug,
@@ -386,6 +471,7 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 	if kbErr != nil {
 		s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("continuing without compiled kb: %v", kbErr))
 	}
+	resumePDF, coverPDF := existingBundlePDFs(ws, slug)
 	capRes := loadCachedForm(ws.StateDir, slug)
 	if len(capRes.Schema.Fields) == 0 {
 		var cErr error
@@ -394,12 +480,7 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 			return apply.Outcome{}, fmt.Errorf("recapture form for approval: %w", cErr)
 		}
 	}
-	form.ClassifyAndSuggest(ctx, &capRes, form.ClassifyOptions{
-		KB:                compiled,
-		HowDidYouHear:     cfg.Answers.HowDidYouHear,
-		EEOPolicy:         cfg.Answers.EEOPolicy,
-		ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
-	})
+	s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF)
 
 	if submitter == nil {
 		eng, cErr := cdp.Open(ctx, cdp.Options{
@@ -418,18 +499,44 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 		submitter = eng
 	}
 
+	storedJobs, sjErr := s.loadStoredJobs(ctx, ws, st, userID, 500)
+	if sjErr != nil {
+		s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("load stored jobs: %v", sjErr))
+	}
+	jobCompanySlug := make(map[string]string, len(storedJobs))
+	for _, j := range storedJobs {
+		if j.CanonicalID != "" && j.CompanySlug != "" {
+			jobCompanySlug[j.CanonicalID] = j.CompanySlug
+		}
+	}
+	qaClean := true
+	if hp.QAPassed != nil {
+		qaClean = *hp.QAPassed
+	}
+
 	out, err := apply.Execute(ctx, apply.Request{
-		Workspace:    ws,
-		Slug:         slug,
-		ApplyURL:     hp.ApplyURL,
-		CompanyURL:   hp.CompanyURL,
-		Capture:      capRes,
-		QAClean:      true,
-		UserApproved: true,
-		Submitter:    submitter,
+		Workspace:      ws,
+		Slug:           slug,
+		JobID:          hp.JobID,
+		Title:          hp.Title,
+		Company:        hp.Company,
+		ApplyURL:       hp.ApplyURL,
+		CompanyURL:     hp.CompanyURL,
+		Capture:        capRes,
+		QAClean:        qaClean,
+		ATSScore:       hp.ATSScore,
+		RequiredSkills: hp.RequiredSkills,
+		UserApproved:   true,
+		Submitter:      submitter,
+		ResumePDFPath:  resumePDF,
+		CoverPDFPath:   coverPDF,
 		Policy: apply.Policy{
-			ApplyMode:     domain.ApplyModeConfirmEach,
-			DailyApplyCap: cfg.Limits.DailyApplyCap,
+			ApplyMode:              domain.ApplyModeConfirmEach,
+			DailyApplyCap:          cfg.Limits.DailyApplyCap,
+			PerCompanyCooldownDays: cfg.Limits.PerCompanyCooldownDays,
+			AppliedToday:           countAppliedSince(ledger, now.Truncate(24*time.Hour)),
+			AlreadyAppliedJob:      isAlreadyApplied(ledger, hp.JobID, slug),
+			CompanyLastAppliedAt:   lastAppliedForCompany(ws, ledger, jobCompanySlug, hp.Company),
 		},
 	})
 	if err != nil {
@@ -437,10 +544,14 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 	}
 	rec := ledger[slug]
 	rec.Slug = slug
+	rec.JobID = firstNonEmptyStr(rec.JobID, hp.JobID)
 	rec.State = out.State
 	rec.Channel = out.Channel
 	rec.Blocker = out.Blocker
 	rec.UpdatedAt = now
+	if rec.Outcome == "" {
+		rec.Outcome = domain.OutcomePending
+	}
 	if out.Submitted {
 		rec.SubmittedAt = &now
 	}
@@ -448,11 +559,19 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 	if wErr := saveApplicationsLedger(ws.StateDir, ledger); wErr != nil {
 		s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("save applications ledger: %v", wErr))
 	}
+	if js, ok := st.(ports.JobApplicationStore); ok && userID > 0 {
+		if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
+			s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("db upsert application: %v", uErr))
+		}
+	}
 	return out, nil
 }
 
 // MarkApplicationState transitions an application bundle/state manually.
 func (s *Service) MarkApplicationState(ctx context.Context, userSlug, slug string, state domain.ApplicationState) (domain.ApplicationRecord, error) {
+	if !domain.IsValidApplicationState(state) {
+		return domain.ApplicationRecord{}, domain.NewError(domain.ErrKindValidationFailed, "app.MarkApplicationState", fmt.Sprintf("invalid application state %q", state), domain.ErrValidationFailed)
+	}
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return domain.ApplicationRecord{}, err
@@ -508,15 +627,15 @@ func (s *Service) MarkApplicationState(ctx context.Context, userSlug, slug strin
 	return rec, nil
 }
 
-// GetLastReport loads the latest saved JSON run report.
-func (s *Service) GetLastReport(userSlug string) (RunReportPayload, error) {
+// ListReports loads all saved JSON run reports sorted newest first.
+func (s *Service) ListReports(userSlug string) ([]RunReportPayload, error) {
 	ws, _, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
-		return RunReportPayload{}, err
+		return nil, err
 	}
 	entries, err := os.ReadDir(ws.ReportsDir)
 	if err != nil {
-		return RunReportPayload{}, domain.NewError(domain.ErrKindNotFound, "app.GetLastReport", "no reports found", err)
+		return nil, domain.NewError(domain.ErrKindNotFound, "app.ListReports", "no reports found", err)
 	}
 	var jsonFiles []string
 	for _, e := range entries {
@@ -525,24 +644,39 @@ func (s *Service) GetLastReport(userSlug string) (RunReportPayload, error) {
 		}
 	}
 	if len(jsonFiles) == 0 {
-		return RunReportPayload{}, domain.NewError(domain.ErrKindNotFound, "app.GetLastReport", "no reports found", domain.ErrNotFound)
+		return nil, domain.NewError(domain.ErrKindNotFound, "app.ListReports", "no reports found", domain.ErrNotFound)
 	}
-	sort.Strings(jsonFiles)
-	path := filepath.Join(ws.ReportsDir, jsonFiles[len(jsonFiles)-1])
-	raw, err := os.ReadFile(path)
-	if err != nil {
-		return RunReportPayload{}, fmt.Errorf("read report: %w", err)
+	sort.Sort(sort.Reverse(sort.StringSlice(jsonFiles)))
+	out := make([]RunReportPayload, 0, len(jsonFiles))
+	for _, name := range jsonFiles {
+		raw, rErr := os.ReadFile(filepath.Join(ws.ReportsDir, name))
+		if rErr != nil {
+			continue
+		}
+		var rep RunReportPayload
+		if json.Unmarshal(raw, &rep) == nil {
+			out = append(out, rep)
+		}
 	}
-	var rep RunReportPayload
-	if err := json.Unmarshal(raw, &rep); err != nil {
-		return RunReportPayload{}, fmt.Errorf("decode report: %w", err)
-	}
-	return rep, nil
+	return out, nil
 }
 
-// GeneratePrep creates an offline interactive practice prep-app and study guide inside the bundle folder.
+// GetLastReport loads the latest saved JSON run report.
+func (s *Service) GetLastReport(userSlug string) (RunReportPayload, error) {
+	reps, err := s.ListReports(userSlug)
+	if err != nil {
+		return RunReportPayload{}, err
+	}
+	if len(reps) == 0 {
+		return RunReportPayload{}, domain.NewError(domain.ErrKindNotFound, "app.GetLastReport", "no reports found", domain.ErrNotFound)
+	}
+	return reps[0], nil
+}
+
+// GeneratePrep creates an offline interactive practice prep-app and study guide
+// calibrated to the bundle's role, required skills, KB gaps, and assessment signals.
 func (s *Service) GeneratePrep(ctx context.Context, userSlug, slug string) (prep.Result, error) {
-	ws, _, err := s.resolveUserAndConfig(userSlug)
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return prep.Result{}, err
 	}
@@ -561,18 +695,88 @@ func (s *Service) GeneratePrep(ctx context.Context, userSlug, slug string) (prep
 		return prep.Result{}, domain.NewError(domain.ErrKindNotFound, "app.GeneratePrep", fmt.Sprintf("application bundle %q not found", slug), domain.ErrNotFound)
 	}
 
-	var skills []string
-	if kb, kbErr := s.loadOrCompileKB(ctx, ws); kbErr == nil {
-		for _, sk := range kb.Skills {
-			skills = append(skills, sk.CanonicalName)
-		}
-	}
-	res, err := prep.Generate(bundleDir, prep.Input{
+	in := prep.Input{
 		Slug:        slug,
 		Role:        slug,
-		Skills:      skills,
 		GeneratedAt: time.Now().UTC(),
-	})
+	}
+
+	var hp apply.HandoffPayload
+	if raw, rErr := os.ReadFile(filepath.Join(bundleDir, "handoff.json")); rErr == nil {
+		if json.Unmarshal(raw, &hp) == nil {
+			in.Company = firstNonEmptyStr(in.Company, hp.Company)
+			in.Role = firstNonEmptyStr(hp.Title, in.Role)
+			in.Skills = append(in.Skills, hp.RequiredSkills...)
+		}
+	}
+
+	compiled, kbErr := s.loadOrCompileKB(ctx, ws)
+	userSkills := make(map[string]float64)
+	if kbErr == nil {
+		for _, sk := range compiled.Skills {
+			userSkills[strings.ToLower(strings.TrimSpace(sk.CanonicalName))] = compute.MaturityWeight(sk.Maturity)
+		}
+	}
+
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		st = nil
+		owned = false
+	}
+	if owned && st != nil {
+		defer st.Close()
+	}
+	var userID int64
+	if st != nil {
+		if u, uErr := st.EnsureUser(ctx, ws.UserSlug); uErr == nil {
+			userID = u.ID
+		}
+	}
+
+	jobID := hp.JobID
+	if jobID == "" {
+		ledger := s.loadMergedApplicationsLedger(ctx, ws, st, userID)
+		if rec, ok := ledger[slug]; ok {
+			jobID = rec.JobID
+		}
+	}
+
+	var companySlug string
+	if jobs, jErr := s.loadStoredJobs(ctx, ws, st, userID, 500); jErr == nil {
+		for _, j := range jobs {
+			if (jobID != "" && j.CanonicalID == jobID) || (hp.ApplyURL != "" && j.ApplyURL == hp.ApplyURL) {
+				in.Company = firstNonEmptyStr(j.Company, in.Company)
+				in.Role = firstNonEmptyStr(j.Title, in.Role)
+				companySlug = j.CompanySlug
+				in.Skills = append(in.Skills, j.RequiredSkills...)
+				in.Assessments = append(in.Assessments, j.AssessmentSignals...)
+				break
+			}
+		}
+	}
+
+	if companySlug != "" {
+		if brief, ok := s.loadCachedBrief(ctx, st, userID, ws.StateDir, companySlug); ok {
+			in.Assessments = append(in.Assessments, brief.AssessmentHints...)
+		}
+	}
+
+	if len(in.Skills) > 0 && len(userSkills) > 0 {
+		dag := compute.NewSkillDAG()
+		cov := dag.ScoreCoverage(userSkills, in.Skills, nil)
+		// Put explicit skill gaps first so study focus emphasizes weak areas.
+		prioritized := make([]string, 0, len(in.Skills))
+		prioritized = append(prioritized, cov.GapFlags...)
+		prioritized = append(prioritized, in.Skills...)
+		in.Skills = uniqueEvalStrings(prioritized)
+	} else if len(in.Skills) == 0 && kbErr == nil {
+		for _, sk := range compiled.Skills {
+			in.Skills = append(in.Skills, sk.CanonicalName)
+		}
+	}
+	in.Assessments = uniqueEvalStrings(in.Assessments)
+
+	res, err := prep.Generate(bundleDir, in)
 	if err != nil {
 		return prep.Result{}, fmt.Errorf("generate prep: %w", err)
 	}
@@ -618,22 +822,37 @@ func writeRunReport(ws workspace.Paths, rep RunReportPayload) (string, error) {
 	}
 	if len(rep.BlockerBreakdown) > 0 {
 		sb.WriteString("## Blockers\n")
-		for k, v := range rep.BlockerBreakdown {
-			fmt.Fprintf(&sb, "- `%s`: %d\n", k, v)
+		keys := make([]string, 0, len(rep.BlockerBreakdown))
+		for k := range rep.BlockerBreakdown {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&sb, "- `%s`: %d\n", k, rep.BlockerBreakdown[k])
 		}
 		sb.WriteString("\n")
 	}
 	if len(rep.RejectedByReason) > 0 {
 		sb.WriteString("## Rejected Reasons\n")
-		for k, v := range rep.RejectedByReason {
-			fmt.Fprintf(&sb, "- `%s`: %d\n", k, v)
+		keys := make([]string, 0, len(rep.RejectedByReason))
+		for k := range rep.RejectedByReason {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&sb, "- `%s`: %d\n", k, rep.RejectedByReason[k])
 		}
 		sb.WriteString("\n")
 	}
 	if len(rep.ATSScores) > 0 {
 		sb.WriteString("## ATS Scores\n")
-		for k, v := range rep.ATSScores {
-			fmt.Fprintf(&sb, "- `%s`: %d/100\n", k, v)
+		keys := make([]string, 0, len(rep.ATSScores))
+		for k := range rep.ATSScores {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			fmt.Fprintf(&sb, "- `%s`: %d/100\n", k, rep.ATSScores[k])
 		}
 	}
 
@@ -722,9 +941,122 @@ func isAlreadyApplied(ledger map[string]domain.ApplicationRecord, jobID, slug st
 	return false
 }
 
-func lastAppliedForCompany(ledger map[string]domain.ApplicationRecord, company string) *time.Time {
-	prefix := slugifyCompany(company)
-	if prefix == "" || prefix == "unknown" {
+func (s *Service) selectStoredBatchTargets(
+	ctx context.Context,
+	ws workspace.Paths,
+	st ports.Store,
+	userID int64,
+	compiled domain.CompiledKB,
+	cfg config.Config,
+	jobs []domain.NormalizedJob,
+	ledger map[string]domain.ApplicationRecord,
+	now time.Time,
+) []BatchTarget {
+	if len(jobs) == 0 {
+		return nil
+	}
+	evals, evErr := s.loadStoredEvaluations(ctx, ws, st, userID, 500)
+	if evErr != nil {
+		s.emitWarning("run", ws.UserSlug, fmt.Sprintf("load stored evaluations: %v", evErr))
+	}
+	if len(evals) == 0 {
+		packSkills, packAgencies := loadLocalPackExtensions(ws)
+		var bErr error
+		evals, _, bErr = EvaluateBatch(ctx, jobs, compiled, cfg, EvaluateOptions{
+			ExtraSkills:   packSkills,
+			ExtraAgencies: packAgencies,
+			StateDir:      ws.StateDir,
+			HTMLCleaner:   s.seams.HTMLCleaner,
+			Ranker:        s.seams.Ranker,
+		}, st, userID, now)
+		if bErr != nil {
+			s.emitWarning("run", ws.UserSlug, fmt.Sprintf("evaluate stored jobs: %v", bErr))
+			return nil
+		}
+	}
+	jobByID := make(map[string]domain.NormalizedJob, len(jobs))
+	for _, j := range jobs {
+		jobByID[j.CanonicalID] = j
+	}
+	sort.Slice(evals, func(i, j int) bool { return evals[i].ScoreTotal > evals[j].ScoreTotal })
+
+	maxN := cfg.Workspace.MaxCandidatesPerRun
+	if maxN <= 0 {
+		maxN = 15
+	}
+	var out []BatchTarget
+	for _, ev := range evals {
+		if len(out) >= maxN {
+			break
+		}
+		if ev.EligibilityStatus == domain.EligibilityIneligible || len(ev.ScamFlags) > 0 || ev.ScoreTotal < cfg.Filters.MinScore {
+			continue
+		}
+		job, ok := jobByID[ev.JobID]
+		if !ok || strings.TrimSpace(job.ApplyURL) == "" {
+			continue
+		}
+		slug := buildBundleSlug(job)
+		if isAlreadyApplied(ledger, job.CanonicalID, slug) {
+			continue
+		}
+		tgt := BatchTarget{
+			Slug:           slug,
+			JobID:          job.CanonicalID,
+			Title:          job.Title,
+			Company:        job.Company,
+			ApplyURL:       job.ApplyURL,
+			QAClean:        true,
+			RequiredSkills: job.RequiredSkills,
+		}
+		if raw, rErr := os.ReadFile(filepath.Join(ws.PendingDir, slug, "handoff.json")); rErr == nil {
+			var hp apply.HandoffPayload
+			if json.Unmarshal(raw, &hp) == nil {
+				if hp.QAPassed != nil {
+					tgt.QAClean = *hp.QAPassed
+				}
+				tgt.ATSScore = hp.ATSScore
+			}
+		}
+		out = append(out, tgt)
+	}
+	return out
+}
+
+func (s *Service) loadMergedApplicationsLedger(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64) map[string]domain.ApplicationRecord {
+	ledger := loadApplicationsLedger(ws.StateDir)
+	if js, ok := st.(ports.JobApplicationStore); ok && userID > 0 {
+		if rows, err := js.ListApplications(ctx, userID, ""); err == nil {
+			for _, rec := range rows {
+				existing, has := ledger[rec.Slug]
+				if !has || rec.UpdatedAt.After(existing.UpdatedAt) {
+					ledger[rec.Slug] = rec
+				}
+			}
+		}
+	}
+	return ledger
+}
+
+func existingBundlePDFs(ws workspace.Paths, slug string) (resumePDF, coverPDF string) {
+	dir, err := workspace.Confine(ws.PendingDir, slug)
+	if err != nil {
+		return "", ""
+	}
+	rp := filepath.Join(dir, "resume.pdf")
+	if info, sErr := os.Stat(rp); sErr == nil && !info.IsDir() {
+		resumePDF = rp
+	}
+	cp := filepath.Join(dir, "cover-letter.pdf")
+	if info, sErr := os.Stat(cp); sErr == nil && !info.IsDir() {
+		coverPDF = cp
+	}
+	return resumePDF, coverPDF
+}
+
+func lastAppliedForCompany(ws workspace.Paths, ledger map[string]domain.ApplicationRecord, jobCompanySlug map[string]string, company string) *time.Time {
+	targetSlug := slugifyCompany(company)
+	if targetSlug == "" || targetSlug == "unknown" {
 		return nil
 	}
 	var latest *time.Time
@@ -732,7 +1064,26 @@ func lastAppliedForCompany(ledger map[string]domain.ApplicationRecord, company s
 		if rec.State != domain.StateApplied || rec.SubmittedAt == nil {
 			continue
 		}
-		if strings.HasPrefix(strings.ToLower(slug), prefix+"-") || strings.EqualFold(slug, prefix) {
+		matched := strings.HasPrefix(strings.ToLower(slug), targetSlug+"-") || strings.EqualFold(slug, targetSlug)
+		if !matched && rec.JobID != "" {
+			if cs, ok := jobCompanySlug[rec.JobID]; ok && slugifyCompany(cs) == targetSlug {
+				matched = true
+			}
+		}
+		if !matched {
+			for _, root := range []string{ws.AppliedDir, ws.PendingDir, ws.ArchiveDir} {
+				raw, rErr := os.ReadFile(filepath.Join(root, slug, "handoff.json"))
+				if rErr != nil {
+					continue
+				}
+				var hp apply.HandoffPayload
+				if json.Unmarshal(raw, &hp) == nil && hp.Company != "" && slugifyCompany(hp.Company) == targetSlug {
+					matched = true
+					break
+				}
+			}
+		}
+		if matched {
 			if latest == nil || rec.SubmittedAt.After(*latest) {
 				t := *rec.SubmittedAt
 				latest = &t

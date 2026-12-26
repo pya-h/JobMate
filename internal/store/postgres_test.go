@@ -420,4 +420,26 @@ func TestPostgresFormTemplates(t *testing.T) {
 	if _, ok, err := st.GetFormTemplate(ctx, user.ID, "vendor:missing"); err != nil || ok {
 		t.Fatalf("expected missing template ok=false err=nil, got ok=%v err=%v", ok, err)
 	}
+
+	// Verify SummarizeAICallsSince separates local and cloud token totals.
+	since := time.Now().UTC().Add(-1 * time.Minute)
+	if err := st.RecordAICall(ctx, user.ID, ports.AICallRecord{
+		ID: "ai-sum-local", PromptHash: "h1", Tier: "T2_STANDARD",
+		Provider: "strata", Model: "qwen", TokensIn: 100, TokensOut: 50, Outcome: "ok",
+	}); err != nil {
+		t.Fatalf("RecordAICall local: %v", err)
+	}
+	if err := st.RecordAICall(ctx, user.ID, ports.AICallRecord{
+		ID: "ai-sum-cloud", PromptHash: "h2", Tier: "T3_DEEP",
+		Provider: "openrouter", Model: "free", TokensIn: 200, TokensOut: 100, Outcome: "ok",
+	}); err != nil {
+		t.Fatalf("RecordAICall cloud: %v", err)
+	}
+	sum, err := st.SummarizeAICallsSince(ctx, user.ID, since)
+	if err != nil {
+		t.Fatalf("SummarizeAICallsSince: %v", err)
+	}
+	if sum.Calls < 2 || sum.LocalTokens < 150 || sum.CloudTokens < 300 {
+		t.Fatalf("unexpected AI call summary: %+v", sum)
+	}
 }

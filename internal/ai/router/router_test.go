@@ -58,6 +58,9 @@ func (s *memAIStore) RecordAICall(_ context.Context, _ int64, rec ports.AICallRe
 	s.calls = append(s.calls, rec)
 	return nil
 }
+func (s *memAIStore) SummarizeAICallsSince(context.Context, int64, time.Time) (ports.AICallSummary, error) {
+	return ports.AICallSummary{Calls: len(s.calls)}, nil
+}
 func (s *memAIStore) UpsertQuotaLedger(_ context.Context, _ int64, entry ports.QuotaLedgerEntry) error {
 	if s.ledger == nil {
 		s.ledger = make(map[string]ports.QuotaLedgerEntry)

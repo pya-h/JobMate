@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"sort"
 	"strings"
 	"unicode"
 
@@ -144,6 +145,7 @@ func (r *Ranker) ScoreBatch(ctx context.Context, docs []ports.CandidateDoc, prof
 		for k := range cov.Matched {
 			matched = append(matched, k)
 		}
+		sort.Strings(matched)
 
 		tzFit := clamp01F(d.TimezoneFit)
 		compFit := clamp01F(d.CompFit)

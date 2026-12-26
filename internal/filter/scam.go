@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	rdapMinAgeDays = 90
-	rdapCacheTTL   = 30 * 24 * time.Hour
+	rdapMinAgeDays  = 90
+	rdapCacheTTL    = 30 * 24 * time.Hour
+	rdapNotFoundTTL = 24 * time.Hour
 )
 
 var (
@@ -51,6 +52,7 @@ type RDAPChecker struct {
 type rdapCacheEntry struct {
 	registeredAt time.Time
 	known        bool
+	notFound     bool
 	fetchedAt    time.Time
 }
 
@@ -81,12 +83,18 @@ func (c *RDAPChecker) DomainAgeDays(ctx context.Context, rawDomain string) (int,
 	}
 
 	c.mu.Lock()
-	if ent, ok := c.cache[dom]; ok && now.Sub(ent.fetchedAt) < rdapCacheTTL {
-		c.mu.Unlock()
-		if !ent.known {
-			return 0, false
+	if ent, ok := c.cache[dom]; ok {
+		ttl := rdapCacheTTL
+		if ent.notFound {
+			ttl = rdapNotFoundTTL
 		}
-		return int(now.Sub(ent.registeredAt).Hours() / 24), true
+		if now.Sub(ent.fetchedAt) < ttl {
+			c.mu.Unlock()
+			if !ent.known {
+				return 0, false
+			}
+			return int(now.Sub(ent.registeredAt).Hours() / 24), true
+		}
 	}
 	c.mu.Unlock()
 
@@ -94,33 +102,48 @@ func (c *RDAPChecker) DomainAgeDays(ctx context.Context, rawDomain string) (int,
 	if c.BaseURL != "" {
 		endpoint = strings.TrimRight(c.BaseURL, "/") + "/domain/" + url.PathEscape(dom)
 	}
-	ent := rdapCacheEntry{fetchedAt: now}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
-	if err == nil {
-		resp, doErr := c.Client.Do(req)
-		if doErr == nil && resp != nil {
-			if resp.StatusCode == http.StatusOK {
-				body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
-				if readErr == nil {
-					if ts, ok := parseRDAPRegistration(body); ok {
-						ent.registeredAt = ts
-						ent.known = true
-					}
-				}
-			}
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				return 0, false
-			}
-		}
+	ent, shouldCache := c.fetchRDAPEntry(ctx, endpoint, now)
+	if shouldCache {
+		c.mu.Lock()
+		c.cache[dom] = ent
+		c.mu.Unlock()
 	}
-
-	c.mu.Lock()
-	c.cache[dom] = ent
-	c.mu.Unlock()
 	if !ent.known {
 		return 0, false
 	}
 	return int(now.Sub(ent.registeredAt).Hours() / 24), true
+}
+
+func (c *RDAPChecker) fetchRDAPEntry(ctx context.Context, endpoint string, now time.Time) (rdapCacheEntry, bool) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return rdapCacheEntry{}, false
+	}
+	resp, err := c.Client.Do(req)
+	if err != nil || resp == nil {
+		// Transient network errors must not poison the negative cache.
+		return rdapCacheEntry{}, false
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			_ = closeErr
+		}
+	}()
+	switch resp.StatusCode {
+	case http.StatusOK:
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 256*1024))
+		if readErr != nil {
+			return rdapCacheEntry{}, false
+		}
+		if ts, ok := parseRDAPRegistration(body); ok {
+			return rdapCacheEntry{registeredAt: ts, known: true, fetchedAt: now}, true
+		}
+		return rdapCacheEntry{}, false
+	case http.StatusNotFound:
+		return rdapCacheEntry{notFound: true, fetchedAt: now}, true
+	default:
+		return rdapCacheEntry{}, false
+	}
 }
 
 func parseRDAPRegistration(body []byte) (time.Time, bool) {

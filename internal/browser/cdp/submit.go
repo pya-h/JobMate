@@ -55,11 +55,7 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 	if err != nil {
 		return SubmitResult{}, domain.NewError(domain.ErrKindTransport, "cdp.SubmitForm", "create page", err)
 	}
-	defer func() {
-		if cErr := page.Close(); cErr != nil {
-			_ = cErr
-		}
-	}()
+	defer closePageSafely(ctx, page)
 
 	if err := page.Navigate(applyURL); err != nil {
 		return SubmitResult{}, domain.NewError(domain.ErrKindTransport, "cdp.SubmitForm", "navigate", err)
@@ -71,14 +67,27 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		_ = err
 	}
 
+	const jsHelpers = `
+		function findControl(sel) {
+			if (!sel) return null;
+			if (sel.startsWith('#') && !/[\s\[.:>,+]/.test(sel.slice(1))) {
+				const byId = document.getElementById(sel.slice(1));
+				if (byId) return byId;
+			}
+			try { return document.querySelector(sel); } catch (_) { return null; }
+		}
+	`
+
 	// Populate non-file controls via native setter + input/change/blur events so
 	// React/Vue controlled state stays synchronized with DOM text.
+	var firstFormSelector string
 	for _, f := range fields {
 		if f.InputType == "file" {
 			if f.Value == "" {
 				continue
 			}
-			el, elErr := page.Element(resolveSelector(f))
+			sel := resolveSelector(f)
+			el, elErr := page.Element(sel)
 			if elErr != nil {
 				if f.Required {
 					return SubmitResult{AssertionError: fmt.Sprintf("required file input %q not found", f.Label)}, nil
@@ -88,6 +97,9 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 			if setErr := el.SetFiles([]string{f.Value}); setErr != nil && f.Required {
 				return SubmitResult{AssertionError: fmt.Sprintf("set file input %q failed: %v", f.Label, setErr)}, nil
 			}
+			if firstFormSelector == "" {
+				firstFormSelector = sel
+			}
 			continue
 		}
 		if f.Value == "" {
@@ -96,15 +108,36 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		sel := resolveSelector(f)
 		payload, mErr := json.Marshal(struct {
 			Selector  string `json:"selector"`
+			Name      string `json:"name"`
 			Value     string `json:"value"`
 			InputType string `json:"inputType"`
-		}{Selector: sel, Value: f.Value, InputType: f.InputType})
+		}{Selector: sel, Name: f.Name, Value: f.Value, InputType: f.InputType})
 		if mErr != nil {
 			return SubmitResult{}, fmt.Errorf("marshal submit field: %w", mErr)
 		}
-		js := `() => {
+		js := `() => {` + jsHelpers + `
 			const cfg = ` + string(payload) + `;
-			const el = document.querySelector(cfg.selector);
+			if (cfg.inputType === 'radio' && cfg.name) {
+				const radios = Array.from(document.querySelectorAll('input[type="radio"]')).filter(r => r.name === cfg.name);
+				if (radios.length === 0) return { ok: false, reason: 'missing' };
+				const want = cfg.value.toLowerCase();
+				let picked = null;
+				for (const r of radios) {
+					const lbl = r.id ? document.querySelector('label[for="' + CSS.escape(r.id) + '"]') : r.closest('label');
+					const lblText = lbl ? lbl.textContent.trim().toLowerCase() : '';
+					if (r.value.toLowerCase() === want || lblText === want) {
+						picked = r;
+						break;
+					}
+				}
+				if (!picked) return { ok: false, reason: 'radio option not found' };
+				picked.checked = true;
+				picked.dispatchEvent(new Event('input', { bubbles: true }));
+				picked.dispatchEvent(new Event('change', { bubbles: true }));
+				picked.dispatchEvent(new Event('blur', { bubbles: true }));
+				return { ok: true };
+			}
+			const el = findControl(cfg.selector);
 			if (!el) return { ok: false, reason: 'missing' };
 			if (cfg.inputType === 'checkbox') {
 				const want = cfg.value === 'true' || cfg.value === '1';
@@ -134,15 +167,29 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 			el.dispatchEvent(new Event('blur', { bubbles: true }));
 			return { ok: true };
 		}`
-		if _, evalErr := page.Eval(js); evalErr != nil && f.Required {
-			return SubmitResult{AssertionError: fmt.Sprintf("fill %q failed: %v", f.Label, evalErr)}, nil
+		res, evalErr := page.Eval(js)
+		if evalErr != nil {
+			if f.Required {
+				return SubmitResult{AssertionError: fmt.Sprintf("fill %q failed: %v", f.Label, evalErr)}, nil
+			}
+			continue
+		}
+		if f.Required && !res.Value.Get("ok").Bool() {
+			return SubmitResult{AssertionError: fmt.Sprintf("fill %q failed: %s", f.Label, res.Value.Get("reason").Str())}, nil
+		}
+		if firstFormSelector == "" {
+			if f.InputType == "radio" && f.Name != "" {
+				firstFormSelector = fmt.Sprintf(`[name="%s"]`, strings.ReplaceAll(f.Name, `"`, `\"`))
+			} else {
+				firstFormSelector = sel
+			}
 		}
 	}
 
-	// Pre-submit assertion check: confirm required DOM values remain intact and valid.
+	// Pre-submit assertion check: confirm required DOM values (including files and radios) remain intact and valid.
 	var reqChecks []SubmitField
 	for _, f := range fields {
-		if f.Required && f.InputType != "file" && f.Value != "" {
+		if f.Required && f.Value != "" {
 			reqChecks = append(reqChecks, f)
 		}
 	}
@@ -151,15 +198,23 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		if mErr != nil {
 			return SubmitResult{}, fmt.Errorf("marshal required checks: %w", mErr)
 		}
-		assertJS := `() => {
+		assertJS := `() => {` + jsHelpers + `
 			const checks = ` + string(rawChecks) + `;
 			for (const c of checks) {
-				const sel = c.selector || (c.name ? '[name="' + c.name + '"]' : '');
+				if (c.input_type === 'radio' && c.name) {
+					const radios = Array.from(document.querySelectorAll('input[type="radio"]')).filter(r => r.name === c.name);
+					if (radios.length === 0) return 'missing required radio group: ' + (c.label || c.name);
+					if (!radios.some(r => r.checked)) return 'unchecked required radio group: ' + (c.label || c.name);
+					continue;
+				}
+				const sel = c.selector || (c.name ? '[name="' + c.name.replace(/"/g, '\\"') + '"]' : '');
 				if (!sel) continue;
-				const el = document.querySelector(sel);
+				const el = findControl(sel);
 				if (!el) return 'missing required element: ' + (c.label || sel);
 				if (el.getAttribute('aria-invalid') === 'true') return 'invalid element: ' + (c.label || sel);
-				if (c.input_type === 'checkbox') {
+				if (c.input_type === 'file') {
+					if (!el.files || el.files.length === 0) return 'missing required file: ' + (c.label || sel);
+				} else if (c.input_type === 'checkbox') {
 					const want = c.value === 'true' || c.value === '1';
 					if (el.checked !== want) return 'checkbox mismatch: ' + (c.label || sel);
 				} else if (!el.value || el.value.trim() === '') {
@@ -177,9 +232,19 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		}
 	}
 
-	// Click submit button.
-	clickRes, err := page.Eval(`() => {
-		const btn = document.querySelector('button[type="submit"], input[type="submit"], form button:not([type="button"])');
+	// Scope submit click to the form containing the first filled control to avoid
+	// triggering header/navigation search forms.
+	selJSON, mErr := json.Marshal(firstFormSelector)
+	if mErr != nil {
+		return SubmitResult{}, fmt.Errorf("marshal form selector: %w", mErr)
+	}
+	clickRes, err := page.Eval(`() => {` + jsHelpers + `
+		const firstSel = ` + string(selJSON) + `;
+		const firstEl = findControl(firstSel);
+		const targetForm = firstEl ? firstEl.closest('form') : null;
+		const scope = targetForm || document;
+		const btn = scope.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"])') ||
+			document.querySelector('button[type="submit"], input[type="submit"], form button:not([type="button"])');
 		if (!btn) return false;
 		btn.click();
 		return true;
@@ -188,8 +253,12 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		return SubmitResult{AssertionError: "submit button not found"}, nil
 	}
 
-	// Wait briefly for navigation or DOM confirmation state.
-	time.Sleep(400 * time.Millisecond)
+	// Wait briefly (context-aware) for navigation or DOM confirmation state.
+	select {
+	case <-opCtx.Done():
+		return SubmitResult{}, fmt.Errorf("wait after submit: %w", opCtx.Err())
+	case <-time.After(400 * time.Millisecond):
+	}
 	if wErr := page.WaitLoad(); wErr != nil {
 		_ = wErr
 	}

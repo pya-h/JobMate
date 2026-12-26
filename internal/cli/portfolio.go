@@ -45,7 +45,7 @@ func newAddFactCmd(r *Runner) *cobra.Command {
 func newProjectsCmd(r *Runner) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "projects",
-		Short: "Manage proud projects (Stage 1.5 mining and CRUD)",
+		Short: "Manage proud projects (auto-mining and CRUD)",
 	}
 	cmd.AddCommand(newProjectsListCmd(r))
 	cmd.AddCommand(newProjectsAddCmd(r))
@@ -223,7 +223,7 @@ func newProjectsRemoveCmd(r *Runner) *cobra.Command {
 func newProblemsCmd(r *Runner) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "problems",
-		Short: "Manage complex solved problems (Stage 1.5 commit mining and CRUD)",
+		Short: "Manage complex solved problems (commit mining and CRUD)",
 	}
 	cmd.AddCommand(newProblemsListCmd(r))
 	cmd.AddCommand(newProblemsAddCmd(r))

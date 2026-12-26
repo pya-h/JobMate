@@ -37,10 +37,15 @@ func newRunCmd(r *Runner) *cobra.Command {
 					QAClean:  true,
 				})
 			}
+			var events app.EventSink
+			if !r.Flags.JSON {
+				events = StreamEventSink{Out: r.ErrOut, ErrOut: r.ErrOut, JSON: false}
+			}
 			rep, err := r.serviceForFlags().RunBatch(ctx, r.Flags.UserSlug, app.RunBatchOptions{
 				Targets:    targets,
 				Unattended: unattended,
 				ApplyMode:  domain.ApplyMode(applyMode),
+				Events:     events,
 			})
 			if err != nil {
 				return fmt.Errorf("run command: %w", err)
@@ -167,8 +172,26 @@ func newReportCmd(r *Runner) *cobra.Command {
 	var last bool
 	cmd := &cobra.Command{
 		Use:   "report",
-		Short: "Display the latest run report summary",
+		Short: "Display the latest run report summary (or all reports with --last=false)",
 		RunE: func(_ *cobra.Command, _ []string) error {
+			if !last {
+				reps, err := r.serviceForFlags().ListReports(r.Flags.UserSlug)
+				if err != nil {
+					return fmt.Errorf("report command: %w", err)
+				}
+				if r.Flags.JSON {
+					return writeJSON(r.Out, reps)
+				}
+				if _, err := fmt.Fprintln(r.Out, styleTitle.Render(fmt.Sprintf("Run Reports (%d)", len(reps)))); err != nil {
+					return fmt.Errorf("write reports header: %w", err)
+				}
+				for _, rep := range reps {
+					if err := renderStatusLine(r.Out, rep.RunID, fmt.Sprintf("applied=%d pending=%d rejected=%d", len(rep.AppliedSlugs), len(rep.PendingSlugs), rep.RejectedCount), styleDim); err != nil {
+						return err
+					}
+				}
+				return nil
+			}
 			rep, err := r.serviceForFlags().GetLastReport(r.Flags.UserSlug)
 			if err != nil {
 				return fmt.Errorf("report command: %w", err)
@@ -186,6 +209,9 @@ func newReportCmd(r *Runner) *cobra.Command {
 				return err
 			}
 			if err := renderStatusLine(r.Out, "Rejected", fmt.Sprintf("%d", rep.RejectedCount), styleDim); err != nil {
+				return err
+			}
+			if err := renderStatusLine(r.Out, "AI Calls", fmt.Sprintf("%d (cloud=%d local=%d)", rep.AICallsCount, rep.CloudTokensUsed, rep.LocalTokensUsed), styleDim); err != nil {
 				return err
 			}
 			return renderStatusLine(r.Out, "File", rep.ReportPath, styleDim)

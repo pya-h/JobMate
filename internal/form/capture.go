@@ -100,14 +100,16 @@ func CaptureForm(ctx context.Context, rawURL string, opts CaptureOptions) (Captu
 			}
 			body, status, fetchErr := httpGetBytes(ctx, hc, ghURL)
 			if fetchErr == nil && status == http.StatusOK {
-				fields, hasCL, parseErr := ParseGreenhouseQuestionsJSON(body)
+				fields, hasCL, extraText, parseErr := ParseGreenhouseQuestionsWithText(body)
 				if parseErr == nil && len(fields) > 0 {
+					vis := strings.TrimSpace(strings.Join(fieldLabels(fields), "\n") + "\n" + extraText)
 					res.Schema.CaptureLayer = domain.CaptureLayerHTTPHTTP
-					res.Schema.Capturability = domain.CapturabilityFull
 					res.Schema.Fields = fields
 					res.Schema.HasCoverLetterInput = hasCL
-					res.VisibleText = strings.Join(fieldLabels(fields), "\n")
+					res.VisibleText = vis
 					res.FormSchemaHash = ComputeSchemaHash(res.Schema.Fields)
+					applyGateDetectors(&res, extraText, vis, fields)
+					res.Schema.Capturability = finalizeCapturability(res)
 					return res, nil
 				}
 			}
@@ -189,6 +191,13 @@ func CaptureForm(ctx context.Context, rawURL string, opts CaptureOptions) (Captu
 
 // ParseGreenhouseQuestionsJSON parses Greenhouse ?questions=true responses into FormFields.
 func ParseGreenhouseQuestionsJSON(data []byte) ([]domain.FormField, bool, error) {
+	fields, hasCL, _, err := ParseGreenhouseQuestionsWithText(data)
+	return fields, hasCL, err
+}
+
+// ParseGreenhouseQuestionsWithText parses Greenhouse ?questions=true responses
+// and returns extracted description and compliance prose for gate detection.
+func ParseGreenhouseQuestionsWithText(data []byte) ([]domain.FormField, bool, string, error) {
 	var payload struct {
 		Questions []struct {
 			Label       string `json:"label"`
@@ -210,12 +219,17 @@ func ParseGreenhouseQuestionsJSON(data []byte) ([]domain.FormField, bool, error)
 		} `json:"compliance"`
 	}
 	if err := json.Unmarshal(data, &payload); err != nil {
-		return nil, false, fmt.Errorf("parse greenhouse questions: %w", err)
+		return nil, false, "", fmt.Errorf("parse greenhouse questions: %w", err)
 	}
 	var fields []domain.FormField
+	var extraBuf strings.Builder
 	hasCL := false
 	for qi, q := range payload.Questions {
 		label := strings.TrimSpace(q.Label)
+		if desc := cleanText(stripBasicTags(q.Description)); desc != "" {
+			extraBuf.WriteString(desc)
+			extraBuf.WriteByte('\n')
+		}
 		for fi, f := range q.Fields {
 			inType := normalizeGHType(f.Type)
 			opts := make([]string, 0, len(f.Values))
@@ -238,7 +252,24 @@ func ParseGreenhouseQuestionsJSON(data []byte) ([]domain.FormField, bool, error)
 			})
 		}
 	}
-	return fields, hasCL, nil
+	for _, c := range payload.Compliance {
+		if desc := cleanText(stripBasicTags(c.Description)); desc != "" {
+			extraBuf.WriteString(desc)
+			extraBuf.WriteByte('\n')
+		}
+	}
+	return fields, hasCL, strings.TrimSpace(extraBuf.String()), nil
+}
+
+func stripBasicTags(raw string) string {
+	if !strings.Contains(raw, "<") {
+		return raw
+	}
+	doc, err := html.Parse(strings.NewReader(raw))
+	if err != nil {
+		return raw
+	}
+	return nodeText(doc)
 }
 
 func normalizeGHType(t string) string {
@@ -275,7 +306,7 @@ func ParseHTMLForm(rawHTML string) ([]domain.FormField, string, bool) {
 	collectMeta = func(n *html.Node) {
 		switch n.Type {
 		case html.ElementNode:
-			if n.Data == "script" || n.Data == "style" || n.Data == "noscript" {
+			if n.Data == "script" || n.Data == "style" || n.Data == "noscript" || n.Data == "option" {
 				return
 			}
 			if id := attr(n, "id"); id != "" {
@@ -305,16 +336,24 @@ func ParseHTMLForm(rawHTML string) ([]domain.FormField, string, bool) {
 	collectMeta(doc)
 
 	var fields []domain.FormField
+	radioIdxByName := make(map[string]int)
 	hasCL := false
 	idx := 0
-	var walk func(*html.Node, string)
-	walk = func(n *html.Node, parentLabel string) {
+	var walk func(*html.Node, string, string)
+	walk = func(n *html.Node, parentLabel, fieldsetLabel string) {
 		if n.Type == html.ElementNode {
 			if n.Data == "script" || n.Data == "style" || n.Data == "noscript" {
 				return
 			}
 			curLabel := parentLabel
-			if n.Data == "label" {
+			curFieldset := fieldsetLabel
+			switch n.Data {
+			case "fieldset":
+				if leg := findLegendText(n); leg != "" {
+					curFieldset = leg
+					curLabel = leg
+				}
+			case "label":
 				if txt := cleanText(nodeText(n)); txt != "" {
 					curLabel = txt
 				}
@@ -334,8 +373,49 @@ func ParseHTMLForm(rawHTML string) ([]domain.FormField, string, bool) {
 				}
 				id := attr(n, "id")
 				name := attr(n, "name")
-				label := resolveLabel(n, id, labelsByFor, textByID, curLabel)
 				req := hasAttr(n, "required") || strings.EqualFold(attr(n, "aria-required"), "true")
+				if inType == "radio" && name != "" {
+					optLabel := resolveLabel(n, id, labelsByFor, textByID, "")
+					if optLabel == "" || strings.EqualFold(optLabel, name) {
+						optLabel = cleanText(attr(n, "value"))
+					}
+					if prevIdx, exists := radioIdxByName[name]; exists {
+						if optLabel != "" {
+							fields[prevIdx].Options = append(fields[prevIdx].Options, optLabel)
+						}
+						if req {
+							fields[prevIdx].Required = true
+						}
+						return
+					}
+					groupLabel := curFieldset
+					if groupLabel == "" {
+						groupLabel = parentLabel
+					}
+					if groupLabel == "" {
+						groupLabel = optLabel
+					}
+					idx++
+					fid := name
+					if fid == "" {
+						fid = fmt.Sprintf("f_%d", idx)
+					}
+					var opts []string
+					if optLabel != "" {
+						opts = append(opts, optLabel)
+					}
+					radioIdxByName[name] = len(fields)
+					fields = append(fields, domain.FormField{
+						ID:        fid,
+						Name:      name,
+						Label:     groupLabel,
+						InputType: "radio",
+						Required:  req,
+						Options:   opts,
+					})
+					return
+				}
+				label := resolveLabel(n, id, labelsByFor, textByID, curLabel)
 				maxChars := 0
 				if mc, mcErr := strconv.Atoi(attr(n, "maxlength")); mcErr == nil && mc > 0 {
 					maxChars = mc
@@ -388,15 +468,15 @@ func ParseHTMLForm(rawHTML string) ([]domain.FormField, string, bool) {
 				return
 			}
 			for c := n.FirstChild; c != nil; c = c.NextSibling {
-				walk(c, curLabel)
+				walk(c, curLabel, curFieldset)
 			}
 			return
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c, parentLabel)
+			walk(c, parentLabel, fieldsetLabel)
 		}
 	}
-	walk(doc, "")
+	walk(doc, "", "")
 	return fields, strings.TrimSpace(visibleBuf.String()), hasCL
 }
 
@@ -427,21 +507,37 @@ func ParseSPAXHRJSON(data []byte) ([]domain.FormField, bool) {
 						req = v
 					}
 					var opts []string
-					if rawVals, ok := x["selectableValues"].([]any); ok {
+					for _, optKey := range []string{"selectableValues", "options", "values", "choices"} {
+						rawVals, ok := x[optKey].([]any)
+						if !ok || len(rawVals) == 0 {
+							continue
+						}
 						for _, rv := range rawVals {
-							if rm, ok := rv.(map[string]any); ok {
-								if l := firstString(rm, "label", "title", "value"); l != "" {
+							switch item := rv.(type) {
+							case string:
+								if strings.TrimSpace(item) != "" {
+									opts = append(opts, strings.TrimSpace(item))
+								}
+							case map[string]any:
+								if l := firstString(item, "label", "title", "name", "value"); l != "" {
 									opts = append(opts, l)
 								}
 							}
+						}
+						if len(opts) > 0 {
+							break
 						}
 					}
 					ll := strings.ToLower(label + " " + name)
 					if strings.Contains(ll, "cover letter") || strings.Contains(ll, "cover_letter") {
 						hasCL = true
 					}
+					fid := name
+					if fid == "" {
+						fid = fmt.Sprintf("xhr_%d", len(fields)+1)
+					}
 					fields = append(fields, domain.FormField{
-						ID:        name,
+						ID:        fid,
 						Name:      name,
 						Label:     label,
 						InputType: normalizeSPAType(fType),
@@ -469,7 +565,7 @@ var reSchemaSpace = regexp.MustCompile(`\s+`)
 func ComputeSchemaHash(fields []domain.FormField) string {
 	var parts []string
 	for _, f := range fields {
-		parts = append(parts, strings.ToLower(f.Name+"|"+f.Label+"|"+f.InputType+"|"+strconv.FormatBool(f.Required)))
+		parts = append(parts, strings.ToLower(f.Name+"|"+f.Label+"|"+f.InputType+"|"+strconv.FormatBool(f.Required)+"|"+strconv.Itoa(len(f.Options))))
 	}
 	joined := reSchemaSpace.ReplaceAllString(strings.Join(parts, ";"), " ")
 	var h uint64 = 14695981039346656037
@@ -478,6 +574,15 @@ func ComputeSchemaHash(fields []domain.FormField) string {
 		h *= 1099511628211
 	}
 	return fmt.Sprintf("%016x", h)
+}
+
+func findLegendText(fieldset *html.Node) string {
+	for c := fieldset.FirstChild; c != nil; c = c.NextSibling {
+		if c.Type == html.ElementNode && c.Data == "legend" {
+			return cleanText(nodeText(c))
+		}
+	}
+	return ""
 }
 
 func resolveLabel(n *html.Node, id string, labelsByFor, textByID map[string]string, parentLabel string) string {

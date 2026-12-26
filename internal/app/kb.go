@@ -240,7 +240,7 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 		mst, mErr := miner.LoadState(ws.StateDir)
 		if mErr == nil && mst.LinksHash != miner.LinksHash(res.Compiled.Identity.Links) {
 			if _, mineErr := s.minePortfolioInternal(ctx, ws.UserSlug, true, true, st, userID); mineErr != nil {
-				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("stage 1.5 auto-mine skipped: %v", mineErr))
+				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("auto-mine skipped: %v", mineErr))
 			}
 		}
 	}

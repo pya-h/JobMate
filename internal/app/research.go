@@ -10,6 +10,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/ai/provider"
+	"github.com/pya-h/JobMate/internal/ai/redact"
+	"github.com/pya-h/JobMate/internal/ai/router"
+	"github.com/pya-h/JobMate/internal/browser/cdp"
+	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/form"
@@ -24,6 +29,7 @@ type ResearchOptions struct {
 	CompanySlug   string
 	AmbiguousElig bool
 	ForceRefresh  bool
+	DisableAI     bool
 	Router        *search.Router
 	Now           func() time.Time
 }
@@ -33,6 +39,7 @@ type FormInspectOptions struct {
 	JobID        string
 	ForceRefresh bool
 	CanaryOnly   bool
+	NoBrowser    bool
 	HTTPClient   *http.Client
 	Browser      form.BrowserCapturer
 	Now          func() time.Time
@@ -97,13 +104,49 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 	if sr == nil {
 		sr = s.buildSearchRouter(cfg)
 	}
-	res, err := osint.Research(ctx, sr, osint.ResearchRequest{
+	req := osint.ResearchRequest{
 		CompanyName:   company,
 		CompanySlug:   slug,
 		ResidenceHint: cfg.Filters.Location.ResidenceCountry,
 		AmbiguousElig: opts.AmbiguousElig,
 		Now:           nowFn,
-	})
+	}
+	if !opts.DisableAI {
+		compiled, kbErr := s.loadOrCompileKB(ctx, ws)
+		if kbErr != nil {
+			s.emitWarning("research", ws.UserSlug, fmt.Sprintf("continuing without compiled kb for redaction: %v", kbErr))
+		}
+		provs, _, _ := s.BuildProviders(cfg)
+		if len(provs) > 0 {
+			rOpts := router.Options{
+				Mode:                   cfg.AI.Mode,
+				PinnedModel:            cfg.AI.PinnedModel,
+				ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
+				AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
+				RedactPIIForCloud:      cfg.Privacy.RedactPIIForCloud,
+				MaxRequestsPerRun:      cfg.Limits.MaxAIRequestsPerRun,
+				DailyCloudTokenBudget:  cfg.Limits.DailyCloudTokenBudget,
+				Redactor:               redact.New(compiled.Identity),
+				UserID:                 userID,
+			}
+			if ais, ok := st.(ports.AIStore); ok && st != nil {
+				rOpts.AIStore = ais
+			}
+			aiRouter := router.New(rOpts, provs...)
+			rp := routerProvider{r: aiRouter, name: "router"}
+			req.Synthesizer = rp
+
+			useCouncil := opts.AmbiguousElig || (cfg.AI.Council.Enabled && cfg.AI.Council.Trigger == domain.CouncilAlways)
+			if useCouncil && len(provs) >= 2 {
+				req.CouncilProposer = selectCouncilProposers(provs, cfg.AI.Council.Proposers)
+				req.CouncilJudge = selectCouncilJudge(provs, cfg.AI.Council.Judge, rp)
+				if len(req.CouncilProposer) >= 2 {
+					req.AmbiguousElig = true
+				}
+			}
+		}
+	}
+	res, err := osint.Research(ctx, sr, req)
 	if err != nil {
 		return osint.ResearchResult{}, fmt.Errorf("research company: %w", err)
 	}
@@ -149,32 +192,26 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 		}
 	}
 
-	cacheKey := slugifyCompany(applyURL)
-	if opts.JobID != "" {
-		cacheKey = slugifyCompany(opts.JobID)
-	}
+	now := nowFn().UTC()
+	cacheKey := formCacheKey(opts.JobID, applyURL)
 	cachePath := filepath.Join(ws.StateDir, "forms", cacheKey+".json")
 
 	if !opts.ForceRefresh {
 		if raw, rErr := os.ReadFile(cachePath); rErr == nil {
 			var cached form.CaptureResult
 			if uErr := json.Unmarshal(raw, &cached); uErr == nil && len(cached.Schema.Fields) > 0 {
-				matches := form.ClassifyAndSuggest(ctx, &cached, form.ClassifyOptions{
-					KB:                compiled,
-					MemoryStore:       st,
-					UserID:            userID,
-					HowDidYouHear:     cfg.Answers.HowDidYouHear,
-					EEOPolicy:         cfg.Answers.EEOPolicy,
-					ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
-				})
-				return FormInspectResult{
-					UserSlug:       ws.UserSlug,
-					CacheHit:       true,
-					Capture:        cached,
-					SmartMatches:   matches,
-					CanaryPassed:   cached.Schema.CountryDropdownHasUsr,
-					FormSchemaHash: cached.FormSchemaHash,
-				}, nil
+				fresh := cached.Schema.CapturedAt.IsZero() || now.Sub(cached.Schema.CapturedAt) < osint.TTLCanaryDefault
+				if fresh {
+					matches := s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &cached, opts.CanaryOnly, "", "")
+					return FormInspectResult{
+						UserSlug:       ws.UserSlug,
+						CacheHit:       true,
+						Capture:        cached,
+						SmartMatches:   matches,
+						CanaryPassed:   cached.Schema.CountryDropdownHasUsr,
+						FormSchemaHash: cached.FormSchemaHash,
+					}, nil
+				}
 			}
 		}
 	}
@@ -189,38 +226,34 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 		return FormInspectResult{}, fmt.Errorf("inspect form: %w", err)
 	}
 
-	var proud []domain.ProudProject
-	var solved []domain.SolvedProblem
-	if ps, ok := st.(ports.PortfolioStore); ok && userID > 0 {
-		if list, lErr := ps.ListProudProjects(ctx, userID); lErr == nil && len(list) > 0 {
-			proud = list
-		}
-		if list, lErr := ps.ListSolvedProblems(ctx, userID); lErr == nil && len(list) > 0 {
-			solved = list
+	// Lazily open plain-CDP browser when Layer-1 returned no fields and no gate blocked capture.
+	if opts.Browser == nil && !opts.NoBrowser && len(capRes.Schema.Fields) == 0 &&
+		capRes.Schema.Capturability == domain.CapturabilityBlockedSPA &&
+		!capRes.HasAntiBotGate && !capRes.HasAuthGate && !capRes.HasEmailCodeGate {
+		if eng, cErr := cdp.Open(ctx, cdp.Options{
+			ChromiumPath: cfg.Browser.ChromiumPath,
+			Headless:     cfg.Browser.Headless,
+			MaxTabs:      cfg.Browser.MaxTabs,
+		}); cErr == nil {
+			defer func() {
+				if closeErr := eng.Close(); closeErr != nil {
+					s.emitWarning("form", ws.UserSlug, fmt.Sprintf("close browser: %v", closeErr))
+				}
+			}()
+			if retryRes, rErr := form.CaptureForm(ctx, applyURL, form.CaptureOptions{
+				JobID:      opts.JobID,
+				HTTPClient: opts.HTTPClient,
+				Browser:    eng,
+				Now:        nowFn,
+			}); rErr == nil {
+				capRes = retryRes
+			}
 		}
 	}
 
-	var matches []form.AnswerMatch
-	if !opts.CanaryOnly {
-		matches = form.ClassifyAndSuggest(ctx, &capRes, form.ClassifyOptions{
-			KB:                compiled,
-			ProudProjects:     proud,
-			SolvedProblems:    solved,
-			MemoryStore:       st,
-			UserID:            userID,
-			HowDidYouHear:     cfg.Answers.HowDidYouHear,
-			EEOPolicy:         cfg.Answers.EEOPolicy,
-			ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
-		})
-	} else {
-		// Canary-only still runs ontology/dropdown check without matching free-text answers.
-		form.ClassifyAndSuggest(ctx, &capRes, form.ClassifyOptions{
-			KB:                domain.CompiledKB{Identity: compiled.Identity},
-			ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
-		})
-	}
+	matches := s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, opts.CanaryOnly, "", "")
 
-	// Persist capture cache for Stage 6 reuse.
+	// Persist capture cache for reuse across apply and triage.
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err == nil {
 		if raw, mErr := json.MarshalIndent(capRes, "", "  "); mErr == nil {
 			if wErr := atomicWriteFile(cachePath, raw, 0o600); wErr != nil {
@@ -350,6 +383,14 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		cleanup()
 		return fmt.Errorf("chmod temp file: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			cleanup()
+			return fmt.Errorf("sync temp file: %w", err)
+		}
+		cleanup()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
 		return fmt.Errorf("close temp file: %w", err)
@@ -359,6 +400,147 @@ func atomicWriteFile(path string, data []byte, perm os.FileMode) error {
 		return fmt.Errorf("rename temp file: %w", err)
 	}
 	return nil
+}
+
+func (s *Service) classifyCapturedForm(
+	ctx context.Context,
+	st ports.Store,
+	userID int64,
+	compiled domain.CompiledKB,
+	cfg config.Config,
+	capRes *form.CaptureResult,
+	canaryOnly bool,
+	resumePDF string,
+	coverPDF string,
+) []form.AnswerMatch {
+	if canaryOnly {
+		form.ClassifyAndSuggest(ctx, capRes, form.ClassifyOptions{
+			KB:                domain.CompiledKB{Identity: compiled.Identity},
+			ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
+		})
+		return nil
+	}
+	var proud []domain.ProudProject
+	var solved []domain.SolvedProblem
+	if ps, ok := st.(ports.PortfolioStore); ok && userID > 0 {
+		if list, lErr := ps.ListProudProjects(ctx, userID); lErr == nil && len(list) > 0 {
+			proud = list
+		}
+		if list, lErr := ps.ListSolvedProblems(ctx, userID); lErr == nil && len(list) > 0 {
+			solved = list
+		}
+	}
+	return form.ClassifyAndSuggest(ctx, capRes, form.ClassifyOptions{
+		KB:                compiled,
+		ProudProjects:     proud,
+		SolvedProblems:    solved,
+		MemoryStore:       st,
+		UserID:            userID,
+		SalarySuggestion:  formatSalarySuggestion(cfg.Compensation),
+		HowDidYouHear:     cfg.Answers.HowDidYouHear,
+		EEOPolicy:         cfg.Answers.EEOPolicy,
+		ResumePDFPath:     resumePDF,
+		CoverLetterPath:   coverPDF,
+		ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
+	})
+}
+
+func formatSalarySuggestion(c config.CompensationConfig) string {
+	if c.TargetAsk <= 0 {
+		return ""
+	}
+	cur := strings.TrimSpace(c.Currency)
+	if cur == "" {
+		cur = "USD"
+	}
+	period := strings.TrimSpace(c.Period)
+	if period == "" {
+		period = "annual"
+	}
+	if c.MinFloor > 0 && c.MinFloor < c.TargetAsk {
+		return fmt.Sprintf("%.0f-%.0f %s (%s)", c.MinFloor, c.TargetAsk, cur, period)
+	}
+	return fmt.Sprintf("%.0f %s (%s)", c.TargetAsk, cur, period)
+}
+
+func formCacheKey(jobID, applyURL string) string {
+	if strings.TrimSpace(jobID) != "" {
+		return slugifyCompany(jobID)
+	}
+	slug := slugifyCompany(applyURL)
+	if len(slug) > 40 {
+		slug = slug[:40]
+	}
+	sum := compute.HashBLAKE3Hex([]byte(strings.TrimSpace(applyURL)))
+	return slug + "-" + sum[:12]
+}
+
+type routerProvider struct {
+	r    *router.Router
+	name string
+}
+
+func (p routerProvider) Name() string           { return p.name }
+func (p routerProvider) IsLocal() bool          { return false }
+func (p routerProvider) TrainsOnFreeTier() bool { return false }
+func (p routerProvider) CostTier() string       { return "routed" }
+func (p routerProvider) ListModels(_ context.Context) ([]provider.ModelInfo, error) {
+	return nil, nil
+}
+func (p routerProvider) HealthCheck(_ context.Context) provider.HealthStatus {
+	return provider.HealthStatus{Provider: p.name, OK: p.r != nil}
+}
+func (p routerProvider) Generate(ctx context.Context, req provider.GenerateRequest) (provider.GenerateResponse, error) {
+	resp, err := p.r.Generate(ctx, req)
+	if err != nil {
+		return provider.GenerateResponse{}, fmt.Errorf("routed generate: %w", err)
+	}
+	return resp, nil
+}
+
+func selectCouncilProposers(provs []provider.Provider, specs []string) []provider.Provider {
+	var picked []provider.Provider
+	seen := make(map[string]struct{})
+	for _, spec := range specs {
+		pname, _ := router.ParseProviderModel(spec)
+		if pname == "" {
+			pname = strings.TrimSpace(spec)
+		}
+		for _, p := range provs {
+			if strings.EqualFold(p.Name(), pname) {
+				if _, dup := seen[p.Name()]; !dup {
+					seen[p.Name()] = struct{}{}
+					picked = append(picked, p)
+				}
+			}
+		}
+	}
+	if len(picked) >= 2 {
+		return picked
+	}
+	for _, p := range provs {
+		if _, dup := seen[p.Name()]; dup {
+			continue
+		}
+		seen[p.Name()] = struct{}{}
+		picked = append(picked, p)
+		if len(picked) >= 2 {
+			break
+		}
+	}
+	return picked
+}
+
+func selectCouncilJudge(provs []provider.Provider, spec string, fallback provider.Provider) provider.Provider {
+	pname, _ := router.ParseProviderModel(spec)
+	if pname != "" {
+		for _, p := range provs {
+			if strings.EqualFold(p.Name(), pname) {
+				return p
+			}
+		}
+	}
+	return fallback
 }
 
 func slugifyCompany(s string) string {

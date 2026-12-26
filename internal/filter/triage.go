@@ -10,9 +10,11 @@ import (
 )
 
 // TriageConfig holds user location, language, track, and cached-fact inputs
-// for zero-token Stage-4 tri-state eligibility evaluation.
+// for zero-token deterministic tri-state eligibility evaluation.
 type TriageConfig struct {
 	ResidenceCountry            string
+	CitizenshipCountries        []string
+	RequiresEOROrContractor     bool
 	PrimaryTitles               []string
 	PlanBTitles                 []string
 	ExcludedTerms               []string
@@ -50,7 +52,7 @@ type TriageResult struct {
 	ExtractedSkills     []string
 }
 
-// EvaluateTriage runs deterministic Stage-4 filtering and tri-state
+// EvaluateTriage runs deterministic filtering and tri-state
 // geopolitical eligibility triage strictly from cached facts and lexicons.
 func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap *RDAPChecker) TriageResult {
 	job := in.Job
@@ -104,9 +106,12 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 		}
 	}
 
-	// 5. Lexicon checks: hard disqualifiers, positive remote/EOR, geo/assessment.
+	// 5. Lexicon checks: hard disqualifiers (user-independent), positive remote/EOR, geo/assessment.
 	disqHits := lex.MatchSignals(fullText, compute.LexiconDisqualifier)
 	for _, h := range disqHits {
+		if disqualifierExemptForUser(h.Term, cfg) {
+			continue
+		}
 		res.HardFilterPassed = false
 		res.Disqualifiers = appendUnique(res.Disqualifiers, "disqualifier:"+h.Term)
 	}
@@ -145,11 +150,20 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 		res.EligibilityStatus = domain.EligibilityIneligible
 		res.EligibilityNotes = append(res.EligibilityNotes, "failed deterministic hard filter(s)")
 
-	case in.CachedBrief != nil && in.CachedBrief.HiringModelEvidence == domain.HiringModelEntityOnly && strings.EqualFold(in.CachedBrief.USEUNexusRisk, "high"):
+	case in.CachedBrief != nil && (strings.EqualFold(in.CachedBrief.USEUNexusRisk, "high") || strings.EqualFold(in.CachedBrief.USEUNexusRisk, "ineligible")):
 		res.HardFilterPassed = false
 		res.EligibilityStatus = domain.EligibilityIneligible
-		res.Disqualifiers = appendUnique(res.Disqualifiers, "cached_brief_entity_only_high_nexus")
-		res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief confirmed entity-only hiring with high jurisdiction risk")
+		if in.CachedBrief.HiringModelEvidence == domain.HiringModelEntityOnly {
+			res.Disqualifiers = appendUnique(res.Disqualifiers, "cached_brief_entity_only_high_nexus")
+			res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief confirmed entity-only hiring with high jurisdiction risk")
+		} else {
+			res.Disqualifiers = appendUnique(res.Disqualifiers, "cached_brief_high_jurisdiction_risk")
+			res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief confirmed high jurisdiction/sanctions risk")
+		}
+
+	case in.CachedBrief != nil && strings.EqualFold(in.CachedBrief.USEUNexusRisk, "review_required") && cfg.DeepCountryRestrictionCheck:
+		res.EligibilityStatus = domain.EligibilityNeedsDeepResearch
+		res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief flags jurisdiction review required")
 
 	case in.CachedBrief != nil && (in.CachedBrief.HiringModelEvidence == domain.HiringModelEOR || in.CachedBrief.HiringModelEvidence == domain.HiringModelB2BContractor) && !hasGeoCaution:
 		res.EligibilityStatus = domain.EligibilityEligible
@@ -167,9 +181,9 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 	case hasGeoCaution || isAmbiguousLocation(job.LocationRaw, lowerFull) || cfg.DeepCountryRestrictionCheck:
 		res.EligibilityStatus = domain.EligibilityNeedsDeepResearch
 		if hasGeoCaution {
-			res.EligibilityNotes = append(res.EligibilityNotes, "sanctions/export-control cue requires Stage 5 OSINT")
+			res.EligibilityNotes = append(res.EligibilityNotes, "sanctions/export-control cue requires deep OSINT research")
 		} else {
-			res.EligibilityNotes = append(res.EligibilityNotes, "location/contractor eligibility requires Stage 5 verification")
+			res.EligibilityNotes = append(res.EligibilityNotes, "location/contractor eligibility requires deep eligibility verification")
 		}
 
 	default:
@@ -242,6 +256,53 @@ func appendUnique(dst []string, val string) []string {
 		}
 	}
 	return append(dst, val)
+}
+
+var euCountries = map[string]struct{}{
+	"austria": {}, "belgium": {}, "bulgaria": {}, "croatia": {}, "cyprus": {}, "czechia": {},
+	"czech republic": {}, "denmark": {}, "estonia": {}, "finland": {}, "france": {}, "germany": {},
+	"greece": {}, "hungary": {}, "ireland": {}, "italy": {}, "latvia": {}, "lithuania": {},
+	"luxembourg": {}, "malta": {}, "netherlands": {}, "poland": {}, "portugal": {}, "romania": {},
+	"slovakia": {}, "slovenia": {}, "spain": {}, "sweden": {}, "eu": {}, "european union": {},
+}
+
+func isUSCountry(s string) bool {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "us", "usa", "u.s.", "u.s.a.", "united states", "united states of america":
+		return true
+	default:
+		return false
+	}
+}
+
+func disqualifierExemptForUser(term string, cfg TriageConfig) bool {
+	switch term {
+	case "us_citizens_only":
+		for _, c := range cfg.CitizenshipCountries {
+			if isUSCountry(c) {
+				return true
+			}
+		}
+	case "must_reside_us":
+		if isUSCountry(cfg.ResidenceCountry) {
+			return true
+		}
+	case "eu_citizens_only":
+		for _, c := range cfg.CitizenshipCountries {
+			if _, ok := euCountries[strings.ToLower(strings.TrimSpace(c))]; ok {
+				return true
+			}
+		}
+	case "onsite_required":
+		if containsFold(cfg.AllowedWorkModes, "onsite") {
+			return true
+		}
+	case "no_contractors":
+		if !cfg.RequiresEOROrContractor && strings.TrimSpace(cfg.ResidenceCountry) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 func uniqueSlice(in []string) []string {

@@ -187,7 +187,7 @@ func (s *Service) AddFact(ctx context.Context, userSlug, text string, confirmed 
 	return sum, err
 }
 
-// MinePortfolio runs Stage 1.5 miners for proud projects and/or commit-history
+// MinePortfolio runs miners for proud projects and/or commit-history
 // solved problems, persisting grounded [AUTO-MINED — REVIEW] entries to both
 // Markdown and Postgres incrementally.
 func (s *Service) MinePortfolio(ctx context.Context, userSlug string, mineProjects, mineProblems bool) (MineSummary, error) {
@@ -298,7 +298,7 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 	}
 
 	if sum.ProjectsAdded > 0 || sum.ProblemsAdded > 0 {
-		// Recompile without re-triggering Stage 1.5 recursion.
+		// Recompile without re-triggering recursive auto-mining.
 		if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, st, userID); err != nil {
 			return sum, err
 		}

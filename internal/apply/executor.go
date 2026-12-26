@@ -35,14 +35,20 @@ type PrefillField struct {
 
 // HandoffPayload is written to handoff.json on every non-submitted outcome.
 type HandoffPayload struct {
-	Slug          string             `json:"slug"`
-	ApplyURL      string             `json:"apply_url"`
-	CompanyURL    string             `json:"company_url,omitempty"`
-	Status        string             `json:"status"`
-	Blocker       domain.BlockerCode `json:"blocker"`
-	BlockerDetail string             `json:"blocker_detail"`
-	Files         HandoffFiles       `json:"files"`
-	PrefillFields []PrefillField     `json:"prefill_fields,omitempty"`
+	Slug           string             `json:"slug"`
+	JobID          string             `json:"job_id,omitempty"`
+	Title          string             `json:"title,omitempty"`
+	Company        string             `json:"company,omitempty"`
+	ApplyURL       string             `json:"apply_url"`
+	CompanyURL     string             `json:"company_url,omitempty"`
+	Status         string             `json:"status"`
+	Blocker        domain.BlockerCode `json:"blocker"`
+	BlockerDetail  string             `json:"blocker_detail"`
+	ATSScore       int                `json:"ats_score,omitempty"`
+	QAPassed       *bool              `json:"qa_passed,omitempty"`
+	RequiredSkills []string           `json:"required_skills,omitempty"`
+	Files          HandoffFiles       `json:"files"`
+	PrefillFields  []PrefillField     `json:"prefill_fields,omitempty"`
 }
 
 // Policy configures execution guards.
@@ -57,21 +63,25 @@ type Policy struct {
 
 // Request bundles inputs for a single transactional apply attempt.
 type Request struct {
-	Workspace     workspace.Paths
-	Slug          string
-	JobID         string
-	Company       string
-	CompanyURL    string
-	ApplyURL      string
-	Capture       form.CaptureResult
-	Policy        Policy
-	QAClean       bool
-	QADetail      string
-	UserApproved  bool
-	Submitter     cdp.FormSubmitter
-	ResumePDFPath string
-	CoverPDFPath  string
-	Now           func() time.Time
+	Workspace      workspace.Paths
+	Slug           string
+	JobID          string
+	Title          string
+	Company        string
+	CompanyURL     string
+	ApplyURL       string
+	Capture        form.CaptureResult
+	Policy         Policy
+	QAClean        bool
+	QADetail       string
+	ATSScore       int
+	RequiredSkills []string
+	UserApproved   bool
+	UserDeclined   bool
+	Submitter      cdp.FormSubmitter
+	ResumePDFPath  string
+	CoverPDFPath   string
+	Now            func() time.Time
 }
 
 // Outcome records the final state after executing policy and optional submit.
@@ -132,6 +142,9 @@ func CheckPreconditions(req Request, now time.Time) (domain.BlockerCode, string,
 			if f.InputType == "file" && f.MappedKBKey == "resume_file" && req.ResumePDFPath != "" {
 				continue
 			}
+			if f.InputType == "file" && f.MappedKBKey == "cover_letter_file" && req.CoverPDFPath != "" {
+				continue
+			}
 			return domain.BlockerMissingRequiredFact, fmt.Sprintf("missing required answer for %q", f.Label), false
 		}
 	}
@@ -140,6 +153,9 @@ func CheckPreconditions(req Request, now time.Time) (domain.BlockerCode, string,
 	case "", domain.ApplyModePrepareOnly:
 		return domain.BlockerPrepareOnly, "apply_mode is prepare_only", false
 	case domain.ApplyModeConfirmEach:
+		if req.UserDeclined {
+			return domain.BlockerUserDeclined, "user declined submission", false
+		}
 		if !req.UserApproved {
 			return domain.BlockerNone, "awaiting explicit user approval", true
 		}
@@ -169,9 +185,9 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 	}
 
 	blocker, detail, awaitApproval := CheckPreconditions(req, now)
-	prefill := buildPrefillFields(req.Capture.Schema.Fields, req.ResumePDFPath)
+	prefill := buildPrefillFields(req.Capture.Schema.Fields, req.ResumePDFPath, req.CoverPDFPath)
 	if awaitApproval {
-		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(req, domain.BlockerNone, detail, prefill))
+		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "AWAITING_APPROVAL", domain.BlockerNone, detail, prefill))
 		if hErr != nil {
 			return Outcome{}, hErr
 		}
@@ -186,7 +202,7 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 		}, nil
 	}
 	if blocker != domain.BlockerNone {
-		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(req, blocker, detail, prefill))
+		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "MANUAL_HANDOFF", blocker, detail, prefill))
 		if hErr != nil {
 			return Outcome{}, hErr
 		}
@@ -202,7 +218,7 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 	}
 
 	if req.Submitter == nil {
-		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(req, domain.BlockerSPA, "no browser submitter available", prefill))
+		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "MANUAL_HANDOFF", domain.BlockerSPA, "no browser submitter available", prefill))
 		if hErr != nil {
 			return Outcome{}, hErr
 		}
@@ -220,7 +236,7 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 	submitFields := buildSubmitFields(req.Capture.Schema.Fields, req.ResumePDFPath, req.CoverPDFPath)
 	subRes, subErr := req.Submitter.SubmitForm(ctx, req.ApplyURL, submitFields)
 	if subErr != nil {
-		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(req, domain.BlockerSPA, subErr.Error(), prefill))
+		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "MANUAL_HANDOFF", domain.BlockerSPA, subErr.Error(), prefill))
 		if hErr != nil {
 			return Outcome{}, hErr
 		}
@@ -244,7 +260,7 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 	}
 
 	if subRes.EmailCodeRequired {
-		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(req, domain.BlockerEmailVerification, subRes.ConfirmationMessage, prefill))
+		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "MANUAL_HANDOFF", domain.BlockerEmailVerification, subRes.ConfirmationMessage, prefill))
 		if hErr != nil {
 			return Outcome{}, hErr
 		}
@@ -265,7 +281,7 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 		if reason == "" {
 			reason = "submission was not confirmed"
 		}
-		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(req, domain.BlockerSPA, reason, prefill))
+		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "MANUAL_HANDOFF", domain.BlockerSPA, reason, prefill))
 		if hErr != nil {
 			return Outcome{}, hErr
 		}
@@ -334,6 +350,14 @@ func WriteHandoff(bundleDir string, payload HandoffPayload) (string, error) {
 		cleanup()
 		return "", fmt.Errorf("write temp handoff: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			cleanup()
+			return "", fmt.Errorf("sync temp handoff: %w", err)
+		}
+		cleanup()
+		return "", fmt.Errorf("sync temp handoff: %w", err)
+	}
 	if err := tmp.Close(); err != nil {
 		cleanup()
 		return "", fmt.Errorf("close temp handoff: %w", err)
@@ -371,13 +395,25 @@ func TransitionFolder(ws workspace.Paths, slug, targetRoot string) (string, erro
 	if filepath.Clean(src) == filepath.Clean(dst) {
 		return dst, nil
 	}
+	if info, sErr := os.Stat(dst); sErr == nil && info.IsDir() {
+		entries, rErr := os.ReadDir(dst)
+		if rErr == nil && len(entries) > 0 {
+			return "", domain.NewError(domain.ErrKindConflict, "apply.TransitionFolder", fmt.Sprintf("destination bundle %q already exists and is non-empty", dst), domain.ErrConflict)
+		}
+	}
 	if err := os.Rename(src, dst); err != nil {
 		return "", fmt.Errorf("atomic move %s -> %s: %w", src, dst, err)
 	}
 	return dst, nil
 }
 
-func makeHandoff(req Request, blocker domain.BlockerCode, detail string, prefill []PrefillField) HandoffPayload {
+func makeHandoff(bundleDir string, req Request, status string, blocker domain.BlockerCode, detail string, prefill []PrefillField) HandoffPayload {
+	var existing HandoffPayload
+	if raw, err := os.ReadFile(filepath.Join(bundleDir, "handoff.json")); err == nil {
+		if uErr := json.Unmarshal(raw, &existing); uErr != nil {
+			existing = HandoffPayload{}
+		}
+	}
 	var cl *string
 	if req.CoverPDFPath != "" {
 		name := filepath.Base(req.CoverPDFPath)
@@ -387,13 +423,19 @@ func makeHandoff(req Request, blocker domain.BlockerCode, detail string, prefill
 	if req.ResumePDFPath != "" {
 		resumeName = filepath.Base(req.ResumePDFPath)
 	}
-	return HandoffPayload{
-		Slug:          req.Slug,
-		ApplyURL:      req.ApplyURL,
-		CompanyURL:    req.CompanyURL,
-		Status:        "MANUAL_HANDOFF",
-		Blocker:       blocker,
-		BlockerDetail: detail,
+	hp := HandoffPayload{
+		Slug:           req.Slug,
+		JobID:          firstNonEmpty(req.JobID, existing.JobID),
+		Title:          firstNonEmpty(req.Title, existing.Title),
+		Company:        firstNonEmpty(req.Company, existing.Company),
+		ApplyURL:       firstNonEmpty(req.ApplyURL, existing.ApplyURL),
+		CompanyURL:     firstNonEmpty(req.CompanyURL, existing.CompanyURL),
+		Status:         status,
+		Blocker:        blocker,
+		BlockerDetail:  detail,
+		ATSScore:       req.ATSScore,
+		QAPassed:       existing.QAPassed,
+		RequiredSkills: req.RequiredSkills,
 		Files: HandoffFiles{
 			ResumePDF:      resumeName,
 			CoverLetterPDF: cl,
@@ -402,27 +444,67 @@ func makeHandoff(req Request, blocker domain.BlockerCode, detail string, prefill
 		},
 		PrefillFields: prefill,
 	}
+	if hp.ATSScore == 0 {
+		hp.ATSScore = existing.ATSScore
+	}
+	if len(hp.RequiredSkills) == 0 {
+		hp.RequiredSkills = existing.RequiredSkills
+	}
+	qa := req.QAClean
+	hp.QAPassed = &qa
+	return hp
 }
 
-func buildPrefillFields(fields []domain.FormField, resumePath string) []PrefillField {
+func firstNonEmpty(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return a
+	}
+	return b
+}
+
+func safeFieldSelector(f domain.FormField) string {
+	if f.ID != "" && !strings.HasPrefix(f.ID, "f_") && !strings.HasPrefix(f.ID, "gh_") {
+		if isSimpleCSSID(f.ID) {
+			return "#" + f.ID
+		}
+		return fmt.Sprintf(`[id="%s"]`, strings.ReplaceAll(f.ID, `"`, `\"`))
+	}
+	if f.Name != "" {
+		return fmt.Sprintf(`[name="%s"]`, strings.ReplaceAll(f.Name, `"`, `\"`))
+	}
+	return ""
+}
+
+func isSimpleCSSID(id string) bool {
+	for i := 0; i < len(id); i++ {
+		c := id[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+		if !ok {
+			return false
+		}
+	}
+	return len(id) > 0
+}
+
+func buildPrefillFields(fields []domain.FormField, resumePath, coverPath string) []PrefillField {
 	out := make([]PrefillField, 0, len(fields))
 	for _, f := range fields {
+		if f.Classification == domain.FieldConsentGate && (f.MappedKBKey == "own_words_attestation" || f.RequiresUserRewrite) {
+			continue
+		}
 		val := f.SuggestedValue
-		if f.InputType == "file" && f.MappedKBKey == "resume_file" && resumePath != "" {
-			val = resumePath
+		if f.InputType == "file" {
+			if f.MappedKBKey == "cover_letter_file" && coverPath != "" {
+				val = coverPath
+			} else if f.MappedKBKey == "resume_file" && resumePath != "" {
+				val = resumePath
+			}
 		}
 		if val == "" {
 			continue
 		}
-		sel := ""
-		switch {
-		case f.ID != "" && !strings.HasPrefix(f.ID, "f_") && !strings.HasPrefix(f.ID, "gh_"):
-			sel = "#" + f.ID
-		case f.Name != "":
-			sel = fmt.Sprintf(`[name="%s"]`, f.Name)
-		}
 		out = append(out, PrefillField{
-			Selector: sel,
+			Selector: safeFieldSelector(f),
 			Label:    f.Label,
 			Value:    val,
 		})
@@ -434,6 +516,9 @@ func buildSubmitFields(fields []domain.FormField, resumePath, coverPath string) 
 	out := make([]cdp.SubmitField, 0, len(fields))
 	for _, f := range fields {
 		val := f.SuggestedValue
+		if f.Classification == domain.FieldConsentGate && (f.MappedKBKey == "own_words_attestation" || f.RequiresUserRewrite) {
+			val = "false"
+		}
 		if f.InputType == "file" {
 			if f.MappedKBKey == "cover_letter_file" && coverPath != "" {
 				val = coverPath
@@ -441,15 +526,8 @@ func buildSubmitFields(fields []domain.FormField, resumePath, coverPath string) 
 				val = resumePath
 			}
 		}
-		sel := ""
-		switch {
-		case f.ID != "" && !strings.HasPrefix(f.ID, "f_") && !strings.HasPrefix(f.ID, "gh_"):
-			sel = "#" + f.ID
-		case f.Name != "":
-			sel = fmt.Sprintf(`[name="%s"]`, f.Name)
-		}
 		out = append(out, cdp.SubmitField{
-			Selector:  sel,
+			Selector:  safeFieldSelector(f),
 			Name:      f.Name,
 			Label:     f.Label,
 			InputType: f.InputType,

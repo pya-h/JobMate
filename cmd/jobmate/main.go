@@ -25,10 +25,10 @@ func main() {
 			return store.OpenPostgres(ctx, databaseURL, maxConns)
 		},
 		Seams: app.ComputeSeams{
-			HTMLCleaner:    compute.StubHTMLCleaner{},
-			LexiconMatcher: compute.StubLexiconMatcher{},
-			Deduplicator:   compute.StubDeduplicator{},
-			Ranker:         compute.StubRanker{},
+			HTMLCleaner:    compute.NewHTMLCleaner(),
+			LexiconMatcher: compute.DefaultLexiconBundle(),
+			Deduplicator:   compute.NewDeduplicator(),
+			Ranker:         compute.NewRanker(compute.NewSkillDAG()),
 			KBChunkParser:  compute.NewKBChunkParser(),
 		},
 	})

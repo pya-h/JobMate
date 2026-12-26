@@ -807,19 +807,13 @@ func (s *Service) persistSources(ctx context.Context, ws workspace.Paths, st por
 }
 
 func (s *Service) resolveSearchProvider(cfg config.Config) discoverweb.SearchProvider {
-	if cfg.Search.SearXNGURL != "" {
-		return discoverweb.SearXNGClient{BaseURL: cfg.Search.SearXNGURL}
+	if strings.TrimSpace(cfg.Search.SearXNGURL) == "" &&
+		strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv)) == "" &&
+		strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv)) == "" &&
+		strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv)) == "" {
+		return nil
 	}
-	if key := strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv)); key != "" {
-		return discoverweb.SerperClient{APIKey: key}
-	}
-	if key := strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv)); key != "" {
-		return discoverweb.TavilyClient{APIKey: key}
-	}
-	if key := strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv)); key != "" {
-		return discoverweb.BraveClient{APIKey: key}
-	}
-	return nil
+	return s.buildSearchRouter(cfg)
 }
 
 func (s *Service) webRefreshDue(ws workspace.Paths, now time.Time, interval time.Duration) bool {
