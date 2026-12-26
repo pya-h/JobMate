@@ -19,7 +19,7 @@ linters:
     exhaustive:
       check:
         - switch
-        - map
+        - mapliteral
       default-signifies-exhaustive: false
     errcheck:
       check-type-assertions: true

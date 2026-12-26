@@ -106,7 +106,7 @@ func loadMigrations() ([]migration, error) {
 	return out, nil
 }
 
-func (s *PostgresStore) Migrate(ctx context.Context) (int, error) {
+func (s *PostgresStore) Migrate(ctx context.Context) (ver int, retErr error) {
 	migs, err := loadMigrations()
 	if err != nil {
 		return 0, err
@@ -116,7 +116,9 @@ func (s *PostgresStore) Migrate(ctx context.Context) (int, error) {
 		return 0, domain.NewError(domain.ErrKindTransport, "store.Migrate", "begin transaction", err)
 	}
 	defer func() {
-		_ = tx.Rollback(ctx)
+		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) && retErr == nil {
+			retErr = domain.NewError(domain.ErrKindTransport, "store.Migrate", "rollback transaction", rbErr)
+		}
 	}()
 
 	// Advisory lock prevents concurrent CLI and server startups from racing migrations.

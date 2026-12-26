@@ -122,7 +122,7 @@ func (s *Service) GetCommandCatalog() CommandCatalog {
 func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResult, error) {
 	ws, err := workspace.Resolve(s.workspacesRoot, userSlug)
 	if err != nil {
-		return InitResult{}, err
+		return InitResult{}, fmt.Errorf("init resolve workspace: %w", err)
 	}
 	if err := ws.EnsureDirs(); err != nil {
 		return InitResult{}, fmt.Errorf("ensure workspace dirs: %w", err)
@@ -144,7 +144,7 @@ func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResul
 	} else {
 		loaded, err := config.Load(ws.ConfigFile)
 		if err != nil {
-			return InitResult{}, err
+			return InitResult{}, fmt.Errorf("init load config: %w", err)
 		}
 		cfg = loaded
 	}
@@ -171,12 +171,12 @@ func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResul
 		if err != nil {
 			res.DBState = string(DBHealthUnreachable)
 			res.DBMessage = err.Error()
-			return res, err
+			return res, fmt.Errorf("init migrate database: %w", err)
 		}
 		if _, err := st.EnsureUser(ctx, ws.UserSlug); err != nil {
 			res.DBState = string(DBHealthUnreachable)
 			res.DBMessage = err.Error()
-			return res, err
+			return res, fmt.Errorf("init register user: %w", err)
 		}
 		res.DBMigrated = true
 		res.SchemaVersion = ver
@@ -197,11 +197,11 @@ func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResul
 func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult, error) {
 	ws, err := workspace.Resolve(s.workspacesRoot, userSlug)
 	if err != nil {
-		return StatusResult{}, err
+		return StatusResult{}, fmt.Errorf("status resolve workspace: %w", err)
 	}
 	exists, err := ws.Exists()
 	if err != nil {
-		return StatusResult{}, err
+		return StatusResult{}, fmt.Errorf("status check workspace: %w", err)
 	}
 	res := StatusResult{
 		UserSlug:        ws.UserSlug,
@@ -268,7 +268,7 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 func (s *Service) openStoreIfAvailable(ctx context.Context, cfg config.Config) (ports.Store, bool, DBHealthState, error) {
 	if s.store != nil {
 		if err := s.store.Ping(ctx); err != nil {
-			return nil, false, DBHealthUnreachable, err
+			return nil, false, DBHealthUnreachable, fmt.Errorf("ping configured store: %w", err)
 		}
 		return s.store, false, DBHealthOK, nil
 	}

@@ -4,10 +4,13 @@ set -euo pipefail
 GO_BIN="${GO:-go}"
 if ! command -v "$GO_BIN" >/dev/null 2>&1 && [[ -x /usr/local/go/bin/go ]]; then
   GO_BIN="/usr/local/go/bin/go"
+else
+  GO_BIN="$(command -v "$GO_BIN")"
 fi
+GOFMT_BIN="$(dirname "$GO_BIN")/gofmt"
 
 echo "==> gofmt check"
-unformatted="$("$(dirname "$GO_BIN")/gofmt" -l .)"
+unformatted="$("$GOFMT_BIN" -l .)"
 if [[ -n "$unformatted" ]]; then
   echo "unformatted Go files:"
   echo "$unformatted"

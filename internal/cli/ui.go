@@ -16,8 +16,11 @@ var (
 	styleDim   = lipgloss.NewStyle().Foreground(lipgloss.Color("8"))
 )
 
-func renderStatusLine(w io.Writer, label, value string, badge lipgloss.Style) {
-	_, _ = fmt.Fprintf(w, "  %-18s %s\n", label+":", badge.Render(value))
+func renderStatusLine(w io.Writer, label, value string, badge lipgloss.Style) error {
+	if _, err := fmt.Fprintf(w, "  %-18s %s\n", label+":", badge.Render(value)); err != nil {
+		return fmt.Errorf("write status line: %w", err)
+	}
+	return nil
 }
 
 // ConfirmInline runs a lightweight single-question confirmation without a full-screen TUI.

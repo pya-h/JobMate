@@ -147,7 +147,7 @@ func Confine(baseDir, relPath string) (string, error) {
 
 func evalExistingPrefix(path string) (string, error) {
 	curr := path
-	var suffix []string
+	suffix := make([]string, 0)
 	for {
 		resolved, err := filepath.EvalSymlinks(curr)
 		if err == nil {
@@ -158,7 +158,7 @@ func evalExistingPrefix(path string) (string, error) {
 		}
 		parent := filepath.Dir(curr)
 		if parent == curr {
-			return "", err
+			return "", fmt.Errorf("eval symlinks for %s: %w", path, err)
 		}
 		suffix = append(suffix, filepath.Base(curr))
 		curr = parent

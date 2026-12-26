@@ -91,26 +91,43 @@ func newInitCmd(r *Runner) *cobra.Command {
 				if encErr := writeJSON(r.Out, res); encErr != nil {
 					return encErr
 				}
-				return err
+				if err != nil {
+					return fmt.Errorf("init command: %w", err)
+				}
+				return nil
 			}
 			if err != nil {
+				return fmt.Errorf("init command: %w", err)
+			}
+			if _, err := fmt.Fprintln(r.Out, styleTitle.Render("JobMate Workspace Initialized")); err != nil {
+				return fmt.Errorf("write init header: %w", err)
+			}
+			if err := renderStatusLine(r.Out, "User", res.UserSlug, styleOK); err != nil {
 				return err
 			}
-			_, _ = fmt.Fprintln(r.Out, styleTitle.Render("JobMate Workspace Initialized"))
-			renderStatusLine(r.Out, "User", res.UserSlug, styleOK)
-			renderStatusLine(r.Out, "Workspace", res.WorkspaceDir, styleDim)
+			if err := renderStatusLine(r.Out, "Workspace", res.WorkspaceDir, styleDim); err != nil {
+				return err
+			}
 			cfgStatus := "existing"
 			if res.ConfigCreated {
 				cfgStatus = "created starter config.toml"
 			}
-			renderStatusLine(r.Out, "Config", fmt.Sprintf("%s (%s)", res.ConfigFile, cfgStatus), styleDim)
+			if err := renderStatusLine(r.Out, "Config", fmt.Sprintf("%s (%s)", res.ConfigFile, cfgStatus), styleDim); err != nil {
+				return err
+			}
 			switch app.DBHealthState(res.DBState) {
 			case app.DBHealthOK:
-				renderStatusLine(r.Out, "Database", fmt.Sprintf("migrated (schema v%d)", res.SchemaVersion), styleOK)
+				if err := renderStatusLine(r.Out, "Database", fmt.Sprintf("migrated (schema v%d)", res.SchemaVersion), styleOK); err != nil {
+					return err
+				}
 			case app.DBHealthUnconfigured:
-				renderStatusLine(r.Out, "Database", "unconfigured (set JOBMATE_DATABASE_URL to run migrations)", styleWarn)
+				if err := renderStatusLine(r.Out, "Database", "unconfigured (set JOBMATE_DATABASE_URL to run migrations)", styleWarn); err != nil {
+					return err
+				}
 			case app.DBHealthUnreachable, app.DBHealthNeedsMigration:
-				renderStatusLine(r.Out, "Database", fmt.Sprintf("%s: %s", res.DBState, res.DBMessage), styleErr)
+				if err := renderStatusLine(r.Out, "Database", fmt.Sprintf("%s: %s", res.DBState, res.DBMessage), styleErr); err != nil {
+					return err
+				}
 			}
 			return nil
 		},
@@ -128,7 +145,7 @@ func newStatusCmd(r *Runner) *cobra.Command {
 			svc := r.serviceForFlags()
 			res, err := svc.GetStatus(ctx, r.Flags.UserSlug)
 			if err != nil {
-				return err
+				return fmt.Errorf("status command: %w", err)
 			}
 			if r.Flags.JSON {
 				if encErr := writeJSON(r.Out, res); encErr != nil {
@@ -140,20 +157,32 @@ func newStatusCmd(r *Runner) *cobra.Command {
 				return nil
 			}
 
-			_, _ = fmt.Fprintln(r.Out, styleTitle.Render("JobMate Status"))
-			renderStatusLine(r.Out, "User", res.UserSlug, styleDim)
+			if _, err := fmt.Fprintln(r.Out, styleTitle.Render("JobMate Status")); err != nil {
+				return fmt.Errorf("write status header: %w", err)
+			}
+			if err := renderStatusLine(r.Out, "User", res.UserSlug, styleDim); err != nil {
+				return err
+			}
 			if !res.WorkspaceExists {
-				renderStatusLine(r.Out, "Workspace", fmt.Sprintf("not initialized (%s)", res.WorkspaceDir), styleWarn)
-			} else {
-				renderStatusLine(r.Out, "Workspace", res.WorkspaceDir, styleOK)
+				if err := renderStatusLine(r.Out, "Workspace", fmt.Sprintf("not initialized (%s)", res.WorkspaceDir), styleWarn); err != nil {
+					return err
+				}
+			} else if err := renderStatusLine(r.Out, "Workspace", res.WorkspaceDir, styleOK); err != nil {
+				return err
 			}
 			switch {
 			case res.ConfigError != "":
-				renderStatusLine(r.Out, "Config", "invalid: "+res.ConfigError, styleErr)
+				if err := renderStatusLine(r.Out, "Config", "invalid: "+res.ConfigError, styleErr); err != nil {
+					return err
+				}
 			case res.ConfigExists:
-				renderStatusLine(r.Out, "Config", "ok", styleOK)
+				if err := renderStatusLine(r.Out, "Config", "ok", styleOK); err != nil {
+					return err
+				}
 			default:
-				renderStatusLine(r.Out, "Config", "missing", styleWarn)
+				if err := renderStatusLine(r.Out, "Config", "missing", styleWarn); err != nil {
+					return err
+				}
 			}
 			switch res.DBState {
 			case app.DBHealthOK:
@@ -161,17 +190,29 @@ func newStatusCmd(r *Runner) *cobra.Command {
 				if !res.UserRegistered {
 					reg = "not registered yet (run jobmate init)"
 				}
-				renderStatusLine(r.Out, "Database", fmt.Sprintf("ok (schema v%d, user %s)", res.SchemaVersion, reg), styleOK)
+				if err := renderStatusLine(r.Out, "Database", fmt.Sprintf("ok (schema v%d, user %s)", res.SchemaVersion, reg), styleOK); err != nil {
+					return err
+				}
 			case app.DBHealthUnconfigured:
-				renderStatusLine(r.Out, "Database", "unconfigured (JOBMATE_DATABASE_URL not set)", styleWarn)
+				if err := renderStatusLine(r.Out, "Database", "unconfigured (JOBMATE_DATABASE_URL not set)", styleWarn); err != nil {
+					return err
+				}
 			case app.DBHealthNeedsMigration:
-				renderStatusLine(r.Out, "Database", "connected, migrations required (run jobmate init)", styleWarn)
+				if err := renderStatusLine(r.Out, "Database", "connected, migrations required (run jobmate init)", styleWarn); err != nil {
+					return err
+				}
 			case app.DBHealthUnreachable:
-				renderStatusLine(r.Out, "Database", "unreachable: "+res.DBError, styleErr)
+				if err := renderStatusLine(r.Out, "Database", "unreachable: "+res.DBError, styleErr); err != nil {
+					return err
+				}
 			}
 			if res.WorkspaceExists {
-				renderStatusLine(r.Out, "Pending", fmt.Sprintf("%d", res.PendingCount), styleDim)
-				renderStatusLine(r.Out, "Applied", fmt.Sprintf("%d", res.AppliedCount), styleDim)
+				if err := renderStatusLine(r.Out, "Pending", fmt.Sprintf("%d", res.PendingCount), styleDim); err != nil {
+					return err
+				}
+				if err := renderStatusLine(r.Out, "Applied", fmt.Sprintf("%d", res.AppliedCount), styleDim); err != nil {
+					return err
+				}
 			}
 			if res.DBState == app.DBHealthUnreachable || res.ConfigError != "" {
 				return domain.NewError(domain.ErrKindTransport, "status", "health check reported errors", nil)
@@ -234,17 +275,24 @@ func writeJSON(w io.Writer, v any) error {
 }
 
 type StreamEventSink struct {
-	Out  io.Writer
-	JSON bool
+	Out    io.Writer
+	ErrOut io.Writer
+	JSON   bool
 }
 
 func (s StreamEventSink) Emit(ev app.Event) {
 	if s.Out == nil {
 		return
 	}
+	var err error
 	if s.JSON {
-		_ = json.NewEncoder(s.Out).Encode(ev)
-		return
+		err = json.NewEncoder(s.Out).Encode(ev)
+	} else {
+		_, err = fmt.Fprintf(s.Out, "%s %s\n", styleDim.Render("["+ev.Stage+"]"), ev.Message)
 	}
-	_, _ = fmt.Fprintf(s.Out, "%s %s\n", styleDim.Render("["+ev.Stage+"]"), ev.Message)
+	if err != nil && s.ErrOut != nil {
+		if _, logErr := fmt.Fprintf(s.ErrOut, "event write error: %v\n", err); logErr != nil {
+			return
+		}
+	}
 }
