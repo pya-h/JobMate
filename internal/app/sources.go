@@ -585,6 +585,7 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 
 		if opts.Limit > 0 && len(fetched) >= opts.Limit {
 			fetched = fetched[:opts.Limit]
+			res.RawJobsFetched = len(fetched)
 			break
 		}
 	}
@@ -615,14 +616,6 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 }
 
 func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, fetched []domain.NormalizedJob, now time.Time) (saved, dups int, samples []string) {
-	deduper := compute.NewDeduplicator()
-	if s.seams.Deduplicator != nil {
-		if d, ok := s.seams.Deduplicator.(*compute.Deduplicator); ok {
-			deduper = d
-		}
-	}
-	_ = deduper
-
 	var (
 		srcStore ports.SourceStore
 		jobStore ports.JobApplicationStore
@@ -642,6 +635,31 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 		localBandIndex[i] = make(map[uint16][]int)
 	}
 	byID := make(map[string]int, len(fetched))
+
+	// In offline mode (no Postgres), seed the in-memory index from existing
+	// jobs.json so repeated `discover` runs merge incrementally instead of
+	// overwriting earlier harvests.
+	if jobStore == nil {
+		if raw, err := os.ReadFile(filepath.Join(ws.StateDir, "jobs.json")); err == nil {
+			var existing []domain.NormalizedJob
+			if json.Unmarshal(raw, &existing) == nil {
+				for _, ej := range existing {
+					if ej.SimHash64 == 0 && ej.RawDescription != "" {
+						ej.SimHash64 = compute.SimHash64(ej.RawDescription)
+					}
+					idx := len(canonical)
+					canonical = append(canonical, ej)
+					byID[ej.CanonicalID] = idx
+					if ej.SimHash64 != 0 {
+						eb := compute.SimHashBands(ej.SimHash64)
+						for b := 0; b < 4; b++ {
+							localBandIndex[b][eb[b]] = append(localBandIndex[b][eb[b]], idx)
+						}
+					}
+				}
+			}
+		}
+	}
 
 	for _, job := range fetched {
 		if job.SimHash64 == 0 && job.RawDescription != "" {
@@ -710,11 +728,16 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 			saved++
 		}
 	} else {
-		// Persist snapshot locally when Postgres is unconfigured.
+		// Persist snapshot atomically locally when Postgres is unconfigured.
 		path := filepath.Join(ws.StateDir, "jobs.json")
-		if b, err := json.MarshalIndent(canonical, "", "  "); err == nil {
-			if wErr := os.WriteFile(path, b, 0o600); wErr != nil {
-				s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("write jobs.json: %v", wErr))
+		if err := os.MkdirAll(ws.StateDir, 0o700); err != nil {
+			s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("mkdir state dir: %v", err))
+		} else if b, err := json.MarshalIndent(canonical, "", "  "); err == nil {
+			tmpPath := path + ".tmp"
+			if wErr := os.WriteFile(tmpPath, b, 0o600); wErr != nil {
+				s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("write jobs.json.tmp: %v", wErr))
+			} else if rErr := os.Rename(tmpPath, path); rErr != nil {
+				s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("rename jobs.json: %v", rErr))
 			}
 		}
 		saved = len(canonical)
@@ -789,6 +812,12 @@ func (s *Service) resolveSearchProvider(cfg config.Config) discoverweb.SearchPro
 	}
 	if key := strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv)); key != "" {
 		return discoverweb.SerperClient{APIKey: key}
+	}
+	if key := strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv)); key != "" {
+		return discoverweb.TavilyClient{APIKey: key}
+	}
+	if key := strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv)); key != "" {
+		return discoverweb.BraveClient{APIKey: key}
 	}
 	return nil
 }

@@ -118,13 +118,14 @@ func parseRobotsTxt(content, userAgent string, fetchedAt time.Time) robotsPolicy
 	}
 
 	var (
-		exactRules []robotsRule
-		starRules  []robotsRule
-		exactDelay time.Duration
-		starDelay  time.Duration
-		inExact    bool
-		inStar     bool
-		sawRule    bool
+		exactRules   []robotsRule
+		starRules    []robotsRule
+		exactDelay   time.Duration
+		starDelay    time.Duration
+		matchedExact bool
+		inExact      bool
+		inStar       bool
+		sawRule      bool
 	)
 
 	sc := bufio.NewScanner(strings.NewReader(content))
@@ -155,8 +156,9 @@ func parseRobotsTxt(content, userAgent string, fetchedAt time.Time) robotsPolicy
 			switch {
 			case agent == "*":
 				inStar = true
-			case uaToken != "" && strings.Contains(uaToken, agent):
+			case uaToken != "" && (agent == uaToken || agent == strings.ToLower(userAgent)):
 				inExact = true
+				matchedExact = true
 			}
 		case "disallow":
 			sawRule = true
@@ -191,7 +193,7 @@ func parseRobotsTxt(content, userAgent string, fetchedAt time.Time) robotsPolicy
 		}
 	}
 
-	if len(exactRules) > 0 || exactDelay > 0 {
+	if matchedExact {
 		return robotsPolicy{rules: exactRules, crawlDelay: exactDelay, fetchedAt: fetchedAt}
 	}
 	return robotsPolicy{rules: starRules, crawlDelay: starDelay, fetchedAt: fetchedAt}
@@ -242,7 +244,7 @@ func matchRobotsPattern(pattern, path string) bool {
 		if last == "" {
 			return true
 		}
-		return strings.HasSuffix(path, last) && pos == len(path)
+		return strings.HasSuffix(path, last)
 	}
 	return true
 }

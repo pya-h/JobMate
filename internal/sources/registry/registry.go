@@ -177,9 +177,13 @@ func ApplyPollOutcome(s *Source, outcome PollOutcome, now time.Time, deadThresho
 
 	if outcome.Err != nil {
 		// Anti-bot or rate-limit should cool down without immediately deleting
-		// a valid board; 404/410 and repeated hard transport errors increment
-		// failure_count toward pruning.
+		// a valid board; robots.txt disallow pauses politely without pruning;
+		// 404/410 and repeated hard transport errors increment failure_count.
 		s.HealthScore = clamp01((1-DefaultEWMAAlpha)*s.HealthScore + DefaultEWMAAlpha*0.0)
+		if domain.IsKind(outcome.Err, domain.ErrKindAntiBotBlocked) && strings.Contains(outcome.Err.Error(), "robots.txt") {
+			s.Status = StatusPaused
+			return false
+		}
 		switch {
 		case domain.IsKind(outcome.Err, domain.ErrKindNotFound):
 			s.FailureCount += 2 // 404/410 converges faster to pruning

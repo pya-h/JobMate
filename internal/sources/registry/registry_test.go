@@ -98,4 +98,28 @@ func TestApplyPollOutcomeBackoffAndPruning(t *testing.T) {
 	if !ApplyPollOutcome(&src, PollOutcome{Err: deadErr}, now, 4) || src.Status != StatusPruned {
 		t.Fatalf("expected source to be pruned on repeated 404, status=%s fail=%d", src.Status, src.FailureCount)
 	}
+
+	// robots.txt disallow pauses politely instead of pruning.
+	seed := Source{ID: "seed:x", Origin: OriginSeed, RefreshIntervalS: DefaultBaseIntervalS, HealthScore: 1.0, Status: StatusActive}
+	robotsErr := domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "disallowed by robots.txt: https://x/api", nil)
+	if pruned := ApplyPollOutcome(&seed, PollOutcome{Err: robotsErr}, now, 2); pruned || seed.Status != StatusPaused {
+		t.Fatalf("expected robots.txt disallow to pause without pruning, pruned=%t status=%s", pruned, seed.Status)
+	}
+}
+
+func TestRobotsEdgeCases(t *testing.T) {
+	// "User-agent: job" must not match "JobMate/0.1".
+	p1 := parseRobotsTxt("User-agent: job\nDisallow: /\n\nUser-agent: *\nAllow: /\n", "JobMate/0.1", time.Now())
+	if !evalRobotsRules(p1.rules, "/jobs") {
+		t.Fatal("partial user-agent 'job' should not match JobMate")
+	}
+	// Explicit empty Disallow for JobMate overrides wildcard Disallow: /.
+	p2 := parseRobotsTxt("User-agent: *\nDisallow: /\n\nUser-agent: JobMate\nDisallow:\n", "JobMate/0.1", time.Now())
+	if !evalRobotsRules(p2.rules, "/api/jobs") {
+		t.Fatal("explicit empty Disallow for JobMate should allow crawling")
+	}
+	// Anchored wildcard with repeated substring.
+	if !matchRobotsPattern("/jobs/*foo$", "/jobs/foobarfoo") {
+		t.Fatal("anchored wildcard should match trailing suffix even when substring repeats")
+	}
 }

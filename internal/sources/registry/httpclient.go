@@ -123,9 +123,21 @@ func (c *Client) PostJSON(ctx context.Context, target string, payload []byte) (H
 
 func (c *Client) do(ctx context.Context, method, target, accept, contentType string, payload []byte, etag, lastModified string) (HTTPResponse, error) {
 	if c.respectRobots && c.robots != nil {
-		allowed, _ := c.robots.Allowed(ctx, target)
+		allowed, crawlDelay := c.robots.Allowed(ctx, target)
 		if !allowed {
 			return HTTPResponse{}, domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "disallowed by robots.txt: "+target, nil)
+		}
+		if crawlDelay > 0 {
+			if crawlDelay > 5*time.Second {
+				crawlDelay = 5 * time.Second
+			}
+			timer := time.NewTimer(crawlDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return HTTPResponse{}, fmt.Errorf("robots crawl-delay: %w", ctx.Err())
+			case <-timer.C:
+			}
 		}
 	}
 	if err := c.limiter.Wait(ctx, HostOf(target)); err != nil {

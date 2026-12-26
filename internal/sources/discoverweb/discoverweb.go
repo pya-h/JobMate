@@ -424,3 +424,125 @@ func (c SerperClient) Search(ctx context.Context, query string, maxResults int) 
 	}
 	return hits, nil
 }
+
+// TavilyClient queries Tavily Search API (POST https://api.tavily.com/search).
+type TavilyClient struct {
+	APIKey string
+	Client *http.Client
+}
+
+func (c TavilyClient) Name() string { return "tavily" }
+
+func (c TavilyClient) Search(ctx context.Context, query string, maxResults int) ([]SearchHit, error) {
+	hc := c.Client
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	if maxResults <= 0 {
+		maxResults = 10
+	}
+	raw, err := json.Marshal(map[string]any{"api_key": c.APIKey, "query": query, "max_results": maxResults})
+	if err != nil {
+		return nil, fmt.Errorf("tavily marshal: %w", err)
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://api.tavily.com/search", bytes.NewReader(raw))
+	if err != nil {
+		return nil, fmt.Errorf("tavily request: %w", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "tavily", "search failed", err)
+	}
+	if resp == nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "tavily", "nil response", nil)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			return
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, domain.NewError(domain.ErrKindTransport, "tavily", fmt.Sprintf("http %d", resp.StatusCode), nil)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("tavily read: %w", err)
+	}
+	var payload struct {
+		Results []struct {
+			Title   string `json:"title"`
+			URL     string `json:"url"`
+			Content string `json:"content"`
+		} `json:"results"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("tavily decode: %w", err)
+	}
+	hits := make([]SearchHit, 0, len(payload.Results))
+	for _, r := range payload.Results {
+		hits = append(hits, SearchHit{Title: r.Title, URL: r.URL, Snippet: r.Content})
+	}
+	return hits, nil
+}
+
+// BraveClient queries Brave Web Search API.
+type BraveClient struct {
+	APIKey string
+	Client *http.Client
+}
+
+func (c BraveClient) Name() string { return "brave" }
+
+func (c BraveClient) Search(ctx context.Context, query string, maxResults int) ([]SearchHit, error) {
+	hc := c.Client
+	if hc == nil {
+		hc = &http.Client{Timeout: 15 * time.Second}
+	}
+	if maxResults <= 0 {
+		maxResults = 10
+	}
+	u := fmt.Sprintf("https://api.search.brave.com/res/v1/web/search?q=%s&count=%d", url.QueryEscape(query), maxResults)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, fmt.Errorf("brave request: %w", err)
+	}
+	req.Header.Set("X-Subscription-Token", c.APIKey)
+	req.Header.Set("Accept", "application/json")
+	resp, err := hc.Do(req)
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "brave", "search failed", err)
+	}
+	if resp == nil {
+		return nil, domain.NewError(domain.ErrKindTransport, "brave", "nil response", nil)
+	}
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			return
+		}
+	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, domain.NewError(domain.ErrKindTransport, "brave", fmt.Sprintf("http %d", resp.StatusCode), nil)
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return nil, fmt.Errorf("brave read: %w", err)
+	}
+	var payload struct {
+		Web struct {
+			Results []struct {
+				Title       string `json:"title"`
+				URL         string `json:"url"`
+				Description string `json:"description"`
+			} `json:"results"`
+		} `json:"web"`
+	}
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return nil, fmt.Errorf("brave decode: %w", err)
+	}
+	hits := make([]SearchHit, 0, len(payload.Web.Results))
+	for _, r := range payload.Web.Results {
+		hits = append(hits, SearchHit{Title: r.Title, URL: r.URL, Snippet: r.Description})
+	}
+	return hits, nil
+}

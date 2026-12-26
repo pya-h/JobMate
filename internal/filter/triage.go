@@ -28,6 +28,7 @@ type TriageConfig struct {
 type TriageInput struct {
 	Job                   domain.NormalizedJob
 	DetectedLanguage      string
+	FreshnessDays         float64
 	CachedBrief           *domain.CompanyIntelBrief
 	CachedCountryCanaryOK *bool
 	CachedSponsorHits     []string
@@ -67,10 +68,7 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 	lowerTitle := strings.ToLower(job.Title)
 	lowerFull := strings.ToLower(fullText)
 
-	res.ExtractedSkills = lex.ExtractSkills(fullText)
-	if len(res.ExtractedSkills) == 0 && len(job.RequiredSkills) > 0 {
-		res.ExtractedSkills = append([]string(nil), job.RequiredSkills...)
-	}
+	res.ExtractedSkills = uniqueSlice(append(lex.ExtractSkills(fullText), job.RequiredSkills...))
 
 	// 1. Track classification (primary vs plan_b vs rejected).
 	res.Track = classifyTrack(lowerTitle, cfg.PrimaryTitles, cfg.PlanBTitles)
@@ -82,6 +80,12 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 			res.HardFilterPassed = false
 			res.Disqualifiers = append(res.Disqualifiers, "excluded_term:"+t)
 		}
+	}
+
+	// 2b. Freshness max days check (when configured).
+	if cfg.FreshnessMaxDays > 0 && in.FreshnessDays > float64(cfg.FreshnessMaxDays) {
+		res.HardFilterPassed = false
+		res.Disqualifiers = appendUnique(res.Disqualifiers, "stale_posting")
 	}
 
 	// 3. Language check (when user specifies target languages, default ["en"]).

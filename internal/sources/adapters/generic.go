@@ -235,10 +235,7 @@ func CompactHTMLSkeleton(body []byte, maxRunes int) string {
 			b.WriteString(n.Data)
 			for _, a := range n.Attr {
 				if a.Key == "class" || a.Key == "id" || a.Key == "href" || a.Key == "data-testid" {
-					val := a.Val
-					if len(val) > 80 {
-						val = val[:80]
-					}
+					val := truncateRunes(a.Val, 80)
 					b.WriteByte(' ')
 					b.WriteString(a.Key)
 					b.WriteString(`="`)
@@ -258,8 +255,8 @@ func CompactHTMLSkeleton(body []byte, maxRunes int) string {
 			if t == "" {
 				return
 			}
-			if len(t) > 48 {
-				t = t[:48] + "..."
+			if len([]rune(t)) > 48 {
+				t = truncateRunes(t, 48) + "..."
 			}
 			b.WriteString(t)
 		case html.DocumentNode:
@@ -271,9 +268,19 @@ func CompactHTMLSkeleton(body []byte, maxRunes int) string {
 		}
 	}
 	walk(doc, 0)
-	s := b.String()
-	if len(s) > maxRunes {
-		s = s[:maxRunes]
+	return truncateRunes(b.String(), maxRunes)
+}
+
+func truncateRunes(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	count := 0
+	for i := range s {
+		if count == maxLen {
+			return s[:i]
+		}
+		count++
 	}
 	return s
 }

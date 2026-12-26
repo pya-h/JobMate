@@ -112,4 +112,20 @@ func TestTriStateGeopoliticalTriage(t *testing.T) {
 	if canary.EligibilityStatus != domain.EligibilityIneligible {
 		t.Fatalf("expected cached canary INELIGIBLE, got %+v", canary)
 	}
+
+	// 5. FreshnessMaxDays enforces stale_posting rejection.
+	staleCfg := cfg
+	staleCfg.FreshnessMaxDays = 30
+	stale := EvaluateTriage(context.Background(), TriageInput{
+		Job: domain.NormalizedJob{
+			Title:          "Backend Engineer",
+			RawDescription: "Work from anywhere!",
+		},
+		DetectedLanguage: "en",
+		FreshnessDays:    45,
+		Lexicon:          lex,
+	}, staleCfg, nil)
+	if stale.EligibilityStatus != domain.EligibilityIneligible || len(stale.Disqualifiers) == 0 || stale.Disqualifiers[0] != "stale_posting" {
+		t.Fatalf("expected stale_posting INELIGIBLE, got %+v", stale)
+	}
 }

@@ -112,4 +112,35 @@ func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 	if registry.DefaultSeedSources()[0].Origin != registry.OriginSeed {
 		t.Fatal("unexpected seed origin")
 	}
+
+	// Offline jobs.json merges incrementally across separate discover runs.
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"jobs":[{"id":99,"title":"Rust Systems Engineer","company_name":"Gamma","url":"https://jobs.lever.co/gamma/99","description":"Build low-latency Rust networking infrastructure remotely."}]}`))
+	}))
+	defer srv2.Close()
+	added2, err := svc.AddSource(context.Background(), "disc-user", srv2.URL+"/feed2", SourceAddOptions{
+		Name:    "Mock Feed 2",
+		Adapter: "remotive",
+	})
+	if err != nil {
+		t.Fatalf("AddSource 2: %v", err)
+	}
+	if _, err := svc.DiscoverJobs(context.Background(), "disc-user", DiscoverOptions{
+		SourceIDs: []string{added2.ID},
+		NoRefresh: true,
+		Now:       func() time.Time { return now.Add(2 * time.Hour) },
+	}); err != nil {
+		t.Fatalf("DiscoverJobs 3: %v", err)
+	}
+	rawJobs, err := os.ReadFile(filepath.Join(tmp, "disc-user", "state", "jobs.json"))
+	if err != nil {
+		t.Fatalf("read merged jobs.json: %v", err)
+	}
+	var merged []map[string]any
+	if err := json.Unmarshal(rawJobs, &merged); err != nil {
+		t.Fatalf("decode merged jobs.json: %v", err)
+	}
+	if len(merged) != 2 {
+		t.Fatalf("expected incremental offline merge to retain 2 jobs, got %d", len(merged))
+	}
 }

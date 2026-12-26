@@ -93,4 +93,16 @@ func TestEvaluateWhyAndDigestOver220Jobs(t *testing.T) {
 	if !whyRes[3].AgencyFlag {
 		t.Fatalf("expected job-003 agency flag")
 	}
+
+	// Scam-flagged job must not appear in TopCandidateIDs.
+	for _, cid := range res.TopCandidateIDs {
+		if cid == "job-002" {
+			t.Fatal("scam-flagged job-002 must not appear in TopCandidateIDs")
+		}
+	}
+
+	// Timezone string with bare "UTC+" must not panic.
+	if got := estimateTimezoneFit(domain.NormalizedJob{TimezoneBounds: "UTC+ (flexible)"}, 4); got <= 0 {
+		t.Fatalf("unexpected timezone fit: %v", got)
+	}
 }
