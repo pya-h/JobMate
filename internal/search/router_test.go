@@ -3,6 +3,7 @@ package search
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -145,7 +146,7 @@ func TestFetchPageTextTrafilatura(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	r := NewRouter(Options{HTTPClient: srv.Client(), AllowJinaReader: false})
+	r := NewRouter(Options{HTTPClient: srv.Client(), AllowJinaReader: false, AllowLoopback: true})
 	txt, src, err := r.FetchPageText(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
@@ -158,6 +159,82 @@ func TestFetchPageTextTrafilatura(t *testing.T) {
 	}
 }
 
+func TestFetchPageTextRejectsLoopbackByDefault(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var hits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits++
+		w.Header().Set("Content-Type", "text/html")
+		_, _ = w.Write([]byte(`<html><body><article><p>Should not be fetched.</p></article></body></html>`))
+	}))
+	defer srv.Close()
+
+	r := NewRouter(Options{HTTPClient: srv.Client(), AllowJinaReader: false})
+	if _, _, err := r.FetchPageText(context.Background(), srv.URL); !errors.Is(err, domain.ErrValidationFailed) {
+		t.Fatalf("expected loopback URL validation failure, got %v", err)
+	}
+	if hits != 0 {
+		t.Fatalf("expected loopback request to be blocked before fetch, got %d hits", hits)
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestFetchPageTextSkipsJinaForBlockedTarget(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var requests []string
+	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests = append(requests, req.URL.String())
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "netguard.CheckAddr", "private address blocked", domain.ErrValidationFailed)
+	})}
+	r := NewRouter(Options{HTTPClient: hc, AllowJinaReader: true})
+	if _, _, err := r.FetchPageText(context.Background(), "https://internal.example.test/page"); err == nil {
+		t.Fatalf("expected blocked target error")
+	}
+	if len(requests) != 1 || strings.Contains(requests[0], "r.jina.ai") {
+		t.Fatalf("expected blocked target not to reach Jina fallback, requests=%v", requests)
+	}
+}
+
+func TestFetchPageTextUsesJinaForPublicFetchFailure(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var requests []string
+	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests = append(requests, req.URL.String())
+		body := "unavailable"
+		status := http.StatusInternalServerError
+		if strings.HasPrefix(req.URL.String(), "https://r.jina.ai/") {
+			body = strings.Repeat("Recovered public article body from Jina Reader. ", 8)
+			status = http.StatusOK
+		}
+		return &http.Response{
+			StatusCode: status,
+			Status:     http.StatusText(status),
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Request:    req,
+		}, nil
+	})}
+	r := NewRouter(Options{HTTPClient: hc, AllowJinaReader: true})
+	txt, src, err := r.FetchPageText(context.Background(), "https://public.example.test/page")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if src != "jina_reader" || !strings.Contains(txt, "Recovered public") {
+		t.Fatalf("expected Jina fallback text, got src=%s txt=%q", src, txt)
+	}
+	if len(requests) != 2 || !strings.HasPrefix(requests[1], "https://r.jina.ai/") {
+		t.Fatalf("expected local attempt then Jina fallback, requests=%v", requests)
+	}
+}
+
 func TestFetchPageTextKeepsShortTrafilaturaContent(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -165,7 +242,7 @@ func TestFetchPageTextKeepsShortTrafilaturaContent(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	r := NewRouter(Options{HTTPClient: srv.Client(), AllowJinaReader: false})
+	r := NewRouter(Options{HTTPClient: srv.Client(), AllowJinaReader: false, AllowLoopback: true})
 	txt, src, err := r.FetchPageText(context.Background(), srv.URL)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)

@@ -13,6 +13,7 @@
     catalog: { version: "", commands: [] },
     sseAbort: null,
     objectURLs: [],
+    busyCount: 0,
   };
 
   const VIEW_META = {
@@ -73,12 +74,42 @@
     }, 4500);
   }
 
+  function setBusy(delta) {
+    state.busyCount = Math.max(0, state.busyCount + delta);
+    const active = state.busyCount > 0;
+    const bar = $("global-progress");
+    if (bar) {
+      bar.classList.toggle("hidden", !active);
+      bar.setAttribute("aria-hidden", active ? "false" : "true");
+    }
+    const main = $("main-content");
+    if (main) main.setAttribute("aria-busy", active ? "true" : "false");
+  }
+
   function uiAction(fn) {
     return async (ev) => {
+      const trigger = ev
+        ? (ev.currentTarget instanceof HTMLButtonElement
+          ? ev.currentTarget
+          : (ev.submitter instanceof HTMLButtonElement ? ev.submitter : null))
+        : null;
+      if (trigger) {
+        trigger.disabled = true;
+        trigger.classList.add("is-loading");
+        trigger.setAttribute("aria-busy", "true");
+      }
+      setBusy(1);
       try {
         await fn(ev);
       } catch (err) {
         if (err && err.message !== "Unauthorized") toast(err.message || String(err), true);
+      } finally {
+        if (trigger) {
+          trigger.disabled = false;
+          trigger.classList.remove("is-loading");
+          trigger.removeAttribute("aria-busy");
+        }
+        setBusy(-1);
       }
     };
   }
@@ -99,33 +130,38 @@
   }
 
   async function apiFetch(path, opts = {}) {
-    const { params, json, headers, ...rest } = opts;
-    const h = authHeaders(headers || {});
-    let body = rest.body;
-    if (json !== undefined) {
-      h["Content-Type"] = "application/json";
-      body = JSON.stringify(json);
-    }
-    const res = await fetch(apiURL(path, params), { ...rest, headers: h, body });
-    if (res.status === 401) {
-      state.authRequired = true;
-      showAuthModal("Valid Bearer token required.");
-      throw new Error("Unauthorized");
-    }
-    const ct = res.headers.get("Content-Type") || "";
-    const isJSON = ct.includes("application/json");
-    if (!res.ok) {
-      let msg = `${res.status} ${res.statusText}`;
-      if (isJSON) {
-        try {
-          const data = await res.json();
-          if (data.error) msg = data.error;
-        } catch {}
+    setBusy(1);
+    try {
+      const { params, json, headers, ...rest } = opts;
+      const h = authHeaders(headers || {});
+      let body = rest.body;
+      if (json !== undefined) {
+        h["Content-Type"] = "application/json";
+        body = JSON.stringify(json);
       }
-      throw new Error(msg);
+      const res = await fetch(apiURL(path, params), { ...rest, headers: h, body });
+      if (res.status === 401) {
+        state.authRequired = true;
+        showAuthModal("Valid Bearer token required.");
+        throw new Error("Unauthorized");
+      }
+      const ct = res.headers.get("Content-Type") || "";
+      const isJSON = ct.includes("application/json");
+      if (!res.ok) {
+        let msg = `${res.status} ${res.statusText}`;
+        if (isJSON) {
+          try {
+            const data = await res.json();
+            if (data.error) msg = data.error;
+          } catch {}
+        }
+        throw new Error(msg);
+      }
+      if (isJSON) return await res.json();
+      return res;
+    } finally {
+      setBusy(-1);
     }
-    if (isJSON) return res.json();
-    return res;
   }
 
   function showAuthModal(errMsg = "") {
@@ -523,6 +559,7 @@
 
   // --- VIEW 2: DISCOVER & JOBS ---
   async function loadDiscoverView() {
+    $("sources-summary").textContent = "Loading sources...";
     const [sources, jobs] = await Promise.all([
       apiFetch("/api/v1/sources"),
       apiFetch("/api/v1/jobs", {
@@ -611,8 +648,10 @@
   async function loadDeliverablesView() {
     const listBox = $("bundles-list");
     clear(listBox);
+    listBox.appendChild(el("div", { class: "muted small", text: "Loading..." }));
     if (state.bucket === "reports") {
       const res = await apiFetch("/api/v1/reports");
+      clear(listBox);
       const reps = res.reports || [];
       if (!reps.length) {
         listBox.appendChild(el("div", { class: "muted small", text: "No run reports generated yet." }));
@@ -634,6 +673,7 @@
     }
 
     const res = await apiFetch("/api/v1/applications", { params: { bucket: state.bucket } });
+    clear(listBox);
     const apps = res.applications || [];
     if (!apps.length) {
       listBox.appendChild(el("div", { class: "muted small", text: `No bundles in ${state.bucket}/.` }));

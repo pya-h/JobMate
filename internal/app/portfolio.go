@@ -64,7 +64,16 @@ type ProblemPatch struct {
 	Status               *domain.ItemStatus
 }
 
-func (s *Service) buildRouter(ws workspace.Paths, cfg config.Config, st ports.Store, userID int64) *router.Router {
+func (s *Service) buildRouter(ctx context.Context, ws workspace.Paths, cfg config.Config, st ports.Store, userID int64) *router.Router {
+	identity := s.loadCompiledIdentity(ctx, ws)
+	return s.newAIRouter(ws.UserSlug, cfg, identity, st, userID, "")
+}
+
+func (s *Service) loadCompiledIdentity(ctx context.Context, ws workspace.Paths) domain.Identity {
+	if res, err := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); err == nil {
+		return res.Compiled.Identity
+	}
+	// Fall back to the last compiled cache when the KB cannot be recompiled.
 	var identity domain.Identity
 	if data, err := os.ReadFile(filepath.Join(ws.StateDir, "compiled_kb.json")); err == nil {
 		var compiled domain.CompiledKB
@@ -72,7 +81,7 @@ func (s *Service) buildRouter(ws workspace.Paths, cfg config.Config, st ports.St
 			identity = compiled.Identity
 		}
 	}
-	return s.newAIRouter(ws.UserSlug, cfg, identity, st, userID, "")
+	return identity
 }
 
 // AddFact classifies free-form text, routes it to the matching KB artifact,
@@ -107,7 +116,7 @@ func (s *Service) AddFact(ctx context.Context, userSlug, text string, confirmed 
 	var sum AddFactSummary
 	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
 		var fallback addfact.FallbackClassifier
-		if rt := s.buildRouter(ws, cfg, st, userID); rt != nil {
+		if rt := s.buildRouter(ctx, ws, cfg, st, userID); rt != nil {
 			fallback = rt
 		}
 		res, err := addfact.Apply(ctx, ws.KBDir, text, confirmed, time.Now().UTC(), fallback)

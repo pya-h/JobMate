@@ -50,6 +50,7 @@ type Options struct {
 	DefaultCooldown time.Duration
 	Now             func() time.Time
 	AllowJinaReader bool
+	AllowLoopback   bool
 	HTTPClient      *http.Client
 }
 
@@ -60,6 +61,7 @@ type Router struct {
 	defaultCooldown time.Duration
 	now             func() time.Time
 	allowJinaReader bool
+	allowLoopback   bool
 	httpClient      *http.Client
 	lastProvider    string
 }
@@ -85,7 +87,7 @@ func NewRouter(opts Options, entries ...ProviderEntry) *Router {
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{})
+		hc = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{AllowLoopback: opts.AllowLoopback})
 	}
 	states := make([]*entryState, 0, len(entries))
 	today := nowFn().UTC().Format("2006-01-02")
@@ -104,6 +106,7 @@ func NewRouter(opts Options, entries ...ProviderEntry) *Router {
 		defaultCooldown: cd,
 		now:             nowFn,
 		allowJinaReader: opts.AllowJinaReader,
+		allowLoopback:   opts.AllowLoopback,
 		httpClient:      hc,
 	}
 }
@@ -291,13 +294,13 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 		return "", "", domain.NewError(domain.ErrKindValidationFailed, "search.FetchPageText", "invalid URL", domain.ErrValidationFailed)
 	}
 
-	if err := netguard.ValidateURL(u, netguard.Options{AllowLoopback: true}); err != nil {
+	if err := netguard.ValidateURL(u, netguard.Options{AllowLoopback: r.allowLoopback}); err != nil {
 		return "", "", fmt.Errorf("validate page URL: %w", err)
 	}
 	if r.httpClient == nil {
-		r.httpClient = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{})
+		r.httpClient = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{AllowLoopback: r.allowLoopback})
 	}
-	// Never exfiltrate private/loopback URLs to the remote Jina Reader service.
+	// Never exfiltrate private/loopback URLs or netguard-blocked targets to the remote Jina Reader service.
 	isLocalTarget := netguard.IsLoopbackURL(u.String())
 
 	rawHTML, fetchErr := r.httpGet(ctx, u.String(), map[string]string{
@@ -320,7 +323,7 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 		}
 	}
 
-	if r.allowJinaReader && !isLocalTarget {
+	if r.allowJinaReader && !isLocalTarget && !errors.Is(fetchErr, domain.ErrValidationFailed) {
 		jinaURL := "https://r.jina.ai/" + u.String()
 		body, jErr := r.httpGet(ctx, jinaURL, map[string]string{
 			"Accept": "text/plain",

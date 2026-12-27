@@ -26,3 +26,4 @@ coverage.out
 *.swo
 .idea/
 .vscode/
+NOTES.md

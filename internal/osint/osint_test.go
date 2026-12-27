@@ -74,7 +74,7 @@ func TestResearchDeterministicAndCouncil(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	sr := search.NewRouter(search.Options{HTTPClient: srv.Client()}, search.ProviderEntry{
+	sr := search.NewRouter(search.Options{HTTPClient: srv.Client(), AllowLoopback: true}, search.ProviderEntry{
 		Provider: fakeSearch{hits: []discoverweb.SearchHit{
 			{Title: "About Acme", URL: srv.URL, Snippet: "Acme headquartered in Berlin Germany via Deel"},
 		}},
@@ -138,7 +138,7 @@ func TestCouncilIneligibleAndDeterministicNoiseGuards(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	sr := search.NewRouter(search.Options{HTTPClient: srv.Client()}, search.ProviderEntry{
+	sr := search.NewRouter(search.Options{HTTPClient: srv.Client(), AllowLoopback: true}, search.ProviderEntry{
 		Provider: fakeSearch{hits: []discoverweb.SearchHit{{Title: "Policy", URL: srv.URL, Snippet: "export control entity only"}}},
 	})
 	res, err := Research(context.Background(), sr, ResearchRequest{

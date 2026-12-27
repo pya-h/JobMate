@@ -470,7 +470,7 @@ func (s *Service) discoverWebSourcesUnlocked(
 	}
 
 	var expandFn func(context.Context, []string) ([]string, error)
-	if rt := s.buildRouter(ws, cfg, st, userID); rt != nil {
+	if rt := s.buildRouter(ctx, ws, cfg, st, userID); rt != nil {
 		expandFn = func(ectx context.Context, base []string) ([]string, error) {
 			resp, gErr := rt.Generate(ectx, provider.GenerateRequest{
 				Tier:      domain.TierNano,
@@ -588,7 +588,7 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		}
 
 		var repairFn adapters.SelectorRepairFunc
-		if rt := s.buildRouter(ws, cfg, st, userID); rt != nil {
+		if rt := s.buildRouter(ctx, ws, cfg, st, userID); rt != nil {
 			repairFn = func(rctx context.Context, src registry.Source, skeleton string) (registry.SelectorCache, bool, error) {
 				resp, gErr := rt.Generate(rctx, provider.GenerateRequest{
 					Tier:      domain.TierStandard,

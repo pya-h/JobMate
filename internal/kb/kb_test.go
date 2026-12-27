@@ -337,6 +337,49 @@ func TestSplitCSVRespectsDelimitersAndVoiceStripsComments(t *testing.T) {
 	}
 }
 
+func TestIdentityParsesSemicolonFactsAndLinks(t *testing.T) {
+	root := t.TempDir()
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(kbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	profile := `## Identity
+Full Name: Sam Synthetic
+Email: sam@example.test
+Residence Country: Exampleland
+Citizenship: Exampleland, Otherland
+Timezone: UTC+00:00
+Work Authorization: Allowed to work in current residency; Needs visa sponsorship elsewhere, including remote contracts.
+Relocation: Open to remote
+Notice Period: 2 weeks
+Languages: English (Fluent)
+
+## Links
+GitHub: https://github.com/example-sam
+LinkedIn: https://www.linkedin.com/in/example-sam
+`
+	if err := os.WriteFile(filepath.Join(kbDir, "profile.md"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	id := res.Compiled.Identity
+	if len(id.CitizenshipCountries) != 2 || id.CitizenshipCountries[0] != "Exampleland" || id.CitizenshipCountries[1] != "Otherland" {
+		t.Fatalf("citizenship parse = %#v", id.CitizenshipCountries)
+	}
+	if len(id.WorkAuthorizationFacts) != 2 ||
+		id.WorkAuthorizationFacts[0] != "Allowed to work in current residency" ||
+		id.WorkAuthorizationFacts[1] != "Needs visa sponsorship elsewhere, including remote contracts." {
+		t.Fatalf("work authorization parse = %#v", id.WorkAuthorizationFacts)
+	}
+	if id.Links.GitHub != "https://github.com/example-sam" {
+		t.Fatalf("github link = %q", id.Links.GitHub)
+	}
+}
+
 func TestFlexibleParsersAndBaseTemplateExclusion(t *testing.T) {
 	root := t.TempDir()
 	kbDir := filepath.Join(root, "kb")

@@ -7,6 +7,9 @@
   <link rel="stylesheet" href="/styles.css">
 </head>
 <body>
+  <div id="global-progress" class="progress-bar hidden" role="progressbar" aria-label="Request in progress" aria-hidden="true">
+    <div class="progress-bar-fill"></div>
+  </div>
   <div class="shell">
     <aside class="sidebar">
       <div class="brand">
@@ -50,7 +53,7 @@
       </div>
     </aside>
 
-    <main class="main">
+    <main class="main" id="main-content">
       <header class="topbar">
         <div>
           <h1 id="view-title">Workspace, KB &amp; Memory</h1>

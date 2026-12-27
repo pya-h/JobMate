@@ -516,10 +516,10 @@ func parseIdentity(id *domain.Identity, body string) {
 	setIfPresent(&id.RelocationWillingness, "relocation", "relocation willingness")
 	setIfPresent(&id.NoticePeriod, "notice period", "notice")
 	if v, ok := kv["citizenship"]; ok {
-		id.CitizenshipCountries = splitCSVField(v)
+		id.CitizenshipCountries = splitListField(v)
 	}
 	if v, ok := kv["work authorization"]; ok {
-		id.WorkAuthorizationFacts = splitCSVField(v)
+		id.WorkAuthorizationFacts = splitListField(v)
 	}
 	if v, ok := kv["languages"]; ok {
 		for _, part := range splitCSVField(v) {
