@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,6 +33,7 @@ type JobOptions struct {
 	OfflineLinks      bool
 	DeterministicOnly bool
 	Fetcher           *fetch.Fetcher
+	FormHTTPClient    *http.Client
 	PrintEngine       cdp.PrintEngine
 	Browser           form.BrowserCapturer
 	Now               func() time.Time
@@ -228,7 +230,7 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 
 		var formCap *form.CaptureResult
 		if job.ApplyURL != "" {
-			if fc, ok := s.captureAndClassifyFormForJob(ctx, ws, cfg, st, userID, compiled, job, browserCap, opts.OfflineLinks, nowFn); ok {
+			if fc, ok := s.captureAndClassifyFormForJob(ctx, ws, cfg, st, userID, compiled, job, opts.FormHTTPClient, browserCap, opts.OfflineLinks, nowFn); ok {
 				formCap = &fc
 			}
 		}
@@ -708,6 +710,7 @@ func (s *Service) captureAndClassifyFormForJob(
 	userID int64,
 	compiled domain.CompiledKB,
 	job domain.NormalizedJob,
+	httpClient *http.Client,
 	browserCap form.BrowserCapturer,
 	offlineLinks bool,
 	nowFn func() time.Time,
@@ -728,9 +731,10 @@ func (s *Service) captureAndClassifyFormForJob(
 		return form.CaptureResult{}, false
 	}
 	capRes, err := form.CaptureForm(ctx, job.ApplyURL, form.CaptureOptions{
-		JobID:   job.CanonicalID,
-		Browser: browserCap,
-		Now:     nowFn,
+		JobID:      job.CanonicalID,
+		HTTPClient: httpClient,
+		Browser:    browserCap,
+		Now:        nowFn,
 	})
 	if err != nil {
 		return form.CaptureResult{}, false

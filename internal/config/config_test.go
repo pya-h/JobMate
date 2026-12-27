@@ -89,3 +89,39 @@ enabled = false
 		t.Fatalf("expected unknown key under ai.providers.custom to fail, got %v", err)
 	}
 }
+
+func TestValidateRejectsBadRangesSlugsConflictsAndSecretPrefixes(t *testing.T) {
+	cases := []struct {
+		name string
+		toml string
+	}{
+		{"bad slug", "[workspace]\ndefault_user = \"bad slug!\"\n"},
+		{"negative limit", "[limits]\ndaily_apply_cap = -1\n"},
+		{"min above target", "[compensation]\nmin_floor = 120000\ntarget_ask = 90000\n"},
+		{"bad digest time", "[schedule]\ndigest_time = \"25:99\"\n"},
+		{"strata port conflict", "[ai.providers.strata]\nenabled = true\nbase_url = \"http://localhost:8080/v1\"\n[ai.providers.llama_cpp]\nenabled = true\nbase_url = \"http://127.0.0.1:8080/v1\"\n"},
+		{"ghp prefix", "[ai.providers.github_models]\napi_key_env = \"ghp_exampletoken\"\n"},
+		{"aiza prefix", "[ai.providers.gemini]\napi_key_env = \"AIzaFakeKeyValue\"\n"},
+		{"gsk prefix", "[ai.providers.groq]\napi_key_env = \"gsk_fakekeyvalue\"\n"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.toml)); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+				t.Fatalf("%s: expected ValidationFailed, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func FuzzConfigParse(f *testing.F) {
+	f.Add([]byte(config.Default().RenderStarterTOML()))
+	f.Add([]byte("[ai.providers.openrouter]\nauto_free = true\n"))
+	f.Add([]byte("[[ai.providers.custom]]\nname = \"x\"\nbase_url = \"http://127.0.0.1:9000/v1\"\n"))
+	f.Add([]byte("not = [valid toml"))
+	f.Fuzz(func(t *testing.T, data []byte) {
+		if len(data) > 64*1024 {
+			t.Skip()
+		}
+		_, _ = config.Parse(data)
+	})
+}

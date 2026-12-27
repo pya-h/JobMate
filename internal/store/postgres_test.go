@@ -425,7 +425,7 @@ func TestPostgresFormTemplates(t *testing.T) {
 	since := time.Now().UTC().Add(-1 * time.Minute)
 	if err := st.RecordAICall(ctx, user.ID, ports.AICallRecord{
 		ID: "ai-sum-local", PromptHash: "h1", Tier: "T2_STANDARD",
-		Provider: "strata", Model: "qwen", TokensIn: 100, TokensOut: 50, Outcome: "ok",
+		Provider: "strata", Model: "qwen", IsLocal: true, TokensIn: 100, TokensOut: 50, Outcome: "ok",
 	}); err != nil {
 		t.Fatalf("RecordAICall local: %v", err)
 	}

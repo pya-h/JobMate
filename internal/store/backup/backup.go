@@ -463,6 +463,9 @@ func Import(ctx context.Context, pool *pgxpool.Pool, targetUserID int64, targetU
 	if err := validateManifest(manifest, format, currentSchema, loaded); err != nil {
 		return ImportSummary{}, err
 	}
+	if mode == ModeReplace && len(loaded) == 0 {
+		return ImportSummary{}, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "refusing replace import with zero table entries", domain.ErrValidationFailed)
+	}
 
 	if err := tx.Commit(ctx); err != nil {
 		return ImportSummary{}, domain.NewError(domain.ErrKindTransport, "backup.Import", "commit import", err)

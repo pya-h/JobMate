@@ -147,9 +147,12 @@ func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
 			if _, skipT := ignoredSlugs[strings.ToLower(tenant)]; skipT {
 				return registry.Source{}, false
 			}
-			if site != "" && site != "job" && site != "details" {
-				return makeSrc("workday", tenant+"-"+site, "https://"+host+"/wday/cxs/"+url.PathEscape(tenant)+"/"+url.PathEscape(site)+"/jobs")
+			// Allow real Workday site names like "careers" or "jobs", while blocking technical segments.
+			switch strings.ToLower(site) {
+			case "", "job", "details", "api", "static", "assets", "login", "signup", "robots.txt", "sitemap.xml", "favicon.ico", "wday", "cxs":
+				return registry.Source{}, false
 			}
+			return makeSrc("workday", tenant+"-"+site, "https://"+host+"/wday/cxs/"+url.PathEscape(tenant)+"/"+url.PathEscape(site)+"/jobs")
 		}
 	case strings.HasSuffix(host, ".bamboohr.com"):
 		sub := strings.TrimSuffix(host, ".bamboohr.com")

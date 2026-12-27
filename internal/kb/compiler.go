@@ -364,7 +364,10 @@ func discoverBaseTemplates(kbDir string) []domain.BaseTemplate {
 	var out []domain.BaseTemplate
 	err := filepath.WalkDir(tplDir, func(path string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			return walkErr
+			if d != nil && d.IsDir() {
+				return fs.SkipDir
+			}
+			return nil //nolint:nilerr // skip unreadable entries and continue scanning siblings
 		}
 		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil

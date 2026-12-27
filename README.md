@@ -303,8 +303,10 @@ make test
 make clean
 ```
 
-PostgreSQL integration tests run automatically when `JOBMATE_TEST_PG_URL` points at a test database (skipped otherwise):
+PostgreSQL integration tests run automatically when `JOBMATE_TEST_DATABASE_URL` (store/backup tests) and `JOBMATE_TEST_PG_URL` (API server test) point at a test database (skipped otherwise):
 
 ```bash
-JOBMATE_TEST_PG_URL="postgres://jobmate:jobmate@127.0.0.1:5432/jobmate_test?sslmode=disable" make test
+JOBMATE_TEST_DATABASE_URL="postgres://jobmate:jobmate@127.0.0.1:5432/jobmate_test?sslmode=disable" \
+JOBMATE_TEST_PG_URL="postgres://jobmate:jobmate@127.0.0.1:5432/jobmate_test?sslmode=disable" \
+make test
 ```

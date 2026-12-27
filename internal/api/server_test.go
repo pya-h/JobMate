@@ -386,6 +386,7 @@ func TestSSEServerUserIsolation(t *testing.T) {
 	defer srv.Close()
 
 	srv.Hub().Emit(app.Event{Kind: app.EventProgress, Stage: "s", Message: "bob-secret", UserSlug: "bob"})
+	srv.Hub().Emit(app.Event{Kind: app.EventWarning, Stage: "lock", Message: "unscoped-secret", UserSlug: ""})
 	srv.Hub().Emit(app.Event{Kind: app.EventProgress, Stage: "s", Message: "alice-visible", UserSlug: "alice"})
 
 	ts := httptest.NewServer(srv.Handler())
@@ -407,8 +408,8 @@ func TestSSEServerUserIsolation(t *testing.T) {
 	scanner := bufio.NewScanner(resp.Body)
 	for scanner.Scan() {
 		line := scanner.Text()
-		if strings.Contains(line, "bob-secret") {
-			t.Fatalf("cross-user SSE leak: received bob event for alice")
+		if strings.Contains(line, "bob-secret") || strings.Contains(line, "unscoped-secret") {
+			t.Fatalf("cross-user SSE leak: received disallowed event for alice: %q", line)
 		}
 		if strings.Contains(line, "alice-visible") {
 			return
@@ -499,4 +500,82 @@ func TestPostgresDBExportImportStreamingAndLockSafety(t *testing.T) {
 		t.Fatalf("expected CLI lock acquired after release: %v %v", acquired3, err)
 	}
 	_ = pg.ReleaseLock(ctx, user.ID, "pipeline", "cli-2")
+}
+
+func TestSecurityHostCSPPayloadAndUnknownFields(t *testing.T) {
+	root := t.TempDir()
+	svc := newTestService(t, root)
+	srv, err := NewServer(svc, ServerConfig{Host: DefaultHost, Port: DefaultPort, DefaultUserSlug: "sec"}, ui.Assets)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	// DNS-rebinding Host header must be rejected on unauthenticated loopback binds.
+	rebindReq := httptest.NewRequest(http.MethodGet, "/api/v1/status", nil)
+	rebindReq.Host = "attacker.example:7420"
+	rebindRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rebindRec, rebindReq)
+	if rebindRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-loopback Host header, got %d %s", rebindRec.Code, rebindRec.Body.String())
+	}
+
+	// Unknown JSON fields and oversized JSON payloads must be rejected strictly.
+	unknownReq := loopbackRequest(http.MethodPost, "/api/v1/facts?user=sec", bytes.NewBufferString(`{"text":"hi","bogus":1}`))
+	unknownReq.Header.Set("Content-Type", "application/json")
+	unknownRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(unknownRec, unknownReq)
+	if unknownRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unknown JSON field, got %d %s", unknownRec.Code, unknownRec.Body.String())
+	}
+
+	huge := `{"text":"` + strings.Repeat("a", maxJSONRequestSize+1024) + `"}`
+	hugeReq := loopbackRequest(http.MethodPost, "/api/v1/facts?user=sec", strings.NewReader(huge))
+	hugeReq.Header.Set("Content-Type", "application/json")
+	hugeRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(hugeRec, hugeReq)
+	if hugeRec.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("expected 413 for oversized JSON body, got %d %s", hugeRec.Code, hugeRec.Body.String())
+	}
+
+	// Deliverable HTML previews must carry strict sandbox CSP; prep-app allows scripts without allow-same-origin.
+	bundleDir := filepath.Join(root, "sec", "output", "pending", "demo-bundle")
+	if err := os.MkdirAll(filepath.Join(bundleDir, "prep-app"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "resume.html"), []byte("<html><body>Resume</body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bundleDir, "prep-app", "index.html"), []byte("<html><body>Prep</body></html>"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	resRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(resRec, loopbackRequest(http.MethodGet, "/api/v1/applications/demo-bundle/files/resume.html?user=sec", nil))
+	if resRec.Code != http.StatusOK {
+		t.Fatalf("resume.html preview failed: %d", resRec.Code)
+	}
+	resCSP := resRec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(resCSP, "sandbox;") || strings.Contains(resCSP, "allow-scripts") || strings.Contains(resCSP, "allow-same-origin") {
+		t.Fatalf("unexpected resume.html CSP: %q", resCSP)
+	}
+
+	prepRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(prepRec, loopbackRequest(http.MethodGet, "/api/v1/applications/demo-bundle/files/prep-app/index.html?user=sec", nil))
+	if prepRec.Code != http.StatusOK {
+		t.Fatalf("prep-app preview failed: %d", prepRec.Code)
+	}
+	prepCSP := prepRec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(prepCSP, "sandbox allow-scripts;") || strings.Contains(prepCSP, "allow-same-origin") {
+		t.Fatalf("unexpected prep-app CSP: %q", prepCSP)
+	}
+
+	// HTTP pull-packs must reject file paths escaping state/packs/.
+	packReq := loopbackRequest(http.MethodPost, "/api/v1/sources/pull-packs?user=sec", bytes.NewBufferString(`{"file_path":"../../../etc/passwd"}`))
+	packReq.Header.Set("Content-Type", "application/json")
+	packRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(packRec, packReq)
+	if packRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for escaping pack file_path, got %d %s", packRec.Code, packRec.Body.String())
+	}
 }

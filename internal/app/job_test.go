@@ -128,6 +128,7 @@ func TestProcessJobURLAndAuditEndToEnd(t *testing.T) {
 		OfflineLinks:      true,
 		DeterministicOnly: true,
 		Fetcher:           fetch.NewFetcher(fetch.Options{Now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }, HTTPClient: testHTTPClient()}),
+		FormHTTPClient:    testHTTPClient(),
 		PrintEngine:       fakeEngine{},
 		Now:               func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) },
 	})
@@ -217,6 +218,7 @@ I build dependable Go backends.
 		OfflineLinks:      true,
 		DeterministicOnly: true,
 		Fetcher:           fetch.NewFetcher(fetch.Options{Now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }, HTTPClient: testHTTPClient()}),
+		FormHTTPClient:    testHTTPClient(),
 		Now:               func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) },
 	})
 	if err != nil {
