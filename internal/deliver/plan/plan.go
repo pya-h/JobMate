@@ -980,8 +980,7 @@ func fitAnswerLimits(text string, maxChars, maxWords int) string {
 	}
 	if maxChars > 0 {
 		if uniseg.GraphemeClusterCount(out) > maxChars {
-			var gr uniseg.Graphemes
-			gr.Init(out)
+			gr := uniseg.NewGraphemes(out)
 			lastSafe := 0
 			count := 0
 			var builder strings.Builder

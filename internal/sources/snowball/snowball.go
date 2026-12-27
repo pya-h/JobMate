@@ -147,9 +147,6 @@ func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
 			if _, skipT := ignoredSlugs[strings.ToLower(tenant)]; skipT {
 				return registry.Source{}, false
 			}
-			if _, skipS := ignoredSlugs[strings.ToLower(site)]; skipS {
-				return registry.Source{}, false
-			}
 			if site != "" && site != "job" && site != "details" {
 				return makeSrc("workday", tenant+"-"+site, "https://"+host+"/wday/cxs/"+url.PathEscape(tenant)+"/"+url.PathEscape(site)+"/jobs")
 			}

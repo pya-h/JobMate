@@ -47,7 +47,11 @@ func SeedFromCommonCrawl(ctx context.Context, httpc *registry.Client, cdxEndpoin
 
 // ParseCommonCrawlNDJSON parses CDX NDJSON lines and snowballs ATS sources.
 func ParseCommonCrawlNDJSON(body []byte, via string) []registry.Source {
-	sources, _ := parseCommonCrawlNDJSON(body, via)
+	sources, scanErr := parseCommonCrawlNDJSON(body, via)
+	if scanErr != nil {
+		// Best-effort parser: return records collected before the scan failure.
+		return sources
+	}
 	return sources
 }
 

@@ -3,11 +3,13 @@ package kb
 import (
 	"archive/zip"
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"unicode/utf8"
@@ -180,18 +182,26 @@ func CommitStaged(stagingDir, kbDir string) ([]string, error) {
 
 func pruneEmptyDirs(root string) {
 	var dirs []string
-	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err == nil && d.IsDir() && p != root {
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() && p != root {
 			dirs = append(dirs, p)
 		}
 		return nil
 	})
-	for i := len(dirs) - 1; i >= 0; i-- {
-		_ = os.Remove(dirs[i])
+	if err != nil {
+		return
+	}
+	for _, dir := range slices.Backward(dirs) {
+		if rmErr := os.Remove(dir); rmErr != nil {
+			continue // non-empty directories are expected to remain
+		}
 	}
 }
 
-func writeFileAtomic(dst string, data []byte) error {
+func writeFileAtomic(dst string, data []byte) (retErr error) {
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return fmt.Errorf("mkdir %s: %w", filepath.Dir(dst), err)
 	}
@@ -203,15 +213,21 @@ func writeFileAtomic(dst string, data []byte) error {
 	ok := false
 	defer func() {
 		if !ok {
-			_ = os.Remove(tmpName)
+			if rmErr := os.Remove(tmpName); rmErr != nil && !os.IsNotExist(rmErr) && retErr == nil {
+				retErr = fmt.Errorf("cleanup temp file: %w", rmErr)
+			}
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+		if cErr := tmp.Close(); cErr != nil {
+			return fmt.Errorf("write temp file: %w", errors.Join(err, fmt.Errorf("close temp: %w", cErr)))
+		}
 		return fmt.Errorf("write temp file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+		if cErr := tmp.Close(); cErr != nil {
+			return fmt.Errorf("sync temp file: %w", errors.Join(err, fmt.Errorf("close temp: %w", cErr)))
+		}
 		return fmt.Errorf("sync temp file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {
@@ -228,7 +244,7 @@ const maxZipCompressionRatio = 100
 
 // ExtractZipUpload safely unpacks a KB archive into kbDir with zip-slip,
 // symlink, extension-allowlist, UTF-8, and zip-bomb protections.
-func ExtractZipUpload(zipPath, kbDir string, limits UploadLimits) ([]string, error) {
+func ExtractZipUpload(zipPath, kbDir string, limits UploadLimits) (paths []string, retErr error) {
 	if limits.MaxFiles <= 0 || limits.MaxFileBytes <= 0 || limits.MaxTotalBytes <= 0 {
 		limits = DefaultUploadLimits()
 	}
@@ -243,7 +259,11 @@ func ExtractZipUpload(zipPath, kbDir string, limits UploadLimits) ([]string, err
 	if err != nil {
 		return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "invalid zip archive", err)
 	}
-	defer func() { _ = zr.Close() }()
+	defer func() {
+		if closeErr := zr.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close zip archive: %w", closeErr)
+		}
+	}()
 	return extractZipReader(&zr.Reader, kbDir, limits)
 }
 

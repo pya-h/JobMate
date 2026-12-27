@@ -35,6 +35,9 @@ const (
 	maxTarEntries               = 64
 	maxManifestBytes            = 1 * 1024 * 1024
 	mergeBatchSize              = 500
+
+	// legacyTarTypeReg is the historical zero-byte regular-file tar type.
+	legacyTarTypeReg byte = 0
 )
 
 type Manifest struct {
@@ -581,7 +584,7 @@ func importTarZst(ctx context.Context, tx pgx.Tx, targetUserID int64, mode strin
 		if entries > maxTarEntries {
 			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "tar archive exceeds maximum entry count", domain.ErrValidationFailed)
 		}
-		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != legacyTarTypeReg {
 			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("disallowed tar entry type %d for %q", hdr.Typeflag, hdr.Name), domain.ErrValidationFailed)
 		}
 		if err := validateRawTarName(hdr.Name); err != nil {
@@ -708,7 +711,9 @@ func loadTableJSONL(ctx context.Context, tx pgx.Tx, targetUserID int64, mode str
 		br := tx.SendBatch(ctx, batch)
 		for range batch.Len() {
 			if _, err := br.Exec(); err != nil {
-				_ = br.Close()
+				if closeErr := br.Close(); closeErr != nil {
+					err = errors.Join(err, closeErr)
+				}
 				return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("upsert %s", td.name), err)
 			}
 		}
@@ -885,7 +890,9 @@ func streamJSONTables(ctx context.Context, dec *json.Decoder, tx pgx.Tx, targetU
 				br := tx.SendBatch(ctx, batch)
 				for range batch.Len() {
 					if _, err := br.Exec(); err != nil {
-						_ = br.Close()
+						if closeErr := br.Close(); closeErr != nil {
+							err = errors.Join(err, closeErr)
+						}
 						return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("upsert %s", td.name), err)
 					}
 				}

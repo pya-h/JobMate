@@ -6,7 +6,6 @@ package fetch
 import (
 	"bytes"
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"encoding/xml"
 	"errors"
@@ -22,7 +21,6 @@ import (
 
 	"github.com/markusmobius/go-trafilatura/v2"
 	"golang.org/x/net/html"
-	"lukechampine.com/blake3"
 
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -1055,41 +1053,6 @@ func isDirectATSSeed(ats string) bool {
 	default:
 		return false
 	}
-}
-
-func computeSimHash64(text string) uint64 {
-	words := strings.Fields(strings.ToLower(text))
-	if len(words) == 0 {
-		return 0
-	}
-	var weights [64]int
-	addShingle := func(s string) {
-		sum := blake3.Sum256([]byte(s))
-		h := binary.LittleEndian.Uint64(sum[:8])
-		for bit := 0; bit < 64; bit++ {
-			if (h>>bit)&1 == 1 {
-				weights[bit]++
-			} else {
-				weights[bit]--
-			}
-		}
-	}
-	if len(words) < 3 {
-		for _, w := range words {
-			addShingle(w)
-		}
-	} else {
-		for i := 0; i <= len(words)-3; i++ {
-			addShingle(words[i] + " " + words[i+1] + " " + words[i+2])
-		}
-	}
-	var out uint64
-	for bit := 0; bit < 64; bit++ {
-		if weights[bit] > 0 {
-			out |= uint64(1) << bit
-		}
-	}
-	return out
 }
 
 func htmlToCleanText(raw string) string {

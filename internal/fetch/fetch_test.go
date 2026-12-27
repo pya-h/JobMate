@@ -10,6 +10,7 @@ import (
 
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/fetch"
+	"github.com/pya-h/JobMate/internal/netguard"
 	"github.com/pya-h/JobMate/internal/testkit"
 )
 
@@ -19,6 +20,13 @@ func TestMain(m *testing.M) {
 
 func fixedNow() time.Time {
 	return testkit.FixedUTC
+}
+
+func testHTTPClient() *http.Client {
+	return netguard.NewHTTPClient(30*time.Second, netguard.Options{
+		AllowLoopback: true,
+		AllowPrivate:  true,
+	})
 }
 
 func TestResolveATSProbe(t *testing.T) {
@@ -274,7 +282,7 @@ func TestFetchJobErrorKinds(t *testing.T) {
 			w.WriteHeader(tc.code)
 			_, _ = w.Write([]byte(tc.body))
 		}))
-		f := fetch.NewFetcher(fetch.Options{Now: fixedNow})
+		f := fetch.NewFetcher(fetch.Options{Now: fixedNow, HTTPClient: testHTTPClient()})
 		_, ok, err := f.FetchJob(context.Background(), srv.URL)
 		srv.Close()
 		if ok || !domain.IsKind(err, tc.want) {
@@ -372,7 +380,7 @@ func TestSingleJobATSProbesAndHTTPDateRetryAfter(t *testing.T) {
 		_, _ = w.Write([]byte("slow"))
 	}))
 	defer srv.Close()
-	f := fetch.NewFetcher(fetch.Options{Now: fixedNow})
+	f := fetch.NewFetcher(fetch.Options{Now: fixedNow, HTTPClient: testHTTPClient()})
 	_, ok, err := f.FetchJob(context.Background(), srv.URL)
 	if ok || !domain.IsKind(err, domain.ErrKindRateLimited) {
 		t.Fatalf("expected rate limit error, got ok=%v err=%v", ok, err)

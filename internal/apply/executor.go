@@ -429,7 +429,7 @@ func TransitionFolder(ws workspace.Paths, slug, targetRoot string) (string, erro
 	return dst, nil
 }
 
-func copyDirAtomicAndRemove(src, dst string) error {
+func copyDirAtomicAndRemove(src, dst string) (retErr error) {
 	stage, err := os.MkdirTemp(filepath.Dir(dst), ".move-*")
 	if err != nil {
 		return fmt.Errorf("create staging dir: %w", err)
@@ -437,7 +437,9 @@ func copyDirAtomicAndRemove(src, dst string) error {
 	ok := false
 	defer func() {
 		if !ok {
-			_ = os.RemoveAll(stage)
+			if rmErr := os.RemoveAll(stage); rmErr != nil && retErr == nil {
+				retErr = fmt.Errorf("cleanup staging dir: %w", rmErr)
+			}
 		}
 	}()
 	err = filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
@@ -464,18 +466,23 @@ func copyDirAtomicAndRemove(src, dst string) error {
 		}
 		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
 		if err != nil {
-			_ = in.Close()
+			if closeErr := in.Close(); closeErr != nil {
+				return fmt.Errorf("create %s: %w", rel, errors.Join(err, fmt.Errorf("close input: %w", closeErr)))
+			}
 			return fmt.Errorf("create %s: %w", rel, err)
 		}
 		_, cpErr := io.Copy(out, in)
-		_ = in.Close()
+		inErr := in.Close()
 		syncErr := out.Sync()
 		closeErr := out.Close()
 		if cpErr != nil {
-			return fmt.Errorf("copy %s: %w", rel, cpErr)
+			return fmt.Errorf("copy %s: %w", rel, errors.Join(cpErr, inErr, syncErr, closeErr))
+		}
+		if inErr != nil {
+			return fmt.Errorf("close input %s: %w", rel, inErr)
 		}
 		if syncErr != nil {
-			return fmt.Errorf("sync %s: %w", rel, syncErr)
+			return fmt.Errorf("sync %s: %w", rel, errors.Join(syncErr, closeErr))
 		}
 		if closeErr != nil {
 			return fmt.Errorf("close %s: %w", rel, closeErr)
@@ -483,7 +490,7 @@ func copyDirAtomicAndRemove(src, dst string) error {
 		return nil
 	})
 	if err != nil {
-		return err
+		return fmt.Errorf("walk copy source: %w", err)
 	}
 	syncDir(stage)
 	if err := os.Rename(stage, dst); err != nil {
@@ -501,8 +508,12 @@ func syncDir(dir string) {
 	if err != nil {
 		return
 	}
-	_ = f.Sync()
-	_ = f.Close()
+	if syncErr := f.Sync(); syncErr != nil {
+		_ = syncErr // best-effort durability sync; rename already succeeded
+	}
+	if closeErr := f.Close(); closeErr != nil {
+		_ = closeErr
+	}
 }
 
 func makeHandoff(bundleDir string, req Request, status string, blocker domain.BlockerCode, detail string, prefill []PrefillField) HandoffPayload {

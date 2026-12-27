@@ -71,7 +71,7 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "no-referrer")
 		// SAMEORIGIN permits embedding resume.pdf previews inside the UI.
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
-		if !(strings.HasPrefix(r.URL.Path, "/api/v1/applications/") && strings.Contains(r.URL.Path, "/files/")) {
+		if !strings.HasPrefix(r.URL.Path, "/api/v1/applications/") || !strings.Contains(r.URL.Path, "/files/") {
 			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self' blob:; img-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
 		}
 		if hasDotDotSegment(r.URL.Path) || hasDotDotSegment(r.URL.RawPath) {

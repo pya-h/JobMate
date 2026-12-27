@@ -92,7 +92,7 @@ func writeAtomic(path string, data []byte) error {
 	if _, err := tmp.Write(data); err != nil {
 		if cErr := tmp.Close(); cErr != nil {
 			cleanup()
-			return fmt.Errorf("write temp file: %w", err)
+			return fmt.Errorf("write temp file: %w (close temp: %w)", err, cErr)
 		}
 		cleanup()
 		return fmt.Errorf("write temp file: %w", err)
@@ -100,7 +100,7 @@ func writeAtomic(path string, data []byte) error {
 	if err := tmp.Chmod(0o600); err != nil {
 		if cErr := tmp.Close(); cErr != nil {
 			cleanup()
-			return fmt.Errorf("chmod temp file: %w", err)
+			return fmt.Errorf("chmod temp file: %w (close temp: %w)", err, cErr)
 		}
 		cleanup()
 		return fmt.Errorf("chmod temp file: %w", err)
@@ -108,7 +108,7 @@ func writeAtomic(path string, data []byte) error {
 	if err := tmp.Sync(); err != nil {
 		if cErr := tmp.Close(); cErr != nil {
 			cleanup()
-			return fmt.Errorf("sync temp file: %w", err)
+			return fmt.Errorf("sync temp file: %w (close temp: %w)", err, cErr)
 		}
 		cleanup()
 		return fmt.Errorf("sync temp file: %w", err)
@@ -122,8 +122,12 @@ func writeAtomic(path string, data []byte) error {
 		return fmt.Errorf("rename temp file: %w", err)
 	}
 	if df, dErr := os.Open(dir); dErr == nil {
-		_ = df.Sync()
-		_ = df.Close()
+		if syncErr := df.Sync(); syncErr != nil {
+			_ = syncErr // best-effort directory durability sync; rename already succeeded
+		}
+		if closeErr := df.Close(); closeErr != nil {
+			_ = closeErr
+		}
 	}
 	return nil
 }

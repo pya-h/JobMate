@@ -39,7 +39,11 @@ func NewHTTPClient(timeout time.Duration, opts Options) *http.Client {
 	if opts.MaxRedirects <= 0 {
 		opts.MaxRedirects = DefaultMaxRedirects
 	}
-	base := http.DefaultTransport.(*http.Transport).Clone()
+	baseTransport, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		baseTransport = &http.Transport{}
+	}
+	base := baseTransport.Clone()
 	base.DialContext = SafeDialContext(opts)
 	return &http.Client{
 		Timeout:   timeout,

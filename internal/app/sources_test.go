@@ -10,10 +10,26 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/netguard"
 	"github.com/pya-h/JobMate/internal/sources/packs"
 	"github.com/pya-h/JobMate/internal/sources/registry"
 	"github.com/pya-h/JobMate/internal/workspace"
 )
+
+func testHTTPClient() *http.Client {
+	return netguard.NewHTTPClient(10*time.Second, netguard.Options{
+		AllowLoopback: true,
+		AllowPrivate:  true,
+	})
+}
+
+func testRegistryClient() *registry.Client {
+	return registry.NewClient(registry.ClientOptions{
+		HTTPClient:  testHTTPClient(),
+		MinInterval: 0,
+		JitterMax:   0,
+	})
+}
 
 func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 	tmp := t.TempDir()
@@ -61,10 +77,12 @@ func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 	}
 
 	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	httpc := testRegistryClient()
 	res1, err := svc.DiscoverJobs(context.Background(), "disc-user", DiscoverOptions{
-		SourceIDs: []string{added.ID},
-		NoRefresh: true,
-		Now:       func() time.Time { return now },
+		SourceIDs:  []string{added.ID},
+		NoRefresh:  true,
+		HTTPClient: httpc,
+		Now:        func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("DiscoverJobs 1: %v", err)
@@ -81,9 +99,10 @@ func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 
 	// Second run with same source ID sends ETag and receives 304 Not Modified.
 	res2, err := svc.DiscoverJobs(context.Background(), "disc-user", DiscoverOptions{
-		SourceIDs: []string{added.ID},
-		NoRefresh: true,
-		Now:       func() time.Time { return now.Add(time.Hour) },
+		SourceIDs:  []string{added.ID},
+		NoRefresh:  true,
+		HTTPClient: httpc,
+		Now:        func() time.Time { return now.Add(time.Hour) },
 	})
 	if err != nil {
 		t.Fatalf("DiscoverJobs 2: %v", err)
@@ -94,8 +113,9 @@ func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 
 	// Registry pack accept + corrupt pack reject.
 	pr, err := svc.PullRegistryPacks(context.Background(), "disc-user", PullPacksOptions{
-		URL: srv.URL + "/pack.json",
-		Now: func() time.Time { return now },
+		URL:        srv.URL + "/pack.json",
+		HTTPClient: testHTTPClient(),
+		Now:        func() time.Time { return now },
 	})
 	if err != nil {
 		t.Fatalf("PullRegistryPacks: %v", err)
@@ -127,9 +147,10 @@ func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 		t.Fatalf("AddSource 2: %v", err)
 	}
 	if _, err := svc.DiscoverJobs(context.Background(), "disc-user", DiscoverOptions{
-		SourceIDs: []string{added2.ID},
-		NoRefresh: true,
-		Now:       func() time.Time { return now.Add(2 * time.Hour) },
+		SourceIDs:  []string{added2.ID},
+		NoRefresh:  true,
+		HTTPClient: httpc,
+		Now:        func() time.Time { return now.Add(2 * time.Hour) },
 	}); err != nil {
 		t.Fatalf("DiscoverJobs 3: %v", err)
 	}
@@ -202,8 +223,9 @@ func TestConfigCustomSourcesAndFullPackExtensions(t *testing.T) {
 	}
 
 	res, err := svc.DiscoverJobs(context.Background(), "cfg-src", DiscoverOptions{
-		SourceIDs: []string{customID},
-		NoRefresh: true,
+		SourceIDs:  []string{customID},
+		NoRefresh:  true,
+		HTTPClient: testRegistryClient(),
 	})
 	if err != nil {
 		t.Fatalf("DiscoverJobs custom rss_atom: %v", err)
@@ -212,7 +234,7 @@ func TestConfigCustomSourcesAndFullPackExtensions(t *testing.T) {
 		t.Fatalf("expected 1 custom rss_atom job discovered, got %+v", res)
 	}
 
-	if _, err := svc.PullRegistryPacks(context.Background(), "cfg-src", PullPacksOptions{URL: srv.URL + "/ext-pack.json"}); err != nil {
+	if _, err := svc.PullRegistryPacks(context.Background(), "cfg-src", PullPacksOptions{URL: srv.URL + "/ext-pack.json", HTTPClient: testHTTPClient()}); err != nil {
 		t.Fatalf("PullRegistryPacks ext-pack: %v", err)
 	}
 	ext := loadLocalPackExtensions(ws)

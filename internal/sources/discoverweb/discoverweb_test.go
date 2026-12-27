@@ -10,12 +10,25 @@ import (
 
 	"go.uber.org/goleak"
 
+	"github.com/pya-h/JobMate/internal/netguard"
 	"github.com/pya-h/JobMate/internal/sources/adapters"
 	"github.com/pya-h/JobMate/internal/sources/registry"
 )
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+func testRegistryClient() *registry.Client {
+	return registry.NewClient(registry.ClientOptions{
+		RespectRobots: true,
+		MinInterval:   0,
+		JitterMax:     0,
+		HTTPClient: netguard.NewHTTPClient(10*time.Second, netguard.Options{
+			AllowLoopback: true,
+			AllowPrivate:  true,
+		}),
+	})
 }
 
 type mockSearch struct{ hits []SearchHit }
@@ -44,7 +57,7 @@ func TestDiscoverWebPromotesValidAndPrunesDead(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	httpc := registry.NewClient(registry.ClientOptions{RespectRobots: true, MinInterval: 0, JitterMax: 0})
+	httpc := testRegistryClient()
 	runner := adapters.NewRunner(adapters.RunnerOptions{})
 	deadSrc := registry.Source{
 		ID:           "dead-source",

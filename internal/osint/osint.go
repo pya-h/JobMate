@@ -362,6 +362,14 @@ func Research(ctx context.Context, router *search.Router, req ResearchRequest) (
 			mergeSynthesisText(&res.Brief, cRes.FinalText)
 			if cRes.FinalVerdict != "" {
 				res.EligibilityVerdict = domain.EligibilityStatus(cRes.FinalVerdict)
+				switch res.EligibilityVerdict {
+				case domain.EligibilityIneligible:
+					res.Brief.USEUNexusRisk = "high"
+				case domain.EligibilityEligible:
+					res.Brief.USEUNexusRisk = "low"
+				case domain.EligibilityNeedsDeepResearch:
+					res.Brief.USEUNexusRisk = "review_required"
+				}
 			}
 			return res, nil
 		}

@@ -29,6 +29,12 @@ func TestMain(m *testing.M) {
 	testkit.VerifyNoLeaks(m)
 }
 
+func loopbackRequest(method, target string, body io.Reader) *http.Request {
+	req := httptest.NewRequest(method, target, body)
+	req.Host = "127.0.0.1:7420"
+	return req
+}
+
 func newTestService(t *testing.T, root string) *app.Service {
 	t.Helper()
 	svc := app.NewService(app.Options{
@@ -147,7 +153,7 @@ func TestEndpointsKBPortfolioJobsAndDeliverables(t *testing.T) {
 			}
 			r = bytes.NewReader(b)
 		}
-		req := httptest.NewRequest(method, path, r)
+		req := loopbackRequest(method, path, r)
 		if body != nil {
 			req.Header.Set("Content-Type", "application/json")
 		}
@@ -189,7 +195,7 @@ func TestEndpointsKBPortfolioJobsAndDeliverables(t *testing.T) {
 			t.Fatalf("write form file: %v", wErr)
 		}
 		mw.Close()
-		req := httptest.NewRequest(http.MethodPost, endpoint, &buf)
+		req := loopbackRequest(http.MethodPost, endpoint, &buf)
 		req.Header.Set("Content-Type", mw.FormDataContentType())
 		rec := httptest.NewRecorder()
 		srv.Handler().ServeHTTP(rec, req)
@@ -447,11 +453,11 @@ func TestPostgresDBExportImportStreamingAndLockSafety(t *testing.T) {
 
 	// Seed user + project.
 	rec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/init?user=pg-api-test", nil))
+	srv.Handler().ServeHTTP(rec, loopbackRequest(http.MethodPost, "/api/v1/init?user=pg-api-test", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("init failed: %d %s", rec.Code, rec.Body.String())
 	}
-	addReq := httptest.NewRequest(http.MethodPost, "/api/v1/projects?user=pg-api-test", bytes.NewBufferString(`{"title":"BackupProj","summary":"Stream roundtrip"}`))
+	addReq := loopbackRequest(http.MethodPost, "/api/v1/projects?user=pg-api-test", bytes.NewBufferString(`{"title":"BackupProj","summary":"Stream roundtrip"}`))
 	addReq.Header.Set("Content-Type", "application/json")
 	rec = httptest.NewRecorder()
 	srv.Handler().ServeHTTP(rec, addReq)
@@ -461,11 +467,11 @@ func TestPostgresDBExportImportStreamingAndLockSafety(t *testing.T) {
 
 	// Verify tar.zst export -> import streaming round-trip.
 	expRec := httptest.NewRecorder()
-	srv.Handler().ServeHTTP(expRec, httptest.NewRequest(http.MethodGet, "/api/v1/db/export?user=pg-api-test&format=tar.zst", nil))
+	srv.Handler().ServeHTTP(expRec, loopbackRequest(http.MethodGet, "/api/v1/db/export?user=pg-api-test&format=tar.zst", nil))
 	if expRec.Code != http.StatusOK || expRec.Body.Len() == 0 {
 		t.Fatalf("export tar.zst failed: %d %s", expRec.Code, expRec.Body.String())
 	}
-	impReq := httptest.NewRequest(http.MethodPost, "/api/v1/db/import?user=pg-api-test&format=tar.zst&mode=merge", bytes.NewReader(expRec.Body.Bytes()))
+	impReq := loopbackRequest(http.MethodPost, "/api/v1/db/import?user=pg-api-test&format=tar.zst&mode=merge", bytes.NewReader(expRec.Body.Bytes()))
 	impRec := httptest.NewRecorder()
 	srv.Handler().ServeHTTP(impRec, impReq)
 	if impRec.Code != http.StatusOK {

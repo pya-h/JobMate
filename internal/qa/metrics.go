@@ -146,18 +146,6 @@ func allowedMetricsForEntity(entityID, fullRef string, kb domain.CompiledKB) map
 			addText(b.Text)
 		}
 	}
-	for _, p := range kb.Projects {
-		if p.ID == currentEntity {
-			continue
-		}
-		for _, b := range p.Bullets {
-			for _, m := range extractMetrics(b.Text) {
-				if normalizeMetric(m) == normMetric {
-					return p.ID
-				}
-			}
-		}
-	}
 	for _, pp := range kb.ProudProjects {
 		if pp.ID != entityID {
 			continue

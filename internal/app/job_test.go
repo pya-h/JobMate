@@ -16,7 +16,15 @@ import (
 	"github.com/pya-h/JobMate/internal/app"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/fetch"
+	"github.com/pya-h/JobMate/internal/netguard"
 )
+
+func testHTTPClient() *http.Client {
+	return netguard.NewHTTPClient(10*time.Second, netguard.Options{
+		AllowLoopback: true,
+		AllowPrivate:  true,
+	})
+}
 
 type fakeEngine struct{}
 
@@ -119,7 +127,7 @@ func TestProcessJobURLAndAuditEndToEnd(t *testing.T) {
 	res, err := svc.ProcessJobURL(context.Background(), "dev", srv.URL, app.JobOptions{
 		OfflineLinks:      true,
 		DeterministicOnly: true,
-		Fetcher:           fetch.NewFetcher(fetch.Options{Now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }}),
+		Fetcher:           fetch.NewFetcher(fetch.Options{Now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }, HTTPClient: testHTTPClient()}),
 		PrintEngine:       fakeEngine{},
 		Now:               func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) },
 	})
@@ -208,7 +216,7 @@ I build dependable Go backends.
 	res, err := svc.ProcessJobURL(context.Background(), "snow", srv.URL+"/job", app.JobOptions{
 		OfflineLinks:      true,
 		DeterministicOnly: true,
-		Fetcher:           fetch.NewFetcher(fetch.Options{Now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }}),
+		Fetcher:           fetch.NewFetcher(fetch.Options{Now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }, HTTPClient: testHTTPClient()}),
 		Now:               func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) },
 	})
 	if err != nil {

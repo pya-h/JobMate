@@ -341,7 +341,7 @@ func (c SearXNGClient) Search(ctx context.Context, query string, maxResults int)
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, netguard.StatusError("searxng", "searxng", resp, time.Now().UTC())
+		return nil, fmt.Errorf("searxng request: %w", netguard.StatusError("searxng", "searxng", resp, time.Now().UTC()))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
@@ -406,7 +406,7 @@ func (c SerperClient) Search(ctx context.Context, query string, maxResults int) 
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, netguard.StatusError("serper", "serper", resp, time.Now().UTC())
+		return nil, fmt.Errorf("serper request: %w", netguard.StatusError("serper", "serper", resp, time.Now().UTC()))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
@@ -467,7 +467,7 @@ func (c TavilyClient) Search(ctx context.Context, query string, maxResults int) 
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, netguard.StatusError("tavily", "tavily", resp, time.Now().UTC())
+		return nil, fmt.Errorf("tavily request: %w", netguard.StatusError("tavily", "tavily", resp, time.Now().UTC()))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
@@ -526,7 +526,7 @@ func (c BraveClient) Search(ctx context.Context, query string, maxResults int) (
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, netguard.StatusError("brave", "brave", resp, time.Now().UTC())
+		return nil, fmt.Errorf("brave request: %w", netguard.StatusError("brave", "brave", resp, time.Now().UTC()))
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {

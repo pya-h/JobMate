@@ -919,6 +919,7 @@ func normalizeProfileURL(raw string) (*url.URL, bool) {
 	return u, true
 }
 
+var (
 	validRepoPartRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
 	validSHARe      = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 )

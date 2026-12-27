@@ -54,19 +54,19 @@ func newDBCmd(r *Runner) *cobra.Command {
 			manifest, err := r.serviceForFlags().ExportDB(cctx, r.Flags.UserSlug, exportFmt, tmp)
 			if err != nil {
 				if cErr := tmp.Close(); cErr != nil {
-					return fmt.Errorf("db export: %w (close temp: %v)", err, cErr)
+					return fmt.Errorf("db export: %w (close temp: %w)", err, cErr)
 				}
 				return fmt.Errorf("db export: %w", err)
 			}
 			if err := tmp.Chmod(0o600); err != nil {
 				if cErr := tmp.Close(); cErr != nil {
-					return fmt.Errorf("chmod export file: %w (close temp: %v)", err, cErr)
+					return fmt.Errorf("chmod export file: %w (close temp: %w)", err, cErr)
 				}
 				return fmt.Errorf("chmod export file: %w", err)
 			}
 			if err := tmp.Sync(); err != nil {
 				if cErr := tmp.Close(); cErr != nil {
-					return fmt.Errorf("sync export file: %w (close temp: %v)", err, cErr)
+					return fmt.Errorf("sync export file: %w (close temp: %w)", err, cErr)
 				}
 				return fmt.Errorf("sync export file: %w", err)
 			}

@@ -183,12 +183,16 @@ func FetchFromURL(ctx context.Context, client *http.Client, packURL string, now 
 }
 
 // LoadFromFile reads and verifies a local pack JSON file.
-func LoadFromFile(path string, now time.Time) (LoadedPack, error) {
+func LoadFromFile(path string, now time.Time) (pack LoadedPack, retErr error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return LoadedPack{}, fmt.Errorf("open pack file: %w", err)
 	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close pack file: %w", closeErr)
+		}
+	}()
 	data, err := io.ReadAll(io.LimitReader(f, maxPackBytes+1))
 	if err != nil {
 		return LoadedPack{}, fmt.Errorf("read pack file: %w", err)
@@ -200,12 +204,12 @@ func LoadFromFile(path string, now time.Time) (LoadedPack, error) {
 }
 
 // SaveLocalPayload writes verified pack payload JSON atomically inside stateDir/packs/.
-func SaveLocalPayload(stateDir string, pack LoadedPack) (string, error) {
+func SaveLocalPayload(stateDir string, pack LoadedPack) (outPath string, retErr error) {
 	dir := filepath.Join(stateDir, "packs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create packs dir: %w", err)
 	}
-	outPath := filepath.Join(dir, pack.Record.PackID+".json")
+	outPath = filepath.Join(dir, pack.Record.PackID+".json")
 	data, err := json.MarshalIndent(pack.Payload, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("marshal pack payload: %w", err)
@@ -218,15 +222,21 @@ func SaveLocalPayload(stateDir string, pack LoadedPack) (string, error) {
 	ok := false
 	defer func() {
 		if !ok {
-			_ = os.Remove(tmpName)
+			if rmErr := os.Remove(tmpName); rmErr != nil && !os.IsNotExist(rmErr) && retErr == nil {
+				retErr = fmt.Errorf("cleanup temp pack file: %w", rmErr)
+			}
 		}
 	}()
 	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+		if cErr := tmp.Close(); cErr != nil {
+			return "", fmt.Errorf("write pack file: %w (close temp: %w)", err, cErr)
+		}
 		return "", fmt.Errorf("write pack file: %w", err)
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
+		if cErr := tmp.Close(); cErr != nil {
+			return "", fmt.Errorf("sync pack file: %w (close temp: %w)", err, cErr)
+		}
 		return "", fmt.Errorf("sync pack file: %w", err)
 	}
 	if err := tmp.Close(); err != nil {

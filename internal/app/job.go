@@ -1193,7 +1193,7 @@ func writeBundleAtomically(bundleDir string, files map[string][]byte, resumePDF 
 	if err := os.Rename(tmpDir, bundleDir); err != nil {
 		if bakDir != "" {
 			if rbErr := os.Rename(bakDir, bundleDir); rbErr != nil {
-				return fmt.Errorf("move bundle into place (%v) and rollback failed (%w)", err, rbErr)
+				return fmt.Errorf("move bundle into place (%w) and rollback failed (%w)", err, rbErr)
 			}
 		}
 		return fmt.Errorf("move bundle into place: %w", err)
@@ -1223,7 +1223,7 @@ func copyFileBytes(src, dst string, perm os.FileMode) (retErr error) {
 	}
 	if _, err := io.Copy(out, in); err != nil {
 		if cErr := out.Close(); cErr != nil {
-			return fmt.Errorf("copy %s: %w (close: %v)", src, err, cErr)
+			return fmt.Errorf("copy %s: %w (close: %w)", src, err, cErr)
 		}
 		return fmt.Errorf("copy %s: %w", src, err)
 	}

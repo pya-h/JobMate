@@ -17,9 +17,9 @@ type rule struct {
 }
 
 var (
-	genericEmailRE = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	genericPhoneRE = regexp.MustCompile(`(?:^|[\s,(;])(\+?\d[\d\s().\-]{7,18}\d)(?:$|[\s,.;:)])`)
-	placeholderRE  = regexp.MustCompile(`<(?:PERSON|EMAIL|PHONE|LINK|REDACTED)_\d+>`)
+	genericEmailRE  = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	genericPhoneRE  = regexp.MustCompile(`(?:^|[\s,(;])(\+?\d[\d\s().\-]{7,18}\d)(?:$|[\s,.;:)])`)
+	placeholderRE   = regexp.MustCompile(`<(?:PERSON|EMAIL|PHONE|LINK|REDACTED)_\d+>`)
 	escapedPHPrefix = "<JM_ESC_"
 )
 

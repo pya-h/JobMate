@@ -28,7 +28,7 @@ func (f *fakeHumanizerStore) UpsertLearnedAITell(_ context.Context, _ int64, tel
 	}
 	if prev, ok := f.tells[tell.ID]; ok {
 		prev.HitCount += tell.HitCount
-		prev.Active = prev.Active || tell.Active
+		prev.Active = prev.Active || tell.Active || prev.HitCount >= 2
 		f.tells[tell.ID] = prev
 		return nil
 	}
@@ -143,6 +143,24 @@ func TestLayer4EditDiffLearnerAndNegativeRules(t *testing.T) {
 		t.Fatal("expected dynamic negative prompt rules")
 	}
 	tells, _ := st.ListActiveLearnedAITells(context.Background(), 1)
+	if len(tells) != 0 {
+		t.Fatalf("non-immediate tell should require repeated edits before activation, got %+v", tells)
+	}
+	if _, err := humanize.RecordEdit(
+		context.Background(),
+		st,
+		1,
+		"cover_letter",
+		"openrouter:demo",
+		"I orchestrate synergistic cloud ecosystems for reliable APIs.",
+		"I run reliable Go APIs.",
+	); err != nil {
+		t.Fatalf("RecordEdit 2: %v", err)
+	}
+	tells, _ = st.ListActiveLearnedAITells(context.Background(), 1)
+	if len(tells) == 0 {
+		t.Fatal("expected repeated edit to activate learned tell")
+	}
 	insp := humanize.Inspect("I orchestrate APIs.", humanize.Options{LearnedTells: tells})
 	if len(insp.Findings) == 0 {
 		t.Fatalf("expected learned tell to trigger inspection finding")

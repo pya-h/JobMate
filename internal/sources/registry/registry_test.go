@@ -10,10 +10,18 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 )
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+func testHTTPClient() *http.Client {
+	return netguard.NewHTTPClient(10*time.Second, netguard.Options{
+		AllowLoopback: true,
+		AllowPrivate:  true,
+	})
 }
 
 func TestRobotsParsingAndPrecedence(t *testing.T) {
@@ -56,7 +64,7 @@ func TestConditionalGetAndRobotsEnforcement(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	c := NewClient(ClientOptions{RespectRobots: true, MinInterval: 0, JitterMax: 0})
+	c := NewClient(ClientOptions{HTTPClient: testHTTPClient(), RespectRobots: true, MinInterval: 0, JitterMax: 0})
 	resp1, err := c.Get(context.Background(), srv.URL+"/feed", "application/json", "", "")
 	if err != nil {
 		t.Fatalf("first GET: %v", err)
@@ -101,7 +109,7 @@ func TestApplyPollOutcomeBackoffAndPruning(t *testing.T) {
 
 	// robots.txt disallow pauses politely instead of pruning.
 	seed := Source{ID: "seed:x", Origin: OriginSeed, RefreshIntervalS: DefaultBaseIntervalS, HealthScore: 1.0, Status: StatusActive}
-	robotsErr := domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "disallowed by robots.txt: https://x/api", nil)
+	robotsErr := domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "disallowed by robots.txt: https://x/api", ErrRobotsDisallowed)
 	if pruned := ApplyPollOutcome(&seed, PollOutcome{Err: robotsErr}, now, 2); pruned || seed.Status != StatusPaused {
 		t.Fatalf("expected robots.txt disallow to pause without pruning, pruned=%t status=%s", pruned, seed.Status)
 	}

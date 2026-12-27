@@ -778,7 +778,7 @@ func httpGetBytes(ctx context.Context, hc *http.Client, rawURL string) ([]byte, 
 		return nil, resp.StatusCode, fmt.Errorf("form read body: %w", err)
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
-		return body, resp.StatusCode, netguard.StatusError("form.httpGet", rawURL, resp, time.Now().UTC())
+		return body, resp.StatusCode, fmt.Errorf("form http get: %w", netguard.StatusError("form.httpGet", rawURL, resp, time.Now().UTC()))
 	}
 	return body, resp.StatusCode, nil
 }

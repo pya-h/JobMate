@@ -129,15 +129,19 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 	cctx, cancel := context.WithTimeout(ctx, a.cfg.Timeout)
 	defer cancel()
 
-	sandboxDir, err := os.MkdirTemp("", "jobmate-cliagent-*")
+	baseDir, err := os.MkdirTemp("", "jobmate-cliagent-*")
 	if err != nil {
 		return provider.GenerateResponse{}, fmt.Errorf("create cli_agent sandbox: %w", err)
 	}
 	defer func() {
-		if rmErr := os.RemoveAll(sandboxDir); rmErr != nil {
+		if rmErr := os.RemoveAll(baseDir); rmErr != nil {
 			return
 		}
 	}()
+	sandboxDir := filepath.Join(baseDir, "work")
+	if mkErr := os.MkdirAll(sandboxDir, 0o700); mkErr != nil {
+		return provider.GenerateResponse{}, fmt.Errorf("create cli_agent work dir: %w", mkErr)
+	}
 
 	model := req.Model
 	if model == "" {
@@ -180,7 +184,7 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 		}
 	}
 
-	homeDir := filepath.Join(sandboxDir, "home")
+	homeDir := filepath.Join(baseDir, "home")
 	if err := os.MkdirAll(homeDir, 0o700); err != nil {
 		return provider.GenerateResponse{}, fmt.Errorf("create cli_agent home: %w", err)
 	}

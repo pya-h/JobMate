@@ -350,10 +350,10 @@ func parseBulletLines(body string) []string {
 }
 
 var (
-	htmlCommentRe  = regexp.MustCompile(`(?s)<!--.*?-->`)
-	skillYearsRe   = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(?:y|yr|yrs|year|years)$`)
-	mdLinkRe       = regexp.MustCompile(`^\[([^\]]+)\]\((https?://[^)\s]+)\)$`)
-	contractionRe  = regexp.MustCompile(`(?i)\b(?:n't|'re|'ve|'ll|'d|'m|it's|that's|there's|here's|what's|who's|let's)\b`)
+	htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+	skillYearsRe  = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(?:y|yr|yrs|year|years)$`)
+	mdLinkRe      = regexp.MustCompile(`^\[([^\]]+)\]\((https?://[^)\s]+)\)$`)
+	contractionRe = regexp.MustCompile(`(?i)\b(?:n't|'re|'ve|'ll|'d|'m|it's|that's|there's|here's|what's|who's|let's)\b`)
 )
 
 func discoverBaseTemplates(kbDir string) []domain.BaseTemplate {
@@ -362,17 +362,20 @@ func discoverBaseTemplates(kbDir string) []domain.BaseTemplate {
 		return nil
 	}
 	var out []domain.BaseTemplate
-	_ = filepath.WalkDir(tplDir, func(path string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+	err := filepath.WalkDir(tplDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() || d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		lower := strings.ToLower(d.Name())
 		if !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") {
 			return nil
 		}
-		rel, err := filepath.Rel(kbDir, path)
-		if err != nil {
-			return nil
+		rel, relErr := filepath.Rel(kbDir, path)
+		if relErr != nil {
+			return fmt.Errorf("relative template path: %w", relErr)
 		}
 		kind := "resume"
 		if strings.Contains(lower, "cover") {
@@ -386,6 +389,9 @@ func discoverBaseTemplates(kbDir string) []domain.BaseTemplate {
 		})
 		return nil
 	})
+	if err != nil {
+		return out
+	}
 	sort.Slice(out, func(i, j int) bool { return out[i].HTMLPath < out[j].HTMLPath })
 	return out
 }

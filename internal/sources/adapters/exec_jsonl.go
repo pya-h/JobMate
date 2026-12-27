@@ -31,7 +31,7 @@ type execJSONLAdapter struct {
 
 func (a execJSONLAdapter) Name() string { return "exec_jsonl" }
 
-func (a execJSONLAdapter) Fetch(ctx context.Context, src registry.Source, _ *registry.Client) (FetchResult, error) {
+func (a execJSONLAdapter) Fetch(ctx context.Context, src registry.Source, _ *registry.Client) (res FetchResult, retErr error) {
 	if !a.enabled {
 		return FetchResult{}, domain.NewError(domain.ErrKindAuthRequired, "exec_jsonl", "external plugin execution is disabled", nil)
 	}
@@ -55,7 +55,11 @@ func (a execJSONLAdapter) Fetch(ctx context.Context, src registry.Source, _ *reg
 	if err != nil {
 		return FetchResult{}, fmt.Errorf("exec_jsonl create sandbox: %w", err)
 	}
-	defer func() { _ = os.RemoveAll(sandboxDir) }()
+	defer func() {
+		if rmErr := os.RemoveAll(sandboxDir); rmErr != nil && retErr == nil {
+			retErr = fmt.Errorf("cleanup plugin sandbox: %w", rmErr)
+		}
+	}()
 
 	cmd := exec.CommandContext(runCtx, cmdPath) //nolint:gosec // explicitly opt-in local plugin runner
 	cmd.Dir = sandboxDir
@@ -71,7 +75,7 @@ func (a execJSONLAdapter) Fetch(ctx context.Context, src registry.Source, _ *reg
 	}
 
 	now := a.now()
-	res := FetchResult{StatusCode: 200}
+	res = FetchResult{StatusCode: 200}
 	sc := bufio.NewScanner(bytes.NewReader(outBuf.Bytes()))
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {

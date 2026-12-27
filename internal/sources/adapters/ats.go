@@ -409,7 +409,7 @@ func (a personioAdapter) Fetch(ctx context.Context, src registry.Source, httpc *
 	if err := xml.Unmarshal(resp.Body, &doc); err != nil {
 		return res, domain.NewError(domain.ErrKindValidationFailed, "personio", "invalid xml", err)
 	}
-	base := src.EndpointURL
+	var base string
 	if pu, err := url.Parse(src.EndpointURL); err == nil {
 		pu.RawQuery = ""
 		pu.Fragment = ""

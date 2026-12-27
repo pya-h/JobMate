@@ -292,7 +292,7 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 	}
 
 	if err := netguard.ValidateURL(u, netguard.Options{AllowLoopback: true}); err != nil {
-		return "", "", err
+		return "", "", fmt.Errorf("validate page URL: %w", err)
 	}
 	if r.httpClient == nil {
 		r.httpClient = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{})

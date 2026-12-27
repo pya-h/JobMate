@@ -12,11 +12,22 @@ import (
 	"go.uber.org/goleak"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 	"github.com/pya-h/JobMate/internal/sources/registry"
 )
 
 func TestMain(m *testing.M) {
 	goleak.VerifyTestMain(m)
+}
+
+func testRegistryClient() *registry.Client {
+	return registry.NewClient(registry.ClientOptions{
+		RespectRobots: false,
+		HTTPClient: netguard.NewHTTPClient(10*time.Second, netguard.Options{
+			AllowLoopback: true,
+			AllowPrivate:  true,
+		}),
+	})
 }
 
 func TestTypeAAndAggregatorAdapters(t *testing.T) {
@@ -50,7 +61,7 @@ func TestTypeAAndAggregatorAdapters(t *testing.T) {
 	defer srv.Close()
 
 	now := time.Date(2026, 5, 4, 12, 0, 0, 0, time.UTC)
-	httpc := registry.NewClient(registry.ClientOptions{RespectRobots: false})
+	httpc := testRegistryClient()
 	runner := NewRunner(RunnerOptions{
 		Now: func() time.Time { return now },
 		RepairFn: func(_ context.Context, _ registry.Source, skeleton string) (registry.SelectorCache, bool, error) {
@@ -171,7 +182,7 @@ func TestMultilineSectionsATSDomainExclusionAliasesAndNextData(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	httpc := registry.NewClient(registry.ClientOptions{RespectRobots: false})
+	httpc := testRegistryClient()
 	runner := NewRunner(RunnerOptions{Now: func() time.Time { return time.Date(2026, 5, 4, 12, 0, 0, 0, time.UTC) }})
 
 	ghRes, err := runner.Fetch(context.Background(), registry.Source{ID: "gh-rich", Adapter: "greenhouse", EndpointURL: srv.URL + "/gh-rich"}, httpc)

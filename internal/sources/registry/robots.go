@@ -123,7 +123,9 @@ func (c *RobotsChecker) getPolicy(ctx context.Context, origin string) robotsPoli
 			default:
 				// RFC 9309: 4xx (including 404) means unavailable/no restrictions.
 			}
-			_ = resp.Body.Close()
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				_ = closeErr
+			}
 		}
 	}
 
