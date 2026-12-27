@@ -5,7 +5,9 @@ package registry
 
 import (
 	"encoding/json"
+	"errors"
 	"math"
+	"net"
 	"net/url"
 	"strings"
 	"time"
@@ -13,6 +15,10 @@ import (
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/ports"
 )
+
+// ErrRobotsDisallowed signals a robots.txt block so health updates pause the
+// source politely without relying on error string matching.
+var ErrRobotsDisallowed = errors.New("disallowed by robots.txt")
 
 const (
 	StatusActive = "active"
@@ -176,27 +182,30 @@ func ApplyPollOutcome(s *Source, outcome PollOutcome, now time.Time, deadThresho
 	}
 
 	if outcome.Err != nil {
-		// Anti-bot or rate-limit should cool down without immediately deleting
-		// a valid board; robots.txt disallow pauses politely without pruning;
-		// 404/410 and repeated hard transport errors increment failure_count.
+		// Transient rate-limit/timeout/5xx back off without pruning healthy or user/seed sources.
+		// Only permanent 404/410/NXDOMAIN errors converge to pruning.
 		s.HealthScore = clamp01((1-DefaultEWMAAlpha)*s.HealthScore + DefaultEWMAAlpha*0.0)
-		if domain.IsKind(outcome.Err, domain.ErrKindAntiBotBlocked) && strings.Contains(outcome.Err.Error(), "robots.txt") {
+		if errors.Is(outcome.Err, ErrRobotsDisallowed) {
 			s.Status = StatusPaused
 			return false
 		}
+		permanent := domain.IsKind(outcome.Err, domain.ErrKindNotFound) || isNXDOMAIN(outcome.Err)
 		switch {
 		case domain.IsKind(outcome.Err, domain.ErrKindNotFound):
 			s.FailureCount += 2 // 404/410 converges faster to pruning
-		case domain.IsKind(outcome.Err, domain.ErrKindRateLimited), domain.IsKind(outcome.Err, domain.ErrKindAntiBotBlocked):
-			s.FailureCount++
+		case isNXDOMAIN(outcome.Err):
+			s.FailureCount += 2
+		default:
 			next := int(math.Min(float64(MaxIntervalS), float64(s.RefreshIntervalS)*1.5))
 			if next > s.RefreshIntervalS {
 				s.RefreshIntervalS = next
 			}
-		default:
-			s.FailureCount++
+			// Cap transient failure accumulation so a burst of outages cannot prune a healthy source.
+			if s.FailureCount < deadThreshold-1 {
+				s.FailureCount++
+			}
 		}
-		if s.FailureCount >= deadThreshold && !domain.IsKind(outcome.Err, domain.ErrKindRateLimited) {
+		if permanent && s.FailureCount >= deadThreshold {
 			s.Status = StatusPruned
 			return true
 		}
@@ -253,6 +262,14 @@ func HostOf(rawURL string) string {
 		return ""
 	}
 	return strings.ToLower(u.Hostname())
+}
+
+func isNXDOMAIN(err error) bool {
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return dnsErr.IsNotFound
+	}
+	return false
 }
 
 func clamp01(v float64) float64 {

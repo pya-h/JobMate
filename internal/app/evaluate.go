@@ -197,7 +197,7 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 		}
 		return s.persistEvaluations(ctx, ws, st, userID, evals)
 	}
-	if err := s.withWorkspaceLock(ctx, st, userID, run); err != nil {
+	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, run); err != nil {
 		return res, err
 	}
 
@@ -352,33 +352,36 @@ func EvaluateBatch(
 			optSkillLists[i] = uniqueEvalStrings(job.OptionalSkills)
 		}
 
-		scoreSkills := tr.ExtractedSkills
-		if len(mustSkillLists[i]) > 0 {
-			scoreSkills = mustSkillLists[i]
+		scoreSkills := make([]string, 0, len(mustSkillLists[i])+len(tr.ExtractedSkills))
+		scoreSkills = append(scoreSkills, mustSkillLists[i]...)
+		if len(optSkillLists[i]) > 0 {
+			optSet := make(map[string]struct{}, len(optSkillLists[i]))
+			for _, sk := range optSkillLists[i] {
+				optSet[strings.ToLower(strings.TrimSpace(sk))] = struct{}{}
+			}
+			for _, sk := range tr.ExtractedSkills {
+				if _, isOpt := optSet[strings.ToLower(strings.TrimSpace(sk))]; !isOpt {
+					scoreSkills = append(scoreSkills, sk)
+				}
+			}
+		} else {
+			scoreSkills = append(scoreSkills, tr.ExtractedSkills...)
 		}
+		scoreSkills = uniqueEvalStrings(scoreSkills)
 		candidates[i] = ports.CandidateDoc{
 			ID:             job.CanonicalID,
+			SourceID:       srcKey,
 			Title:          []byte(job.Title),
 			MustHave:       must,
 			NiceToHave:     nice,
 			Body:           cd.Text,
 			Skills:         scoreSkills,
+			OptionalSkills: optSkillLists[i],
 			SeniorityFit:   estimateSeniorityFit(job.Title, cfg.Filters.PrimaryTitles),
 			TimezoneFit:    estimateTimezoneFit(job, kb.Identity.Timezone, cfg.Filters.Location.MinTimezoneOverlapHours),
-			CompFit:        estimateCompFit(job.CompensationParsed, cfg.Compensation.MinFloor),
+			CompFit:        estimateCompFit(job.CompensationParsed, cfg.Compensation.MinFloor, cfg.Compensation.Currency, cfg.Compensation.Period),
 			FreshnessHours: freshHrs,
 			RepostCount:    job.RepostCount,
-		}
-	}
-
-	if rConcrete, ok := ranker.(*compute.Ranker); ok {
-		rConcrete.TotalSeen = len(jobs)
-		for _, job := range jobs {
-			srcKey := job.ATSType
-			if len(job.SourceRefs) > 0 && job.SourceRefs[0].SourceID != "" {
-				srcKey = job.SourceRefs[0].SourceID
-			}
-			rConcrete.SourceCounts[job.CanonicalID] = sourceCounts[srcKey]
 		}
 	}
 
@@ -392,6 +395,8 @@ func EvaluateBatch(
 		SkillWeights:   userSkills,
 		MinScore:       cfg.Filters.MinScore,
 		FreshnessHalfL: 168,
+		TotalSeen:      len(jobs),
+		SourceCounts:   sourceCounts,
 	})
 	if err != nil {
 		return nil, nil, fmt.Errorf("score batch: %w", err)
@@ -665,9 +670,10 @@ func (s *Service) loadStoredJobs(ctx context.Context, ws workspace.Paths, st por
 	if st != nil {
 		if ss, ok := st.(ports.SourceStore); ok {
 			jobs, err := ss.ListJobs(ctx, userID, limit)
-			if err == nil && len(jobs) > 0 {
-				return jobs, nil
+			if err != nil {
+				return nil, fmt.Errorf("list jobs from store: %w", err)
 			}
+			return jobs, nil
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(ws.StateDir, "jobs.json"))
@@ -691,9 +697,10 @@ func (s *Service) loadStoredEvaluations(ctx context.Context, ws workspace.Paths,
 	if st != nil {
 		if es, ok := st.(ports.EvaluationStore); ok {
 			evs, err := es.ListEvaluations(ctx, userID, limit)
-			if err == nil && len(evs) > 0 {
-				return evs, nil
+			if err != nil {
+				return nil, fmt.Errorf("list evaluations from store: %w", err)
 			}
+			return evs, nil
 		}
 	}
 	raw, err := os.ReadFile(filepath.Join(ws.StateDir, "evaluations.json"))
@@ -941,24 +948,51 @@ func uniqueEvalStrings(in []string) []string {
 	return out
 }
 
-func estimateCompFit(comp *domain.CompensationRange, minFloor float64) float64 {
+func estimateCompFit(comp *domain.CompensationRange, minFloor float64, floorCurrency, floorPeriod string) float64 {
 	if comp == nil || (comp.Min == 0 && comp.Max == 0) {
 		return 0.5 // neutral when undisclosed
 	}
 	if minFloor <= 0 {
 		return 0.8
 	}
+	cCur := strings.ToUpper(strings.TrimSpace(comp.Currency))
+	fCur := strings.ToUpper(strings.TrimSpace(floorCurrency))
+	if cCur != "" && fCur != "" && cCur != fCur {
+		return 0.5 // avoid cross-currency comparison without FX rates
+	}
 	top := comp.Max
 	if top == 0 {
 		top = comp.Min
 	}
-	if top >= minFloor {
+	topAnnual := annualizeComp(top, comp.Period)
+	floorAnnual := annualizeComp(minFloor, floorPeriod)
+	if topAnnual <= 0 || floorAnnual <= 0 {
+		return 0.5
+	}
+	if topAnnual >= floorAnnual {
 		return 1.0
 	}
-	if top >= minFloor*0.85 {
+	if topAnnual >= floorAnnual*0.85 {
 		return 0.6
 	}
 	return 0.2
+}
+
+func annualizeComp(amount float64, period string) float64 {
+	switch strings.ToLower(strings.TrimSpace(period)) {
+	case "hourly", "hour", "hr":
+		return amount * 2080
+	case "daily", "day":
+		return amount * 260
+	case "weekly", "week", "wk":
+		return amount * 52
+	case "monthly", "month", "mo":
+		return amount * 12
+	case "", "annual", "annually", "yearly", "year", "yr":
+		return amount
+	default:
+		return amount
+	}
 }
 
 func round3(v float64) float64 {
@@ -975,6 +1009,8 @@ type PackExtensions struct {
 	AITells       []string
 }
 
+const maxPackJSONBytes = 16 * 1024 * 1024
+
 // loadLocalPackExtensions merges verified data-only registry pack payloads
 // saved under state/packs/*.json into lexicon, agency, EOR, disqualifier, and
 // humanizer lists.
@@ -987,6 +1023,10 @@ func loadLocalPackExtensions(ws workspace.Paths) PackExtensions {
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
+			continue
+		}
+		info, sErr := e.Info()
+		if sErr != nil || info.Size() > maxPackJSONBytes {
 			continue
 		}
 		raw, rErr := os.ReadFile(filepath.Join(dir, e.Name()))
@@ -1003,5 +1043,10 @@ func loadLocalPackExtensions(ws workspace.Paths) PackExtensions {
 		ext.Disqualifiers = append(ext.Disqualifiers, payload.Disqualifiers...)
 		ext.AITells = append(ext.AITells, payload.AITellPatterns...)
 	}
+	ext.Skills = uniqueEvalStrings(ext.Skills)
+	ext.Agencies = uniqueEvalStrings(ext.Agencies)
+	ext.EORProviders = uniqueEvalStrings(ext.EORProviders)
+	ext.Disqualifiers = uniqueEvalStrings(ext.Disqualifiers)
+	ext.AITells = uniqueEvalStrings(ext.AITells)
 	return ext
 }

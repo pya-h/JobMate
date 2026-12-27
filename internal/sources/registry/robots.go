@@ -14,6 +14,7 @@ import (
 
 const (
 	defaultRobotsTTL   = 6 * time.Hour
+	robotsErrorTTL     = 5 * time.Minute
 	maxRobotsBodyBytes = 512 * 1024
 )
 
@@ -23,9 +24,10 @@ type robotsRule struct {
 }
 
 type robotsPolicy struct {
-	rules      []robotsRule
-	crawlDelay time.Duration
-	fetchedAt  time.Time
+	rules       []robotsRule
+	crawlDelay  time.Duration
+	fetchedAt   time.Time
+	ttlOverride time.Duration
 }
 
 // RobotsChecker fetches, caches, and evaluates robots.txt directives.
@@ -81,9 +83,15 @@ func (c *RobotsChecker) Allowed(ctx context.Context, rawURL string) (allowed boo
 
 func (c *RobotsChecker) getPolicy(ctx context.Context, origin string) robotsPolicy {
 	c.mu.Lock()
-	if cached, ok := c.cache[origin]; ok && c.now().Sub(cached.fetchedAt) < c.ttl {
-		c.mu.Unlock()
-		return cached
+	if cached, ok := c.cache[origin]; ok {
+		ttl := c.ttl
+		if cached.ttlOverride > 0 {
+			ttl = cached.ttlOverride
+		}
+		if c.now().Sub(cached.fetchedAt) < ttl {
+			c.mu.Unlock()
+			return cached
+		}
 	}
 	c.mu.Unlock()
 
@@ -92,16 +100,30 @@ func (c *RobotsChecker) getPolicy(ctx context.Context, origin string) robotsPoli
 	if err == nil {
 		req.Header.Set("User-Agent", c.userAgent)
 		resp, doErr := c.client.Do(req)
-		if doErr == nil && resp != nil {
-			if resp.StatusCode == http.StatusOK {
+		if doErr != nil || resp == nil {
+			// Fail closed briefly on unreachable robots.txt rather than caching allow-all for 6h.
+			policy = robotsPolicy{
+				rules:       []robotsRule{{allow: false, pattern: "/"}},
+				fetchedAt:   c.now(),
+				ttlOverride: robotsErrorTTL,
+			}
+		} else {
+			switch {
+			case resp.StatusCode == http.StatusOK:
 				body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRobotsBodyBytes))
 				if readErr == nil {
 					policy = parseRobotsTxt(string(body), c.userAgent, c.now())
 				}
+			case resp.StatusCode >= 500:
+				policy = robotsPolicy{
+					rules:       []robotsRule{{allow: false, pattern: "/"}},
+					fetchedAt:   c.now(),
+					ttlOverride: robotsErrorTTL,
+				}
+			default:
+				// RFC 9309: 4xx (including 404) means unavailable/no restrictions.
 			}
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				return policy
-			}
+			_ = resp.Body.Close()
 		}
 	}
 
@@ -220,31 +242,35 @@ func matchRobotsPattern(pattern, path string) bool {
 	if anchored {
 		pattern = strings.TrimSuffix(pattern, "$")
 	}
-	parts := strings.Split(pattern, "*")
-	pos := 0
-	for i, part := range parts {
-		if part == "" {
-			continue
-		}
-		if i == 0 {
-			if !strings.HasPrefix(path, part) {
-				return false
+	// Match '*' wildcards with DP so '$'-anchored rules require consuming the exact end of path.
+	pLen := len(pattern)
+	sLen := len(path)
+	prev := make([]bool, sLen+1)
+	curr := make([]bool, sLen+1)
+	prev[0] = true
+	for i := 1; i <= pLen; i++ {
+		pch := pattern[i-1]
+		if pch == '*' {
+			curr[0] = prev[0]
+			for j := 1; j <= sLen; j++ {
+				curr[j] = prev[j] || curr[j-1]
 			}
-			pos = len(part)
-			continue
+		} else {
+			curr[0] = false
+			for j := 1; j <= sLen; j++ {
+				curr[j] = prev[j-1] && path[j-1] == pch
+			}
 		}
-		idx := strings.Index(path[pos:], part)
-		if idx < 0 {
-			return false
-		}
-		pos += idx + len(part)
+		prev, curr = curr, prev
+		clear(curr)
 	}
 	if anchored {
-		last := parts[len(parts)-1]
-		if last == "" {
+		return prev[sLen]
+	}
+	for j := 0; j <= sLen; j++ {
+		if prev[j] {
 			return true
 		}
-		return strings.HasSuffix(path, last)
 	}
-	return true
+	return false
 }

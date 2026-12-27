@@ -59,19 +59,32 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("providers test: %w", err)
 			}
+			failed := 0
 			if r.Flags.JSON {
-				return writeJSON(r.Out, statuses)
-			}
-			for _, st := range statuses {
-				if st.OK {
-					if err := renderStatusLine(r.Out, st.Provider, fmt.Sprintf("ok (%d models, %d ms)", st.ModelCount, st.LatencyMs), styleOK); err != nil {
-						return err
-					}
-				} else {
-					if err := renderStatusLine(r.Out, st.Provider, fmt.Sprintf("fail (%s: %s)", st.ErrorKind, st.ErrorDetail), styleErr); err != nil {
-						return err
+				if err := writeJSON(r.Out, statuses); err != nil {
+					return err
+				}
+				for _, st := range statuses {
+					if !st.OK {
+						failed++
 					}
 				}
+			} else {
+				for _, st := range statuses {
+					if st.OK {
+						if err := renderStatusLine(r.Out, st.Provider, fmt.Sprintf("ok (%d models, %d ms)", st.ModelCount, st.LatencyMs), styleOK); err != nil {
+							return err
+						}
+					} else {
+						failed++
+						if err := renderStatusLine(r.Out, st.Provider, fmt.Sprintf("fail (%s: %s)", st.ErrorKind, st.ErrorDetail), styleErr); err != nil {
+							return err
+						}
+					}
+				}
+			}
+			if failed > 0 {
+				return fmt.Errorf("providers test: %d provider(s) failed health check", failed)
 			}
 			return nil
 		},
@@ -88,18 +101,31 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 			if err != nil {
 				return fmt.Errorf("providers bench: %w", err)
 			}
+			failed := 0
 			if r.Flags.JSON {
-				return writeJSON(r.Out, results)
-			}
-			for _, res := range results {
-				val := fmt.Sprintf("%d/%d (%.0f%%, %d ms)", res.Passed, res.Total, res.Score*100, res.LatencyMs)
-				style := styleOK
-				if res.Error != "" || res.Passed < res.Total {
-					style = styleWarn
-				}
-				if err := renderStatusLine(r.Out, res.Provider, val, style); err != nil {
+				if err := writeJSON(r.Out, results); err != nil {
 					return err
 				}
+				for _, res := range results {
+					if res.Error != "" || res.Passed < res.Total {
+						failed++
+					}
+				}
+			} else {
+				for _, res := range results {
+					val := fmt.Sprintf("%d/%d (%.0f%%, %d ms)", res.Passed, res.Total, res.Score*100, res.LatencyMs)
+					style := styleOK
+					if res.Error != "" || res.Passed < res.Total {
+						style = styleWarn
+						failed++
+					}
+					if err := renderStatusLine(r.Out, res.Provider, val, style); err != nil {
+						return err
+					}
+				}
+			}
+			if failed > 0 {
+				return fmt.Errorf("providers bench: %d provider(s) failed or scored below 100%%", failed)
 			}
 			return nil
 		},

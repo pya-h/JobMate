@@ -64,11 +64,20 @@ func runServe(parentCtx context.Context, r *Runner, host string, port int, openB
 	if host == "" {
 		return fmt.Errorf("configure server: host must not be empty (use 127.0.0.1 for loopback or 0.0.0.0 with %s)", api.EnvServerToken)
 	}
-	token := os.Getenv(api.EnvServerToken)
+	token := strings.TrimSpace(os.Getenv(api.EnvServerToken))
+	var allowedOrigins []string
+	if rawOrigins := strings.TrimSpace(os.Getenv("JOBMATE_ALLOWED_ORIGINS")); rawOrigins != "" {
+		for _, o := range strings.Split(rawOrigins, ",") {
+			if t := strings.TrimSpace(o); t != "" {
+				allowedOrigins = append(allowedOrigins, t)
+			}
+		}
+	}
 	srvCfg := api.ServerConfig{
 		Host:            host,
 		Port:            port,
 		AuthToken:       token,
+		AllowedOrigins:  allowedOrigins,
 		DefaultUserSlug: r.Flags.UserSlug,
 		AllowFullAuto:   allowFullAuto,
 	}
@@ -98,24 +107,35 @@ func runServe(parentCtx context.Context, r *Runner, host string, port int, openB
 
 	httpSrv := srv.NewHTTPServer(ln.Addr().String())
 
-	if _, err := fmt.Fprintln(r.Out, styleTitle.Render("JobMate Server Running")); err != nil {
-		return fmt.Errorf("write banner: %w", err)
-	}
-	if err := renderStatusLine(r.Out, "URL", displayURL, styleOK); err != nil {
-		return err
-	}
-	if err := renderStatusLine(r.Out, "Bind", ln.Addr().String(), styleDim); err != nil {
-		return err
-	}
-	if err := renderStatusLine(r.Out, "Default User", r.Flags.UserSlug, styleDim); err != nil {
-		return err
-	}
-	authLabel := "disabled (loopback only)"
-	if token != "" {
-		authLabel = "Bearer token enabled"
-	}
-	if err := renderStatusLine(r.Out, "Auth", authLabel, styleDim); err != nil {
-		return err
+	if r.Flags.JSON {
+		if err := writeJSON(r.Out, map[string]any{
+			"url":           displayURL,
+			"bind":          ln.Addr().String(),
+			"default_user":  r.Flags.UserSlug,
+			"auth_required": token != "",
+		}); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintln(r.Out, styleTitle.Render("JobMate Server Running")); err != nil {
+			return fmt.Errorf("write banner: %w", err)
+		}
+		if err := renderStatusLine(r.Out, "URL", displayURL, styleOK); err != nil {
+			return err
+		}
+		if err := renderStatusLine(r.Out, "Bind", ln.Addr().String(), styleDim); err != nil {
+			return err
+		}
+		if err := renderStatusLine(r.Out, "Default User", r.Flags.UserSlug, styleDim); err != nil {
+			return err
+		}
+		authLabel := "disabled (loopback only)"
+		if token != "" {
+			authLabel = "Bearer token enabled"
+		}
+		if err := renderStatusLine(r.Out, "Auth", authLabel, styleDim); err != nil {
+			return err
+		}
 	}
 
 	if openBrowser {
@@ -142,6 +162,8 @@ func runServe(parentCtx context.Context, r *Runner, host string, port int, openB
 		}
 		return nil
 	case <-ctx.Done():
+		// Close SSE streams first so open event listeners release Shutdown immediately.
+		srv.Hub().Close()
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if err := httpSrv.Shutdown(shutCtx); err != nil {

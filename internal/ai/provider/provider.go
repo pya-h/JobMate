@@ -97,17 +97,42 @@ func extractJSONPayload(raw string) string {
 	}
 	objStart := strings.IndexByte(s, '{')
 	objEnd := strings.LastIndexByte(s, '}')
-	if objStart >= 0 && objEnd > objStart {
-		cand := s[objStart : objEnd+1]
-		if json.Valid([]byte(cand)) {
-			return cand
-		}
-	}
 	arrStart := strings.IndexByte(s, '[')
 	arrEnd := strings.LastIndexByte(s, ']')
-	if arrStart >= 0 && arrEnd > arrStart {
-		cand := s[arrStart : arrEnd+1]
-		if json.Valid([]byte(cand)) {
+
+	tryObj := func() (string, bool) {
+		if objStart >= 0 && objEnd > objStart {
+			cand := s[objStart : objEnd+1]
+			if json.Valid([]byte(cand)) {
+				return cand, true
+			}
+		}
+		return "", false
+	}
+	tryArr := func() (string, bool) {
+		if arrStart >= 0 && arrEnd > arrStart {
+			cand := s[arrStart : arrEnd+1]
+			if json.Valid([]byte(cand)) {
+				return cand, true
+			}
+		}
+		return "", false
+	}
+
+	// Try whichever outer delimiter appears first so a single-element JSON array
+	// inside prose is not stripped down to its inner object.
+	if arrStart >= 0 && (objStart < 0 || arrStart < objStart) {
+		if cand, ok := tryArr(); ok {
+			return cand
+		}
+		if cand, ok := tryObj(); ok {
+			return cand
+		}
+	} else {
+		if cand, ok := tryObj(); ok {
+			return cand
+		}
+		if cand, ok := tryArr(); ok {
 			return cand
 		}
 	}

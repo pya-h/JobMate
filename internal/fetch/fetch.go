@@ -26,6 +26,7 @@ import (
 
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 )
 
 const (
@@ -61,7 +62,7 @@ var (
 		{"system design", regexp.MustCompile(`(?i)\bsystem design\b`)},
 		{"pair programming", regexp.MustCompile(`(?i)\bpair programming\b`)},
 	}
-	salaryRangeRE = regexp.MustCompile(`(?i)(?:(\$|€|£|USD|EUR|GBP)\s*)?(\d{2,3}(?:,\d{3})+|\d{2,3}k)\s*(?:[-–—]|to)\s*(?:(\$|€|£|USD|EUR|GBP)\s*)?(\d{2,3}(?:,\d{3})+|\d{2,3}k)(?:\s*(?:/|per\s+)?(year|yr|annual|annually|month|mo|monthly|hour|hr|hourly))?`)
+	salaryRangeRE = regexp.MustCompile(`(?i)(?:(\$|€|£|USD|EUR|GBP)\s*)?(\d{1,3}(?:[,.]\d{3})+|\d{2,3}k|\d{2,4})\s*(?:[-–—]|to)\s*(?:(\$|€|£|USD|EUR|GBP)\s*)?(\d{1,3}(?:[,.]\d{3})+|\d{2,3}k|\d{2,4})(?:\s*(?:/|per\s+)?(year|yr|annual|annually|month|mo|monthly|week|wk|weekly|day|daily|hour|hr|hourly))?`)
 	dateLayouts   = []string{
 		time.RFC3339Nano,
 		time.RFC3339,
@@ -95,14 +96,7 @@ func NewFetcher(opts Options) *Fetcher {
 	}
 	client := opts.HTTPClient
 	if client == nil {
-		client = &http.Client{
-			CheckRedirect: func(_ *http.Request, via []*http.Request) error {
-				if len(via) >= maxRedirects {
-					return errors.New("too many redirects")
-				}
-				return nil
-			},
-		}
+		client = netguard.NewHTTPClient(opts.Timeout, netguard.Options{MaxRedirects: maxRedirects})
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -215,7 +209,7 @@ func (f *Fetcher) FetchJob(ctx context.Context, target string) (domain.Normalize
 					}
 				}
 			}
-		} else if probe.APIURL == cleanTarget {
+		} else if probe.APIURL == cleanTarget || domain.IsKind(fetchErr, domain.ErrKindRateLimited) || domain.IsKind(fetchErr, domain.ErrKindAntiBotBlocked) {
 			return domain.NormalizedJob{}, false, fetchErr
 		}
 	}
@@ -480,9 +474,24 @@ func matchesExternalID(m map[string]any, raw rawJob, want string) bool {
 	if strings.EqualFold(raw.ID, want) {
 		return true
 	}
+	wantLow := strings.ToLower(strings.TrimSpace(want))
+	if wantLow == "" {
+		return false
+	}
 	if u := firstNonEmpty(asString(m["jobUrl"]), asString(m["applyUrl"]), asString(m["url"])); u != "" {
-		if strings.Contains(strings.ToLower(u), strings.ToLower(want)) {
-			return true
+		if parsed, err := url.Parse(u); err == nil {
+			for _, seg := range strings.Split(strings.Trim(parsed.Path, "/"), "/") {
+				if strings.EqualFold(seg, wantLow) {
+					return true
+				}
+			}
+			for _, vals := range parsed.Query() {
+				for _, v := range vals {
+					if strings.EqualFold(v, wantLow) {
+						return true
+					}
+				}
+			}
 		}
 	}
 	return false
@@ -577,8 +586,8 @@ func extractCompany(m map[string]any) (name, domainStr string) {
 		if name == "" {
 			name = asString(c["name"])
 		}
-		if dom := firstNonEmpty(asString(c["identifier"]), asString(c["website"]), asString(c["sameAs"])); dom != "" {
-			if host, ok := cleanDomain(dom); ok {
+		if dom := firstNonEmpty(asString(c["website"]), asString(c["sameAs"])); dom != "" {
+			if host, ok := cleanDomain(dom); ok && strings.Contains(host, ".") {
 				domainStr = host
 			}
 		}
@@ -963,9 +972,9 @@ func normalizeJob(raw rawJob, probe ATSProbe, pageURL string, now time.Time) (do
 		return domain.NormalizedJob{}, false
 	}
 	company := strings.TrimSpace(raw.Company)
-	companySlug := slugify(company)
+	companySlug := compute.NormalizeCompanySlug(company)
 	if companySlug == "" {
-		companySlug = probe.CompanySlug
+		companySlug = compute.NormalizeCompanySlug(probe.CompanySlug)
 	}
 	if company == "" && probe.CompanySlug != "" {
 		company = titleFromSlug(probe.CompanySlug)
@@ -987,7 +996,7 @@ func normalizeJob(raw rawJob, probe ATSProbe, pageURL string, now time.Time) (do
 	}
 	companyDomain := raw.CompanyDomain
 	if companyDomain == "" && applyURL != "" {
-		if host, ok := cleanDomain(applyURL); ok && !isATSHost(host) {
+		if host, ok := cleanDomain(applyURL); ok && !IsKnownATSOrBoardHost(host) {
 			companyDomain = host
 		}
 	}
@@ -996,7 +1005,7 @@ func normalizeJob(raw rawJob, probe ATSProbe, pageURL string, now time.Time) (do
 	canonicalSeed := buildCanonicalSeed(atsType, companySlug, externalID, applyURL, normTitle)
 	job := domain.NormalizedJob{
 		CanonicalID:         compute.HashBLAKE3Hex([]byte(canonicalSeed)),
-		SimHash64:           computeSimHash64(description),
+		SimHash64:           compute.SimHash64(description),
 		Title:               title,
 		NormalizedTitle:     normTitle,
 		Company:             company,
@@ -1030,12 +1039,21 @@ func normalizeJob(raw rawJob, probe ATSProbe, pageURL string, now time.Time) (do
 
 func buildCanonicalSeed(atsType, companySlug, externalID, applyURL, normTitle string) string {
 	switch {
-	case atsType != "" && companySlug != "" && externalID != "":
+	case isDirectATSSeed(atsType) && companySlug != "" && externalID != "":
 		return "ats|" + atsType + "|" + companySlug + "|" + externalID
 	case applyURL != "":
 		return "url|" + CanonicalizeURL(applyURL)
 	default:
 		return "title|" + companySlug + "|" + normTitle
+	}
+}
+
+func isDirectATSSeed(ats string) bool {
+	switch strings.ToLower(ats) {
+	case "greenhouse", "ashby", "lever", "workable", "smartrecruiters", "recruitee", "personio", "workday", "bamboohr", "breezy", "pinpoint":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1252,6 +1270,10 @@ func normalizePeriod(raw string) string {
 		return "annual"
 	case "month", "mo", "monthly":
 		return "monthly"
+	case "week", "wk", "weekly":
+		return "weekly"
+	case "day", "daily":
+		return "daily"
 	case "hour", "hr", "hourly":
 		return "hourly"
 	default:
@@ -1260,12 +1282,20 @@ func normalizePeriod(raw string) string {
 }
 
 func parseSalaryNumber(raw string) float64 {
-	s := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(raw), ",", ""))
+	s := strings.ToLower(strings.TrimSpace(raw))
 	mult := 1.0
 	if strings.HasSuffix(s, "k") {
 		mult = 1000.0
 		s = strings.TrimSuffix(s, "k")
 	}
+	// Treat European thousands separators (e.g. "80.000") consistently with commas.
+	if strings.Count(s, ".") >= 1 && !strings.Contains(s, ",") {
+		parts := strings.Split(s, ".")
+		if len(parts[len(parts)-1]) == 3 {
+			s = strings.ReplaceAll(s, ".", "")
+		}
+	}
+	s = strings.ReplaceAll(s, ",", "")
 	v, err := strconv.ParseFloat(s, 64)
 	if err != nil {
 		return 0

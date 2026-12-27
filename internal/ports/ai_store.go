@@ -22,6 +22,7 @@ type AICallRecord struct {
 	Tier       string
 	Provider   string
 	Model      string
+	IsLocal    bool
 	TokensIn   int
 	TokensOut  int
 	LatencyMs  int

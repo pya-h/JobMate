@@ -56,12 +56,12 @@ func cleanSingleHTML(raw []byte) (title, text string, sections map[string][]byte
 		s = stdhtml.UnescapeString(s)
 	}
 	if !strings.Contains(s, "<") {
-		clean := strings.Join(strings.Fields(stdhtml.UnescapeString(s)), " ")
+		clean := normalizeMultilinePlain(stdhtml.UnescapeString(s))
 		return "", clean, splitCleanedSections(clean)
 	}
 	doc, err := html.Parse(bytes.NewReader([]byte(s)))
 	if err != nil {
-		clean := strings.Join(strings.Fields(stdhtml.UnescapeString(s)), " ")
+		clean := normalizeMultilinePlain(stdhtml.UnescapeString(s))
 		return "", clean, splitCleanedSections(clean)
 	}
 	var b strings.Builder
@@ -110,6 +110,18 @@ func cleanSingleHTML(raw []byte) (title, text string, sections map[string][]byte
 	}
 	full := strings.Join(normLines, "\n")
 	return title, full, splitCleanedSections(full)
+}
+
+func normalizeMultilinePlain(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, ln := range lines {
+		cl := strings.Join(strings.Fields(ln), " ")
+		if cl != "" {
+			out = append(out, cl)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func collectText(n *html.Node) string {

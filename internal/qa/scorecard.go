@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/domain"
 )
 
@@ -70,8 +71,9 @@ func ComputeATSScorecard(in ScorecardInput) ATSScorecard {
 
 	// 3. Standard headings & date/CV hygiene (15)
 	headingHits := 0
+	lowerHTML := strings.ToLower(in.ResumeHTML)
 	for _, h := range []string{"summary", "skills", "experience", "education"} {
-		if strings.Contains(lowerText, h) {
+		if strings.Contains(lowerHTML, ">"+h+"<") || hasStandaloneHeadingLine(lowerText, h) {
 			headingHits++
 		}
 	}
@@ -84,7 +86,7 @@ func ComputeATSScorecard(in ScorecardInput) ATSScorecard {
 	}
 	sc.Details = append(sc.Details, fmt.Sprintf("Headings & CV hygiene: %d/15 (%d/4 core sections)", sc.HeadingsHygiene, headingHits))
 
-	// 4. Honest JD keyword & dual-form coverage (30)
+	// 4. Honest JD keyword & dual-form coverage (30) using word-boundary lexicon matching.
 	if len(in.Job.RequiredSkills) == 0 {
 		if len(in.MatchedKeywords) > 0 {
 			sc.KeywordCoverage = 26
@@ -93,10 +95,15 @@ func ComputeATSScorecard(in ScorecardInput) ATSScorecard {
 		}
 		sc.Details = append(sc.Details, fmt.Sprintf("JD keyword coverage: %d/30 (no explicit required_skills list; %d dual-form matches)", sc.KeywordCoverage, len(in.MatchedKeywords)))
 	} else {
+		lex := compute.DefaultLexiconBundle(in.Job.RequiredSkills...)
+		foundSkills := make(map[string]bool)
+		for _, sk := range lex.ExtractSkills(in.ResumeText) {
+			foundSkills[strings.ToLower(sk)] = true
+		}
 		hits := 0
 		for _, req := range in.Job.RequiredSkills {
 			r := strings.ToLower(strings.TrimSpace(req))
-			if r != "" && strings.Contains(lowerText, r) {
+			if r != "" && foundSkills[r] {
 				hits++
 			}
 		}
@@ -133,4 +140,13 @@ func ComputeATSScorecard(in ScorecardInput) ATSScorecard {
 		sc.Total = 100
 	}
 	return sc
+}
+
+func hasStandaloneHeadingLine(lowerText, heading string) bool {
+	for _, ln := range strings.Split(lowerText, "\n") {
+		if strings.TrimSpace(ln) == heading {
+			return true
+		}
+	}
+	return false
 }

@@ -35,13 +35,21 @@ func NewHostRateLimiter(minInterval, jitterMax time.Duration) *HostRateLimiter {
 	}
 }
 
+const maxRateLimiterHosts = 2048
+
 // Wait blocks until the caller may issue the next request to host.
 func (l *HostRateLimiter) Wait(ctx context.Context, host string) error {
+	return l.WaitWithFloor(ctx, host, 0)
+}
+
+// WaitWithFloor enforces at least minFloor spacing (e.g. from robots.txt crawl-delay)
+// across concurrent callers targeting host.
+func (l *HostRateLimiter) WaitWithFloor(ctx context.Context, host string, minFloor time.Duration) error {
 	if l == nil {
 		return nil
 	}
 	h := strings.ToLower(strings.TrimSpace(host))
-	if h == "" || (l.minInterval == 0 && l.jitterMax == 0) {
+	if h == "" || (l.minInterval == 0 && l.jitterMax == 0 && minFloor == 0) {
 		if err := ctx.Err(); err != nil {
 			return fmt.Errorf("rate limit context: %w", err)
 		}
@@ -52,11 +60,23 @@ func (l *HostRateLimiter) Wait(ctx context.Context, host string) error {
 	if l.jitterMax > 0 {
 		jitter = time.Duration(rand.Int64N(int64(l.jitterMax) + 1)) //nolint:gosec // polite jitter only
 	}
-	step := l.minInterval + jitter
+	base := l.minInterval
+	if minFloor > base {
+		base = minFloor
+	}
+	step := base + jitter
 
 	l.mu.Lock()
 	now := l.now()
-	target := l.nextAllowed[h]
+	if len(l.nextAllowed) >= maxRateLimiterHosts {
+		for k, ts := range l.nextAllowed {
+			if !ts.After(now) {
+				delete(l.nextAllowed, k)
+			}
+		}
+	}
+	prev := l.nextAllowed[h]
+	target := prev
 	if target.Before(now) {
 		target = now
 	}
@@ -74,6 +94,16 @@ func (l *HostRateLimiter) Wait(ctx context.Context, host string) error {
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():
+		// Restore slot when canceled early so the next caller is not stalled unnecessarily.
+		l.mu.Lock()
+		if l.nextAllowed[h].Equal(target.Add(step)) {
+			if prev.IsZero() {
+				delete(l.nextAllowed, h)
+			} else {
+				l.nextAllowed[h] = prev
+			}
+		}
+		l.mu.Unlock()
 		return fmt.Errorf("rate limit wait: %w", ctx.Err())
 	case <-timer.C:
 		return nil

@@ -2,7 +2,10 @@ package config
 
 import (
 	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"regexp"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -328,6 +331,7 @@ func Default() Config {
 				},
 				"openai": {
 					APIKeyEnv: "OPENAI_API_KEY",
+					CostTier:  "paid",
 				},
 				"opencode": {
 					Mode:      "serve",
@@ -561,6 +565,49 @@ func (c Config) Validate() error {
 	if c.Browser.MaxTabs <= 0 {
 		return invalid("browser.max_tabs", fmt.Sprintf("%d", c.Browser.MaxTabs))
 	}
+	if slug := strings.TrimSpace(strings.ToLower(c.Workspace.DefaultUser)); slug != "" && !validConfigSlugRE.MatchString(slug) {
+		return invalid("workspace.default_user", c.Workspace.DefaultUser)
+	}
+	if c.Workspace.KBRefreshIntervalHours < 0 || c.Workspace.SourceRefreshIntervalHours < 0 || c.Workspace.MaxCandidatesPerRun < 0 {
+		return invalid("workspace", "negative interval or candidate limit")
+	}
+	if c.Discovery.WebSourceRefreshIntervalHours < 0 || c.Limits.PerCompanyCooldownDays < 0 || c.Schedule.DiscoverEveryHours < 0 || c.Filters.FreshnessMaxDays < 0 {
+		return invalid("intervals", "negative day/hour interval")
+	}
+	if c.Compensation.MinFloor < 0 || c.Compensation.TargetAsk < 0 || (c.Compensation.MinFloor > 0 && c.Compensation.TargetAsk > 0 && c.Compensation.MinFloor > c.Compensation.TargetAsk) {
+		return invalid("compensation", fmt.Sprintf("min_floor=%.2f target_ask=%.2f", c.Compensation.MinFloor, c.Compensation.TargetAsk))
+	}
+	switch c.Automation.OwnWordsPolicy {
+	case "", "draft_and_handoff", "skip":
+	default:
+		return invalid("automation.own_words_policy", c.Automation.OwnWordsPolicy)
+	}
+	switch c.Answers.EEOPolicy {
+	case "", "decline", "from_kb":
+	default:
+		return invalid("answers.eeo_policy", c.Answers.EEOPolicy)
+	}
+	switch c.Answers.HowDidYouHear {
+	case "", "source_board", "company_site", "referral", "leave_blank":
+	default:
+		return invalid("answers.how_did_you_hear", c.Answers.HowDidYouHear)
+	}
+	switch c.Answers.SalaryAnswerStyle {
+	case "", "range_plus_ask", "ask_only", "range_only", "leave_blank":
+	default:
+		return invalid("answers.salary_answer_style", c.Answers.SalaryAnswerStyle)
+	}
+	switch c.Resume.OngoingRoleEnd {
+	case "", "current_month":
+	default:
+		return invalid("resume.ongoing_role_end", c.Resume.OngoingRoleEnd)
+	}
+	if c.Schedule.DigestTime != "" && !digestTimeRE.MatchString(c.Schedule.DigestTime) {
+		return invalid("schedule.digest_time", c.Schedule.DigestTime)
+	}
+	if err := checkStrataPortConflict(c.AI.Providers); err != nil {
+		return err
+	}
 	// Reject accidental inline secrets where env-var names are expected.
 	if looksLikeSecretValue(c.Database.URLEnv) {
 		return domain.NewError(domain.ErrKindValidationFailed, "config.Validate", "database.url_env must name an env var, not contain a DSN", domain.ErrValidationFailed)
@@ -637,9 +684,68 @@ func invalid(field, val string) error {
 	)
 }
 
+var (
+	validConfigSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
+	digestTimeRE      = regexp.MustCompile(`^(?:[01]\d|2[0-3]):[0-5]\d$`)
+)
+
+func checkStrataPortConflict(providers map[string]ProviderConfig) error {
+	strata, hasStrata := providers["strata"]
+	if !hasStrata || !strata.Enabled {
+		return nil
+	}
+	strataKey := normalizedLoopbackHostPort(strata.BaseURL)
+	if strataKey == "" {
+		return nil
+	}
+	for _, name := range []string{"llama_cpp", "llamacpp", "llama-server"} {
+		other, ok := providers[name]
+		if !ok || !other.Enabled {
+			continue
+		}
+		if normalizedLoopbackHostPort(other.BaseURL) == strataKey {
+			return domain.NewError(
+				domain.ErrKindValidationFailed,
+				"config.Validate",
+				fmt.Sprintf("ai.providers.%s shares loopback endpoint %s with strata", name, strataKey),
+				domain.ErrValidationFailed,
+			)
+		}
+	}
+	return nil
+}
+
+func normalizedLoopbackHostPort(rawURL string) string {
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	host := strings.ToLower(u.Hostname())
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		default:
+			port = "80"
+		}
+	}
+	switch host {
+	case "localhost", "127.0.0.1", "::1", "0.0.0.0":
+		return net.JoinHostPort("127.0.0.1", port)
+	default:
+		return net.JoinHostPort(host, port)
+	}
+}
+
 func looksLikeSecretValue(s string) bool {
 	if s == "" {
 		return false
+	}
+	for _, prefix := range []string{"sk-", "ghp_", "github_pat_", "AIza", "gsk_", "nvapi-", "xoxb-", "xoxp-"} {
+		if strings.HasPrefix(s, prefix) {
+			return true
+		}
 	}
 	return strings.Contains(s, "://") || strings.Contains(s, "sk-") || strings.ContainsAny(s, " \t\n")
 }

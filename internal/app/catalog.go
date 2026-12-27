@@ -14,7 +14,6 @@ type CommandSpec struct {
 	Aliases   []string   `json:"aliases,omitempty"`
 	Short     string     `json:"short"`
 	Example   string     `json:"example,omitempty"`
-	Phase     string     `json:"phase,omitempty"`
 	Available bool       `json:"available"`
 	Flags     []FlagSpec `json:"flags,omitempty"`
 }

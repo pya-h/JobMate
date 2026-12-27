@@ -32,6 +32,7 @@ func NewServer(svc *app.Service, cfg ServerConfig, uiFS fs.FS) (*Server, error) 
 	if cfg.Host == "" {
 		cfg.Host = DefaultHost
 	}
+	cfg.AuthToken = strings.TrimSpace(cfg.AuthToken)
 	if cfg.Port == 0 && !IsLoopbackHost(cfg.Host) {
 		cfg.Port = DefaultPort
 	}
@@ -79,6 +80,7 @@ func (s *Server) NewHTTPServer(addr string) *http.Server {
 		Addr:              addr,
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 }
@@ -184,6 +186,10 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown endpoint %s", r.URL.Path))
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "only GET and HEAD are supported")
+		return
+	}
 	if s.uiFS == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"name":    "jobmate-api",
@@ -211,6 +217,9 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	}
 	w.Header().Set("Content-Type", mimeForUIFile(reqPath))
 	w.WriteHeader(http.StatusOK)
+	if r.Method == http.MethodHead {
+		return
+	}
 	if _, err := w.Write(data); err != nil {
 		return
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -317,7 +318,7 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 		return nil
 	}
 
-	if err := s.withWorkspaceLock(ctx, st, userID, run); err != nil {
+	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, run); err != nil {
 		return JobResult{}, err
 	}
 	s.events.Emit(Event{
@@ -346,11 +347,17 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 		NeverClaims:       in.Compiled.NeverClaims,
 		VoiceProfile:      in.Compiled.VoiceProfile,
 	}
+	seenTells := make(map[string]struct{})
 	for _, pat := range packExt.AITells {
 		p := strings.TrimSpace(pat)
+		key := strings.ToLower(p)
 		if p == "" {
 			continue
 		}
+		if _, dup := seenTells[key]; dup {
+			continue
+		}
+		seenTells[key] = struct{}{}
 		hOpts.LearnedTells = append(hOpts.LearnedTells, ports.LearnedAITell{
 			ID:      "pack:" + slugToken(p),
 			Pattern: p,
@@ -361,9 +368,20 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 	if in.Store != nil && in.UserID > 0 {
 		if hs, ok := in.Store.(ports.HumanizerStore); ok {
 			if tells, tErr := hs.ListActiveLearnedAITells(ctx, in.UserID); tErr == nil {
-				hOpts.LearnedTells = append(hOpts.LearnedTells, tells...)
+				for _, t := range tells {
+					key := strings.ToLower(strings.TrimSpace(t.Pattern))
+					if _, dup := seenTells[key]; dup {
+						continue
+					}
+					seenTells[key] = struct{}{}
+					hOpts.LearnedTells = append(hOpts.LearnedTells, t)
+				}
 			}
-			if rules, rErr := humanize.BuildNegativePromptRules(ctx, hs, in.UserID, in.Cfg.AI.PinnedModel, 8); rErr == nil {
+			negModel := ""
+			if in.Cfg.AI.Mode == domain.AIModePinned {
+				negModel = in.Cfg.AI.PinnedModel
+			}
+			if rules, rErr := humanize.BuildNegativePromptRules(ctx, hs, in.UserID, negModel, 8); rErr == nil {
 				hOpts.NegativeRules = rules
 			}
 		}
@@ -391,8 +409,9 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 	})
 
 	totalFixes := 0
+	var fixedRules []string
 	if !hOpts.Disabled {
-		totalFixes = humanizePlan(ctx, &selPlan, hOpts)
+		totalFixes, fixedRules = humanizePlan(ctx, &selPlan, hOpts)
 	}
 
 	resumeHTML, err := render.RenderResumeHTML(in.Compiled, selPlan, in.Cfg.Resume, in.Now, 1.0)
@@ -408,6 +427,9 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 	var resumePDF []byte
 	var scaleUsed float64
 	if in.PrintEngine != nil {
+		// Disable LLM routing during binary-search layout retries to avoid redundant AI calls.
+		balOpts := hOpts
+		balOpts.Router = nil
 		bal, bErr := qa.BalanceAndRenderPDF(
 			ctx,
 			in.PrintEngine,
@@ -418,10 +440,10 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 				if rErr != nil {
 					return "", fmt.Errorf("render balanced resume html: %w", rErr)
 				}
-				if hOpts.Disabled {
+				if balOpts.Disabled {
 					return h, nil
 				}
-				fixed, _ := qa.SurgicalFixResumeHTML(ctx, h, in.Compiled, hOpts)
+				fixed, _ := qa.SurgicalFixResumeHTML(ctx, h, in.Compiled, balOpts)
 				return fixed, nil
 			},
 			func() bool {
@@ -434,8 +456,8 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 			resumePDF = bal.PDFBytes
 			scaleUsed = bal.ScaleUsed
 			if finalHTML, rErr := render.RenderResumeHTML(in.Compiled, selPlan, in.Cfg.Resume, in.Now, scaleUsed); rErr == nil {
-				if !hOpts.Disabled {
-					resumeHTML, _ = qa.SurgicalFixResumeHTML(ctx, finalHTML, in.Compiled, hOpts)
+				if !balOpts.Disabled {
+					resumeHTML, _ = qa.SurgicalFixResumeHTML(ctx, finalHTML, in.Compiled, balOpts)
 				} else {
 					resumeHTML = finalHTML
 				}
@@ -489,10 +511,11 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 
 	if in.Store != nil && in.UserID > 0 && totalFixes > 0 {
 		if hs, ok := in.Store.(ports.HumanizerStore); ok {
-			rulesHit := make([]string, 0, len(qaRes.HumanizerReport.Findings))
+			rulesHit := append([]string(nil), fixedRules...)
 			for _, f := range qaRes.HumanizerReport.Findings {
 				rulesHit = append(rulesHit, f.RuleID)
 			}
+			rulesHit = uniqueEvalStrings(rulesHit)
 			evID := "hev-" + compute.HashBLAKE3Hex([]byte(in.Slug + "\n" + selPlan.ModelUsed + "\n" + in.Now.Format(time.RFC3339Nano)))[:12]
 			if evErr := hs.InsertHumanizerEvent(ctx, in.UserID, ports.HumanizerEvent{
 				ID:         evID,
@@ -891,7 +914,7 @@ func (s *Service) RecordHumanizerEdit(ctx context.Context, userSlug, docKind, mo
 	if err != nil {
 		return nil, err
 	}
-	if !cfg.Humanizer.LearnFromEdits {
+	if !cfg.Humanizer.Enabled || !cfg.Humanizer.LearnFromEdits {
 		return nil, nil
 	}
 	var ignoreTerms []string
@@ -944,13 +967,20 @@ func (s *Service) loadOrCompileKB(ctx context.Context, ws workspace.Paths) (doma
 	return res.Compiled, nil
 }
 
-func humanizePlan(ctx context.Context, p *plan.SelectionPlan, opts humanize.Options) int {
+func humanizePlan(ctx context.Context, p *plan.SelectionPlan, opts humanize.Options) (int, []string) {
 	fixes := 0
+	var rules []string
 	runLine := func(s string) string {
 		if strings.TrimSpace(s) == "" {
 			return s
 		}
+		before := humanize.Inspect(s, opts)
 		rep := humanize.Run(ctx, s, opts)
+		if rep.Fixes > 0 {
+			for _, f := range before.Findings {
+				rules = append(rules, f.RuleID)
+			}
+		}
 		fixes += rep.Fixes
 		return rep.CleanedText
 	}
@@ -979,7 +1009,7 @@ func humanizePlan(ctx context.Context, p *plan.SelectionPlan, opts humanize.Opti
 		}
 		p.Answers[ai].Answer = runLine(p.Answers[ai].Answer)
 	}
-	return fixes
+	return fixes, uniqueEvalStrings(rules)
 }
 
 func buildBundleSlug(job domain.NormalizedJob) string {
@@ -1138,14 +1168,98 @@ func writeBundleAtomically(bundleDir string, files map[string][]byte, resumePDF 
 		}
 	}
 
+	// Preserve user-generated prep artifacts across bundle regeneration.
+	for _, preserve := range []string{"prep-app", "study-guide.md"} {
+		src := filepath.Join(bundleDir, preserve)
+		if info, sErr := os.Stat(src); sErr == nil {
+			dst := filepath.Join(tmpDir, preserve)
+			if info.IsDir() {
+				if cErr := copyDirRecursive(src, dst); cErr != nil {
+					return fmt.Errorf("preserve %s: %w", preserve, cErr)
+				}
+			} else if cErr := copyFileBytes(src, dst, info.Mode().Perm()); cErr != nil {
+				return fmt.Errorf("preserve %s: %w", preserve, cErr)
+			}
+		}
+	}
+
+	bakDir := ""
 	if _, err := os.Stat(bundleDir); err == nil {
-		if rmErr := os.RemoveAll(bundleDir); rmErr != nil {
-			return fmt.Errorf("replace existing bundle dir: %w", rmErr)
+		bakDir = filepath.Join(parent, fmt.Sprintf(".bundle-bak-%d", time.Now().UnixNano()))
+		if mvErr := os.Rename(bundleDir, bakDir); mvErr != nil {
+			return fmt.Errorf("backup existing bundle dir: %w", mvErr)
 		}
 	}
 	if err := os.Rename(tmpDir, bundleDir); err != nil {
+		if bakDir != "" {
+			if rbErr := os.Rename(bakDir, bundleDir); rbErr != nil {
+				return fmt.Errorf("move bundle into place (%v) and rollback failed (%w)", err, rbErr)
+			}
+		}
 		return fmt.Errorf("move bundle into place: %w", err)
 	}
 	cleanupTmp = false
+	if bakDir != "" {
+		if rmErr := os.RemoveAll(bakDir); rmErr != nil {
+			return fmt.Errorf("remove old bundle backup: %w", rmErr)
+		}
+	}
+	return nil
+}
+
+func copyFileBytes(src, dst string, perm os.FileMode) (retErr error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", src, err)
+	}
+	defer func() {
+		if cErr := in.Close(); cErr != nil && retErr == nil {
+			retErr = cErr
+		}
+	}()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, perm)
+	if err != nil {
+		return fmt.Errorf("create %s: %w", dst, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		if cErr := out.Close(); cErr != nil {
+			return fmt.Errorf("copy %s: %w (close: %v)", src, err, cErr)
+		}
+		return fmt.Errorf("copy %s: %w", src, err)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("close %s: %w", dst, err)
+	}
+	return nil
+}
+
+func copyDirRecursive(srcDir, dstDir string) error {
+	if err := os.MkdirAll(dstDir, 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", dstDir, err)
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return fmt.Errorf("readdir %s: %w", srcDir, err)
+	}
+	for _, e := range entries {
+		srcPath := filepath.Join(srcDir, e.Name())
+		dstPath := filepath.Join(dstDir, e.Name())
+		info, err := e.Info()
+		if err != nil {
+			return fmt.Errorf("stat %s: %w", srcPath, err)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			continue
+		}
+		if e.IsDir() {
+			if err := copyDirRecursive(srcPath, dstPath); err != nil {
+				return err
+			}
+			continue
+		}
+		if err := copyFileBytes(srcPath, dstPath, info.Mode().Perm()); err != nil {
+			return err
+		}
+	}
 	return nil
 }

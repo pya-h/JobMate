@@ -59,7 +59,7 @@ type Result struct {
 
 var (
 	salaryCVRE     = regexp.MustCompile(`(?i)\b(?:expected salary|salary expectation|compensation expectation|target ask)\b`)
-	presentTokenRE = regexp.MustCompile(`\bPresent\b`)
+	presentTokenRE = regexp.MustCompile(`(?i)(?:\b\d{4}\b|\b(?:jan|feb|mar|apr|may|jun|jul|aug|sep|sept|oct|nov|dec)[a-z]*\s+\d{4})\s*[-–—]\s*\bpresent\b`)
 )
 
 // VerifyBundle executes every deterministic honesty, hygiene, humanizer, link,
@@ -83,6 +83,8 @@ func VerifyBundle(ctx context.Context, in BundleInput) Result {
 	issues = append(issues, VerifyNeverClaims(resumeText, in.KB.NeverClaims, "resume.html")...)
 	if in.CoverLetterText != "" {
 		issues = append(issues, VerifyNeverClaims(in.CoverLetterText, in.KB.NeverClaims, "cover-letter.txt")...)
+	} else if in.CoverLetterHTML != "" {
+		issues = append(issues, VerifyNeverClaims(extractVisibleText(in.CoverLetterHTML), in.KB.NeverClaims, "cover-letter.html")...)
 	}
 	if answersText != "" {
 		issues = append(issues, VerifyNeverClaims(answersText, in.KB.NeverClaims, "application-answers.md")...)
@@ -149,9 +151,21 @@ func VerifyBundle(ctx context.Context, in BundleInput) Result {
 		issues = append(issues, CheckFormLimits(in.Form, in.AnswersMD)...)
 	}
 
-	// 7. Async link validation.
+	// 7. Async link validation across resume and cover letter.
 	var linkStatuses []LinkStatus
 	urls := ExtractURLsFromHTML(in.ResumeHTML)
+	if in.CoverLetterHTML != "" {
+		seenURL := make(map[string]bool, len(urls))
+		for _, u := range urls {
+			seenURL[u] = true
+		}
+		for _, u := range ExtractURLsFromHTML(in.CoverLetterHTML) {
+			if !seenURL[u] {
+				seenURL[u] = true
+				urls = append(urls, u)
+			}
+		}
+	}
 	if !in.OfflineLinks && len(urls) > 0 {
 		linkStatuses = CheckLinksAsync(ctx, urls, nil)
 		for _, ls := range linkStatuses {
@@ -324,14 +338,17 @@ func SurgicalFixResumeHTML(ctx context.Context, resumeHTML string, kb domain.Com
 	}
 	walk(doc)
 
-	// Run Layer 1 pass on remaining body text nodes (header/summary/skills) to clear stray AI chars.
+	// Run deterministic Layer 1/2 pass on remaining body text nodes (header/summary/skills)
+	// without dispatching LLM calls per individual text node.
+	textNodeOpts := hOpts
+	textNodeOpts.Router = nil
 	var fixText func(*html.Node)
 	fixText = func(n *html.Node) {
 		if n.Type == html.ElementNode && (n.Data == "style" || n.Data == "script") {
 			return
 		}
 		if n.Type == html.TextNode {
-			rep := humanize.Run(ctx, n.Data, hOpts)
+			rep := humanize.Run(ctx, n.Data, textNodeOpts)
 			if rep.Fixes > 0 && rep.CleanedText != strings.TrimSpace(n.Data) {
 				leading := ""
 				if strings.HasPrefix(n.Data, " ") {

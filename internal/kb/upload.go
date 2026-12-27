@@ -128,61 +128,140 @@ func CommitStaged(stagingDir, kbDir string) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	moved := make([]string, 0, len(files))
+	type movePlan struct {
+		src       string
+		dst       string
+		targetRel string
+		data      []byte
+	}
+	plans := make([]movePlan, 0, len(files))
+	seenDst := make(map[string]bool, len(files))
 	for _, rel := range files {
 		if err := ValidateKBRelPath(rel); err != nil {
-			return moved, err
+			return nil, err
 		}
 		src, err := workspace.Confine(stagingDir, rel)
 		if err != nil {
-			return moved, fmt.Errorf("confine staged src: %w", err)
+			return nil, fmt.Errorf("confine staged src: %w", err)
 		}
 		targetRel := rel
 		ext := strings.ToLower(filepath.Ext(rel))
 		if ext == ".csv" || ext == ".json" {
 			targetRel = filepath.Join("imports", filepath.Base(rel))
 		}
+		normDst := filepath.ToSlash(filepath.Clean(targetRel))
+		if seenDst[strings.ToLower(normDst)] {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.CommitStaged", fmt.Sprintf("conflicting staged destination %q", normDst), domain.ErrValidationFailed)
+		}
+		seenDst[strings.ToLower(normDst)] = true
 		dst, err := workspace.Confine(kbDir, targetRel)
 		if err != nil {
-			return moved, fmt.Errorf("confine kb dst: %w", err)
-		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return moved, fmt.Errorf("mkdir kb dst: %w", err)
+			return nil, fmt.Errorf("confine kb dst: %w", err)
 		}
 		data, err := os.ReadFile(src)
 		if err != nil {
-			return moved, fmt.Errorf("read staged %s: %w", rel, err)
+			return nil, fmt.Errorf("read staged %s: %w", rel, err)
 		}
-		if err := os.WriteFile(dst, data, 0o600); err != nil {
-			return moved, fmt.Errorf("write kb %s: %w", targetRel, err)
-		}
-		if err := os.Remove(src); err != nil {
-			return moved, fmt.Errorf("remove committed staged %s: %w", rel, err)
-		}
-		moved = append(moved, filepath.ToSlash(targetRel))
+		plans = append(plans, movePlan{src: src, dst: dst, targetRel: normDst, data: data})
 	}
+	moved := make([]string, 0, len(plans))
+	for _, mp := range plans {
+		if err := writeFileAtomic(mp.dst, mp.data); err != nil {
+			return moved, fmt.Errorf("write kb %s: %w", mp.targetRel, err)
+		}
+		if err := os.Remove(mp.src); err != nil {
+			return moved, fmt.Errorf("remove committed staged %s: %w", mp.targetRel, err)
+		}
+		moved = append(moved, mp.targetRel)
+	}
+	pruneEmptyDirs(stagingDir)
 	return moved, nil
 }
+
+func pruneEmptyDirs(root string) {
+	var dirs []string
+	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.IsDir() && p != root {
+			dirs = append(dirs, p)
+		}
+		return nil
+	})
+	for i := len(dirs) - 1; i >= 0; i-- {
+		_ = os.Remove(dirs[i])
+	}
+}
+
+func writeFileAtomic(dst string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		return fmt.Errorf("mkdir %s: %w", filepath.Dir(dst), err)
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(dst), ".kb-upload-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp file: %w", err)
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("write temp file: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return fmt.Errorf("sync temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return fmt.Errorf("close temp file: %w", err)
+	}
+	if err := os.Rename(tmpName, dst); err != nil {
+		return fmt.Errorf("rename temp file: %w", err)
+	}
+	ok = true
+	return nil
+}
+
+const maxZipCompressionRatio = 100
 
 // ExtractZipUpload safely unpacks a KB archive into kbDir with zip-slip,
 // symlink, extension-allowlist, UTF-8, and zip-bomb protections.
 func ExtractZipUpload(zipPath, kbDir string, limits UploadLimits) ([]string, error) {
-	data, err := os.ReadFile(zipPath)
-	if err != nil {
-		return nil, fmt.Errorf("read zip archive: %w", err)
+	if limits.MaxFiles <= 0 || limits.MaxFileBytes <= 0 || limits.MaxTotalBytes <= 0 {
+		limits = DefaultUploadLimits()
 	}
-	return ExtractZipBytes(data, kbDir, limits)
+	info, err := os.Stat(zipPath)
+	if err != nil {
+		return nil, fmt.Errorf("stat zip archive: %w", err)
+	}
+	if info.Size() > limits.MaxTotalBytes {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "zip archive exceeds max size limit", domain.ErrValidationFailed)
+	}
+	zr, err := zip.OpenReader(zipPath)
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "invalid zip archive", err)
+	}
+	defer func() { _ = zr.Close() }()
+	return extractZipReader(&zr.Reader, kbDir, limits)
 }
 
 func ExtractZipBytes(data []byte, kbDir string, limits UploadLimits) ([]string, error) {
 	if limits.MaxFiles <= 0 || limits.MaxFileBytes <= 0 || limits.MaxTotalBytes <= 0 {
 		limits = DefaultUploadLimits()
 	}
+	if int64(len(data)) > limits.MaxTotalBytes {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "zip archive exceeds max size limit", domain.ErrValidationFailed)
+	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "invalid zip archive", err)
 	}
+	return extractZipReader(zr, kbDir, limits)
+}
 
+func extractZipReader(zr *zip.Reader, kbDir string, limits UploadLimits) ([]string, error) {
 	// Validate the entire archive before writing any file so malicious entries
 	// leave kbDir completely untouched.
 	type plannedFile struct {
@@ -190,6 +269,7 @@ func ExtractZipBytes(data []byte, kbDir string, limits UploadLimits) ([]string, 
 		content   []byte
 	}
 	var planned []plannedFile
+	seenDst := make(map[string]bool)
 	var totalBytes int64
 
 	for _, f := range zr.File {
@@ -228,6 +308,9 @@ func ExtractZipBytes(data []byte, kbDir string, limits UploadLimits) ([]string, 
 		if int64(len(content)) > limits.MaxFileBytes {
 			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", fmt.Sprintf("entry exceeds max size: %s", f.Name), domain.ErrValidationFailed)
 		}
+		if f.CompressedSize64 > 0 && uint64(len(content)) > 64*1024 && uint64(len(content))/f.CompressedSize64 > maxZipCompressionRatio {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", fmt.Sprintf("suspicious compression ratio rejected: %s", f.Name), domain.ErrValidationFailed)
+		}
 		totalBytes += int64(len(content))
 		if totalBytes > limits.MaxTotalBytes {
 			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "archive exceeds max total decompressed size", domain.ErrValidationFailed)
@@ -241,6 +324,10 @@ func ExtractZipBytes(data []byte, kbDir string, limits UploadLimits) ([]string, 
 		if (ext == ".csv" || ext == ".json") && !strings.HasPrefix(targetRel, "imports/") {
 			targetRel = "imports/" + filepath.Base(targetRel)
 		}
+		if seenDst[strings.ToLower(targetRel)] {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", fmt.Sprintf("duplicate entry destination: %s", targetRel), domain.ErrValidationFailed)
+		}
+		seenDst[strings.ToLower(targetRel)] = true
 		if _, err := workspace.Confine(kbDir, targetRel); err != nil {
 			return nil, fmt.Errorf("confine zip entry %s: %w", f.Name, err)
 		}
@@ -253,10 +340,7 @@ func ExtractZipBytes(data []byte, kbDir string, limits UploadLimits) ([]string, 
 		if err != nil {
 			return written, fmt.Errorf("confine write target: %w", err)
 		}
-		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
-			return written, fmt.Errorf("mkdir zip target: %w", err)
-		}
-		if err := os.WriteFile(dst, pf.content, 0o600); err != nil {
+		if err := writeFileAtomic(dst, pf.content); err != nil {
 			return written, fmt.Errorf("write zip entry %s: %w", pf.targetRel, err)
 		}
 		written = append(written, pf.targetRel)

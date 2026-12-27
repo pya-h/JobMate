@@ -372,7 +372,7 @@ func ParseFeedXML(src registry.Source, body []byte, now time.Time) ([]domain.Nor
 		var urls []string
 		for _, it := range rss.Channel.Items {
 			company, title := splitCompanyTitle(it.Title, src.Name)
-			link := firstNonEmpty(it.Link, it.GUID)
+			link := resolveAbsURL(src.EndpointURL, firstNonEmpty(it.Link, it.GUID))
 			job, ok := buildNormalizedJob(src, "rss", firstNonEmpty(it.GUID, link), title, company, link, it.Region, it.Description, parseDateValue(it.PubDate), nil, nil, now)
 			if !ok {
 				continue
@@ -414,6 +414,7 @@ func ParseFeedXML(src registry.Source, body []byte, now time.Time) ([]domain.Nor
 		if link == "" {
 			link = e.ID
 		}
+		link = resolveAbsURL(src.EndpointURL, link)
 		company, title := splitCompanyTitle(e.Title, src.Name)
 		desc := firstNonEmpty(e.Content, e.Summary)
 		job, ok := buildNormalizedJob(src, "rss", firstNonEmpty(e.ID, link), title, company, link, "", desc, parseDateValue(e.Updated), nil, nil, now)
@@ -469,7 +470,11 @@ func (a hnAlgoliaAdapter) Fetch(ctx context.Context, src registry.Source, httpc 
 		return res, nil
 	}
 	storyID := search.Hits[0].ObjectID
-	itemURL := "https://hn.algolia.com/api/v1/items/" + storyID
+	itemOrigin := "https://hn.algolia.com"
+	if su, err := url.Parse(src.EndpointURL); err == nil && su.Scheme != "" && su.Host != "" {
+		itemOrigin = su.Scheme + "://" + su.Host
+	}
+	itemURL := itemOrigin + "/api/v1/items/" + url.PathEscape(storyID)
 	itemResp, err := httpc.Get(ctx, itemURL, "application/json", "", "")
 	if err != nil {
 		return res, formatRespErr("hn_algolia.item", err)

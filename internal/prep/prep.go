@@ -8,9 +8,18 @@ import (
 	"html"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 )
+
+func hasTopicWord(lower, word string) bool {
+	re, err := regexp.Compile(`(?:^|[^a-z0-9+#])` + regexp.QuoteMeta(word) + `(?:$|[^a-z0-9+#])`)
+	if err != nil {
+		return false
+	}
+	return re.MatchString(lower)
+}
 
 // Question represents a single offline multiple-choice practice question.
 type Question struct {
@@ -112,6 +121,10 @@ func writeAtomic(path string, data []byte) error {
 		cleanup()
 		return fmt.Errorf("rename temp file: %w", err)
 	}
+	if df, dErr := os.Open(dir); dErr == nil {
+		_ = df.Sync()
+		_ = df.Close()
+	}
 	return nil
 }
 
@@ -141,7 +154,7 @@ func normalizeTopics(skills, assessments []string) []string {
 func buildPracticeQuestions(topics []string) []Question {
 	var qs []Question
 	lower := strings.ToLower(strings.Join(topics, " "))
-	if strings.Contains(lower, "go") || strings.Contains(lower, "golang") {
+	if hasTopicWord(lower, "go") || hasTopicWord(lower, "golang") {
 		qs = append(qs, Question{
 			Topic:       "Go Concurrency",
 			Prompt:      "Which pattern prevents goroutine leaks when cancelling a fan-out worker pool?",
@@ -150,7 +163,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Propagating context cancellation and waiting for worker completion ensures all goroutines exit cleanly.",
 		})
 	}
-	if strings.Contains(lower, "postgres") || strings.Contains(lower, "sql") || strings.Contains(lower, "database") {
+	if hasTopicWord(lower, "postgres") || hasTopicWord(lower, "postgresql") || hasTopicWord(lower, "sql") || hasTopicWord(lower, "database") {
 		qs = append(qs, Question{
 			Topic:       "PostgreSQL",
 			Prompt:      "What is the most effective way to prevent deadlocks during multi-row UPDATE transactions?",
@@ -159,7 +172,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Acquiring row locks in sorted primary-key order eliminates circular wait cycles that cause 40P01 deadlocks.",
 		})
 	}
-	if strings.Contains(lower, "rust") {
+	if hasTopicWord(lower, "rust") {
 		qs = append(qs, Question{
 			Topic:       "Rust Ownership",
 			Prompt:      "Which borrowing rule guarantees data-race freedom at compile time?",
@@ -168,7 +181,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Rust enforces aliasing XOR mutability at compile time, preventing unsynchronized concurrent writes.",
 		})
 	}
-	if strings.Contains(lower, "python") || strings.Contains(lower, "fastapi") || strings.Contains(lower, "django") {
+	if hasTopicWord(lower, "python") || hasTopicWord(lower, "fastapi") || hasTopicWord(lower, "django") {
 		qs = append(qs, Question{
 			Topic:       "Python Runtime",
 			Prompt:      "When scaling CPU-bound work in CPython, why does threading alone often fail to improve throughput?",
@@ -177,7 +190,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "CPython's Global Interpreter Lock limits parallel bytecode execution to one thread per process; multiprocessing or native extensions bypass it.",
 		})
 	}
-	if strings.Contains(lower, "typescript") || strings.Contains(lower, "javascript") || strings.Contains(lower, "react") {
+	if hasTopicWord(lower, "typescript") || hasTopicWord(lower, "javascript") || hasTopicWord(lower, "react") {
 		qs = append(qs, Question{
 			Topic:       "TypeScript & React",
 			Prompt:      "Why should list items in React use stable domain IDs instead of array indices as keys?",
@@ -186,7 +199,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Stable keys preserve component identity across insertions, deletions, and reordering.",
 		})
 	}
-	if strings.Contains(lower, "kubernetes") || strings.Contains(lower, "k8s") || strings.Contains(lower, "docker") {
+	if hasTopicWord(lower, "kubernetes") || hasTopicWord(lower, "k8s") || hasTopicWord(lower, "docker") {
 		qs = append(qs, Question{
 			Topic:       "Containers & Kubernetes",
 			Prompt:      "What is the operational difference between a Kubernetes readiness probe and a liveness probe?",
@@ -195,7 +208,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Failing readiness temporarily stops traffic routing without restarting the pod, whereas failing liveness triggers a container restart.",
 		})
 	}
-	if strings.Contains(lower, "kafka") || strings.Contains(lower, "grpc") || strings.Contains(lower, "distributed") {
+	if hasTopicWord(lower, "kafka") || hasTopicWord(lower, "grpc") || hasTopicWord(lower, "distributed") {
 		qs = append(qs, Question{
 			Topic:       "Distributed Systems",
 			Prompt:      "How do you safely handle at-least-once message delivery in a consumer service?",
@@ -204,7 +217,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "At-least-once brokers redeliver on ambiguous failures; idempotent state transitions prevent duplicate side effects.",
 		})
 	}
-	if strings.Contains(lower, "aws") || strings.Contains(lower, "gcp") || strings.Contains(lower, "azure") || strings.Contains(lower, "cloud") {
+	if hasTopicWord(lower, "aws") || hasTopicWord(lower, "gcp") || hasTopicWord(lower, "azure") || hasTopicWord(lower, "cloud") {
 		qs = append(qs, Question{
 			Topic:       "Cloud Reliability",
 			Prompt:      "Which retry policy prevents cascading retry storms during downstream outages?",
@@ -213,7 +226,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Jittered exponential backoff spreads retry traffic out and retry budgets cap amplification.",
 		})
 	}
-	if strings.Contains(lower, "c++") || strings.Contains(lower, "cpp") {
+	if hasTopicWord(lower, "c++") || hasTopicWord(lower, "cpp") {
 		qs = append(qs, Question{
 			Topic:       "Modern C++",
 			Prompt:      "Why is RAII preferred over manual new/delete in exception-safe C++ code?",
@@ -222,7 +235,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Binding resource lifetime to stack objects guarantees deterministic cleanup across every exit path.",
 		})
 	}
-	if strings.Contains(lower, "hackerrank") || strings.Contains(lower, "codility") || strings.Contains(lower, "codesignal") {
+	if hasTopicWord(lower, "hackerrank") || hasTopicWord(lower, "codility") || hasTopicWord(lower, "codesignal") {
 		qs = append(qs, Question{
 			Topic:       "Timed Coding Drill",
 			Prompt:      "Before submitting a timed assessment solution, which edge-case check catches the most hidden-test failures?",
@@ -231,7 +244,7 @@ func buildPracticeQuestions(topics []string) []Question {
 			Explanation: "Automated grading suites specifically test boundary values and worst-case O(N) / O(N log N) constraints.",
 		})
 	}
-	if strings.Contains(lower, "take-home") || strings.Contains(lower, "take home") {
+	if hasTopicWord(lower, "take-home") || hasTopicWord(lower, "take home") {
 		qs = append(qs, Question{
 			Topic:       "Take-Home Review",
 			Prompt:      "What makes a take-home engineering submission stand out cleanly to reviewers?",

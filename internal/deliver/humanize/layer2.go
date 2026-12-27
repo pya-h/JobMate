@@ -60,7 +60,7 @@ var (
 	}
 	sentenceSplitRE = regexp.MustCompile(`[.!?]+(?:\s+|$)|\n+`)
 	gerundOpenerRE  = regexp.MustCompile(`^[-*•]?\s*([A-Za-z]+ing)\b`)
-	concreteCueRE   = regexp.MustCompile(`(?i)(?:\d|%|ms|sql|postgres|redis|kafka|grpc|http|api|go|rust|python|docker|ci/cd|cache|queue|index|pool|lock|mutex|timeout|retry|latency|memory|cpu|thread|goroutine)`)
+	concreteCueRE   = regexp.MustCompile(`(?i)\b(?:sql|postgres|postgresql|redis|kafka|grpc|http|api|go|rust|python|docker|ci/cd|cache|queue|index|pool|lock|mutex|timeout|retry|latency|memory|cpu|thread|goroutine)\b|\d+\s*(?:%|ms|s|x|gb|mb|kb|req/s|rps)?`)
 )
 
 func buildAutomaton(opts Options) *compute.Automaton {
@@ -81,7 +81,7 @@ func buildAutomaton(opts Options) *compute.Automaton {
 			Phrase:       p,
 			Kind:         kind,
 			Weight:       1.0,
-			WordBoundary: !strings.Contains(p, " "),
+			WordBoundary: true,
 		})
 	}
 	for _, p := range defaultBannedPatterns {
@@ -121,7 +121,10 @@ func AnalyzeLayer2(text string, opts Options) ([]Finding, float64) {
 	}
 
 	for _, fr := range aiFramePatterns {
-		if loc := fr.re.FindString(text); loc != "" {
+		for _, loc := range fr.re.FindAllString(text, -1) {
+			if loc == "" {
+				continue
+			}
 			findings = append(findings, Finding{
 				Layer:   2,
 				RuleID:  fr.id,

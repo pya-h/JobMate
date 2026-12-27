@@ -34,7 +34,7 @@ func newRunCmd(r *Runner) *cobra.Command {
 					Slug:     slugFromURL(u, i+1),
 					JobID:    slugFromURL(u, i+1),
 					ApplyURL: u,
-					QAClean:  true,
+					QAClean:  false,
 				})
 			}
 			var events app.EventSink

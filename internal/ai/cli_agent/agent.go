@@ -7,12 +7,40 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/domain"
 )
+
+const (
+	maxCLIStdoutBytes = 4 * 1024 * 1024
+	maxCLIStderrBytes = 256 * 1024
+)
+
+type cappedBuffer struct {
+	buf bytes.Buffer
+	max int
+}
+
+func (c *cappedBuffer) Write(p []byte) (int, error) {
+	rem := c.max - c.buf.Len()
+	if rem > 0 {
+		if len(p) <= rem {
+			_, _ = c.buf.Write(p)
+		} else {
+			_, _ = c.buf.Write(p[:rem])
+		}
+	}
+	return len(p), nil
+}
+
+func (c *cappedBuffer) Bytes() []byte  { return c.buf.Bytes() }
+func (c *cappedBuffer) String() string { return c.buf.String() }
 
 type Mode string
 
@@ -152,12 +180,25 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 		}
 	}
 
+	homeDir := filepath.Join(sandboxDir, "home")
+	if err := os.MkdirAll(homeDir, 0o700); err != nil {
+		return provider.GenerateResponse{}, fmt.Errorf("create cli_agent home: %w", err)
+	}
 	cmd := exec.CommandContext(cctx, a.cfg.Binary, args...)
 	cmd.Dir = sandboxDir
-	cmd.Env = filteredEnv()
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
+	cmd.Env = filteredEnv(a.cfg.Mode, homeDir)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 2 * time.Second
+	stdout := &cappedBuffer{max: maxCLIStdoutBytes}
+	stderr := &cappedBuffer{max: maxCLIStderrBytes}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
 
 	start := time.Now()
 	if err := cmd.Run(); err != nil {
@@ -193,14 +234,19 @@ func safePositionalPrompt(prompt string) string {
 	return prompt
 }
 
+var (
+	cliRateLimitRE = regexp.MustCompile(`(?i)\b(?:http|status|error|code)[:\s]+429\b|\brate[_\s-]*limit(?:ed)?\b|\bquota\s+exceeded\b`)
+	cliForbiddenRE = regexp.MustCompile(`(?i)\b(?:http|status|error|code)[:\s]+403\b|\bunsupported\s+region\b|\bcountry\s+not\s+supported\b`)
+	cliUnauthRE    = regexp.MustCompile(`(?i)\b(?:http|status|error|code)[:\s]+401\b|\bunauthorized\b|\binvalid\s+api\s+key\b`)
+)
+
 func classifyCLIError(detail string) domain.ErrorKind {
-	lower := strings.ToLower(detail)
 	switch {
-	case strings.Contains(lower, "429") || strings.Contains(lower, "rate limit") || strings.Contains(lower, "quota"):
+	case cliRateLimitRE.MatchString(detail):
 		return domain.ErrKindRateLimited
-	case strings.Contains(lower, "403") || strings.Contains(lower, "forbidden") || strings.Contains(lower, "unsupported region"):
+	case cliForbiddenRE.MatchString(detail):
 		return domain.ErrKindRegionRefused
-	case strings.Contains(lower, "401") || strings.Contains(lower, "unauthorized"):
+	case cliUnauthRE.MatchString(detail):
 		return domain.ErrKindAuthRequired
 	default:
 		return domain.ErrKindTransport
@@ -224,6 +270,11 @@ func parseCLIOutput(mode Mode, raw []byte) string {
 				} `json:"part"`
 			}
 			if json.Unmarshal(line, &ev) == nil {
+				// Skip reasoning and error events so only assistant output text is returned.
+				switch strings.ToLower(ev.Type) {
+				case "reasoning", "thinking", "error", "step_start", "step_finish", "tool_use":
+					continue
+				}
 				if ev.Text != "" {
 					parts = append(parts, ev.Text)
 				} else if ev.Part.Text != "" {
@@ -258,9 +309,18 @@ func parseCLIOutput(mode Mode, raw []byte) string {
 	return strings.TrimSpace(string(raw))
 }
 
-func filteredEnv() []string {
-	allow := []string{"PATH", "HOME", "TMPDIR", "LANG", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "GEMINI_API_KEY", "OPENCODE_API_KEY", "OPENCODE_SERVER_PASSWORD"}
-	out := make([]string, 0, len(allow))
+func filteredEnv(mode Mode, sandboxHome string) []string {
+	allow := []string{"PATH", "TMPDIR", "LANG", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"}
+	switch mode {
+	case ModeGeminiCLI:
+		allow = append(allow, "GEMINI_API_KEY")
+	case ModeOpenCodeServe, ModeOpenCodeRunCLI:
+		allow = append(allow, "OPENCODE_API_KEY", "OPENCODE_SERVER_PASSWORD")
+	case ModeCustom:
+	}
+	out := make([]string, 0, len(allow)+2)
+	// Isolate HOME and XDG_CONFIG_HOME so global user MCP/auto-approve configs never load.
+	out = append(out, "HOME="+sandboxHome, "XDG_CONFIG_HOME="+filepath.Join(sandboxHome, ".config"))
 	for _, k := range allow {
 		if v, ok := os.LookupEnv(k); ok {
 			out = append(out, k+"="+v)

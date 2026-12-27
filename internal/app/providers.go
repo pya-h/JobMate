@@ -40,7 +40,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 
 	for _, name := range names {
 		pc := cfg.AI.Providers[name]
-		local := name == "strata" || name == "ollama"
+		local := name == "strata" || name == "ollama" || ((name == "lmstudio" || name == "vllm" || name == "llama_cpp" || name == "llamacpp" || name == "llama-server") && isLoopbackURL(pc.BaseURL))
 		if pc.BaseURL != "" {
 			endpoints[name] = pc.BaseURL
 		}
@@ -59,10 +59,14 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			enabled = true
 		}
 
+		costTier := pc.CostTier
+		if name == "openai" && costTier == "" {
+			costTier = "paid"
+		}
 		pi := ProviderInfo{
 			Name:             name,
 			Local:            local,
-			CostTier:         pc.CostTier,
+			CostTier:         costTier,
 			TrainsOnFreeTier: pc.TrainsOnFreeTier,
 		}
 		if !enabled {
@@ -97,32 +101,46 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			continue
 		}
 
-		baseURL := pc.BaseURL
+		baseURL := strings.TrimSpace(pc.BaseURL)
 		dialect := provider.DialectOpenAICompat
 		switch name {
 		case "openrouter":
-			baseURL = "https://openrouter.ai/api/v1"
+			if baseURL == "" {
+				baseURL = "https://openrouter.ai/api/v1"
+			}
 			dialect = provider.DialectOpenRouter
 		case "groq":
-			baseURL = "https://api.groq.com/openai/v1"
+			if baseURL == "" {
+				baseURL = "https://api.groq.com/openai/v1"
+			}
 		case "cloudflare":
 			dialect = provider.DialectCloudflare
-			if accountID != "" {
+			if baseURL == "" && accountID != "" {
 				baseURL = fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/ai/v1", accountID)
 			}
 		case "gemini":
-			baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+			if baseURL == "" {
+				baseURL = "https://generativelanguage.googleapis.com/v1beta/openai"
+			}
 		case "github_models":
-			baseURL = "https://models.github.ai/inference"
+			if baseURL == "" {
+				baseURL = "https://models.github.ai/inference"
+			}
 			dialect = provider.DialectGitHubModels
 		case "nvidia":
-			baseURL = "https://integrate.api.nvidia.com/v1"
+			if baseURL == "" {
+				baseURL = "https://integrate.api.nvidia.com/v1"
+			}
 		case "openai":
-			baseURL = "https://api.openai.com/v1"
+			if baseURL == "" {
+				baseURL = "https://api.openai.com/v1"
+			}
 		case "ollama":
 			dialect = provider.DialectOllama
 		case "opencode":
-			baseURL = "https://opencode.ai/zen/v1"
+			if baseURL == "" {
+				baseURL = "https://opencode.ai/zen/v1"
+			}
 		}
 		if baseURL == "" {
 			pi.SkippedReason = "missing base_url or account_id"
@@ -140,7 +158,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			Local:            local,
 			AutoFree:         pc.AutoFree,
 			TrainsOnFreeTier: pc.TrainsOnFreeTier,
-			CostTier:         pc.CostTier,
+			CostTier:         costTier,
 			Dialect:          dialect,
 			ExtraModels:      extraModels,
 			MaxInFlight:      pc.MaxInFlight,
@@ -224,7 +242,7 @@ func isLoopbackURL(raw string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func (s *Service) newAIRouter(userSlug string, cfg config.Config, identity domain.Identity, st ports.Store, userID int64, runID string, provs ...provider.Provider) *router.Router {
+func (s *Service) newAIRouterWithMode(userSlug string, cfg config.Config, mode domain.AIMode, pinnedModel string, identity domain.Identity, st ports.Store, userID int64, runID string, provs ...provider.Provider) *router.Router {
 	if len(provs) == 0 {
 		provs, _, _ = s.BuildProviders(cfg)
 	}
@@ -232,8 +250,8 @@ func (s *Service) newAIRouter(userSlug string, cfg config.Config, identity domai
 		return nil
 	}
 	rOpts := router.Options{
-		Mode:                   cfg.AI.Mode,
-		PinnedModel:            cfg.AI.PinnedModel,
+		Mode:                   mode,
+		PinnedModel:            pinnedModel,
 		ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
 		AutoDiscoverFreeModels: cfg.AI.AutoDiscoverFreeModels,
 		AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
@@ -253,11 +271,20 @@ func (s *Service) newAIRouter(userSlug string, cfg config.Config, identity domai
 	return router.New(rOpts, provs...)
 }
 
+func (s *Service) newAIRouter(userSlug string, cfg config.Config, identity domain.Identity, st ports.Store, userID int64, runID string, provs ...provider.Provider) *router.Router {
+	return s.newAIRouterWithMode(userSlug, cfg, cfg.AI.Mode, cfg.AI.PinnedModel, identity, st, userID, runID, provs...)
+}
+
 func (s *Service) wrapProviderWithRouter(userSlug string, cfg config.Config, identity domain.Identity, st ports.Store, userID int64, runID string, p provider.Provider) provider.Provider {
 	if p == nil {
 		return nil
 	}
-	r := s.newAIRouter(userSlug, cfg, identity, st, userID, runID, p)
+	// Avoid letting a global pinned model override explicitly selected council proposers/judges.
+	mode := domain.AIModeAuto
+	if cfg.AI.Mode == domain.AIModeOfflineLocalOnly {
+		mode = domain.AIModeOfflineLocalOnly
+	}
+	r := s.newAIRouterWithMode(userSlug, cfg, mode, "", identity, st, userID, runID, p)
 	if r == nil {
 		return p
 	}

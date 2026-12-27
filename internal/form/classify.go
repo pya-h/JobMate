@@ -25,6 +25,8 @@ var (
 	reProudPrompt     = regexp.MustCompile(`(?i)proud(?:est)? project|project you(?:'re| are) (?:most )?proud|favorite project|significant project|best project|project highlight`)
 	reProblemPrompt   = regexp.MustCompile(`(?i)difficult (?:technical |engineering )?problem|hardest (?:bug|problem)|complex (?:problem|challenge|bug)|challenging (?:bug|problem|incident)|production incident|technical challenge|solved a (?:hard|complex|difficult)`)
 	reOwnWordsConsent = regexp.MustCompile(`(?i)own words|without.{0,12}ai|solely by you|original work`)
+	reEEORace         = regexp.MustCompile(`(?i)\brace(?:\s*/\s*ethnicity)?\b`)
+	reRestrictedOpt   = regexp.MustCompile(`(?i)\b(?:only|excluding|except|not eligible|restricted|sanctioned|ofac)\b`)
 )
 
 var countryAliases = map[string][]string{
@@ -81,6 +83,7 @@ var countryAliases = map[string][]string{
 	"iran":                             {"ir", "irn", "islamic republic of iran", "iran, islamic republic of", "persia"},
 	"iraq":                             {"iq", "irq", "republic of iraq"},
 	"ireland":                          {"ie", "irl"},
+	"northern ireland":                 {"northern ireland"},
 	"israel":                           {"il", "isr"},
 	"italy":                            {"it", "ita"},
 	"japan":                            {"jp", "jpn"},
@@ -143,6 +146,7 @@ var countryAliases = map[string][]string{
 	"ukraine":                          {"ua", "ukr"},
 	"united kingdom":                   {"uk", "gb", "gbr", "great britain", "england", "britain"},
 	"united states":                    {"us", "usa", "united states of america", "u.s.", "u.s.a."},
+	"united states minor outlying islands": {"um", "umi"},
 	"uruguay":                          {"uy", "ury"},
 	"uzbekistan":                       {"uz", "uzb"},
 	"venezuela":                        {"ve", "ven"},
@@ -209,7 +213,8 @@ func ClassifyAndSuggest(ctx context.Context, res *CaptureResult, opts ClassifyOp
 		text := strings.ToLower(strings.TrimSpace(f.Label + " " + f.Name))
 
 		// Consent gates (always check own-words lock first).
-		if f.InputType == "checkbox" && (reOwnWordsConsent.MatchString(text) || res.Schema.HasOwnWordsClause && strings.Contains(text, "attest")) {
+		if f.InputType == "checkbox" && (reOwnWordsConsent.MatchString(text) ||
+			(res.Schema.HasOwnWordsClause && (strings.Contains(text, "attest") || strings.Contains(text, "certify") || strings.Contains(text, "confirm") || strings.Contains(text, "i agree")))) {
 			f.Classification = domain.FieldConsentGate
 			f.MappedKBKey = "own_words_attestation"
 			f.SuggestedValue = "false"
@@ -329,7 +334,8 @@ func mapFactualField(f *domain.FormField, text string, kb domain.CompiledKB, res
 		!strings.Contains(text, "organization") && !strings.Contains(text, "reference") &&
 		!strings.Contains(text, "manager")):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.full_name", kb.Identity.FullName, 0.95
-	case f.InputType == "email" || strings.Contains(text, "email") || strings.Contains(text, "e-mail"):
+	case (f.InputType == "email" || strings.Contains(text, "email") || strings.Contains(text, "e-mail")) &&
+		!strings.Contains(text, "reference") && !strings.Contains(text, "manager") && !strings.Contains(text, "supervisor") && !strings.Contains(text, "emergency"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.email", kb.Identity.Email, 0.99
 	case f.InputType == "tel" || strings.Contains(text, "phone") || strings.Contains(text, "mobile") || strings.Contains(text, "telephone") || strings.Contains(text, "whatsapp"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.phone", kb.Identity.Phone, 0.97
@@ -343,11 +349,24 @@ func mapFactualField(f *domain.FormField, text string, kb domain.CompiledKB, res
 			val = kb.Identity.Links.Website
 		}
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.links.portfolio", val, 0.95
+	// Evaluate sponsorship/work-auth/citizenship before residence country so
+	// "require visa sponsorship in the country you are applying to?" never triggers the canary.
+	case strings.Contains(text, "legally authorized") || strings.Contains(text, "work authorization") || strings.Contains(text, "require sponsorship") || strings.Contains(text, "visa sponsorship"):
+		f.MappedKBKey = "identity.work_authorization_facts"
+		if len(kb.Identity.WorkAuthorizationFacts) > 0 {
+			f.SuggestedValue = kb.Identity.WorkAuthorizationFacts[0]
+			f.Confidence = 0.8
+		}
 	case (strings.Contains(text, "country") &&
 		!strings.Contains(text, "country code") &&
 		!strings.Contains(text, "dial code") &&
 		!strings.Contains(text, "phone code") &&
-		!strings.Contains(text, "calling code")) ||
+		!strings.Contains(text, "calling code") &&
+		!strings.Contains(text, "citizenship") &&
+		!strings.Contains(text, "country of birth") &&
+		!strings.Contains(text, "tax") &&
+		!strings.Contains(text, "employer") &&
+		!strings.Contains(text, "applying to")) ||
 		strings.Contains(text, "where are you located") ||
 		strings.Contains(text, "location country"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.residence_country", residence, 0.93
@@ -359,13 +378,7 @@ func mapFactualField(f *domain.FormField, text string, kb domain.CompiledKB, res
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "compensation.suggestion", opts.SalarySuggestion, 0.85
 	case strings.Contains(text, "how did you hear") || strings.Contains(text, "referral source"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "answers.how_did_you_hear", opts.HowDidYouHear, 0.85
-	case strings.Contains(text, "legally authorized") || strings.Contains(text, "work authorization") || strings.Contains(text, "require sponsorship") || strings.Contains(text, "visa sponsorship"):
-		f.MappedKBKey = "identity.work_authorization_facts"
-		if len(kb.Identity.WorkAuthorizationFacts) > 0 {
-			f.SuggestedValue = kb.Identity.WorkAuthorizationFacts[0]
-			f.Confidence = 0.8
-		}
-	case strings.Contains(text, "gender") || strings.Contains(text, "race") || strings.Contains(text, "ethnicity") || strings.Contains(text, "veteran") || strings.Contains(text, "disability"):
+	case strings.Contains(text, "gender") || (reEEORace.MatchString(text) && !strings.Contains(text, "race condition")) || strings.Contains(text, "ethnicity") || strings.Contains(text, "veteran") || strings.Contains(text, "disability"):
 		f.MappedKBKey = "answers.eeo"
 		if strings.EqualFold(opts.EEOPolicy, "decline") {
 			f.SuggestedValue = "Decline to self-identify"
@@ -607,10 +620,13 @@ func MatchCountryOption(residence string, options []string) (matched string, sco
 		return bestOpt, bestScore, false
 	}
 
-	// Pass 4: explicit word-bounded fallback entries.
+	// Pass 4: explicit word-bounded fallback entries (rejecting restricted qualifiers).
 	for _, opt := range options {
 		clean := strings.TrimSpace(opt)
 		low := strings.ToLower(clean)
+		if reRestrictedOpt.MatchString(low) {
+			continue
+		}
 		for _, fb := range countryFallbacks {
 			if low == fb || containsWordPhrase(low, fb) {
 				return clean, 0.75, true
@@ -631,16 +647,21 @@ func parseCountryOption(clean string) (low, base, code string) {
 }
 
 func canonicalCountry(raw string) string {
-	low := strings.ToLower(strings.TrimSpace(raw))
+	low, base, code := parseCountryOption(raw)
 	if low == "" {
 		return ""
 	}
-	if _, ok := countryAliases[low]; ok {
-		return low
-	}
-	for canon, aliases := range countryAliases {
-		if containsLower(aliases, low) {
-			return canon
+	for _, cand := range []string{low, base, code} {
+		if cand == "" {
+			continue
+		}
+		if _, ok := countryAliases[cand]; ok {
+			return cand
+		}
+		for canon, aliases := range countryAliases {
+			if containsLower(aliases, cand) {
+				return canon
+			}
 		}
 	}
 	return ""

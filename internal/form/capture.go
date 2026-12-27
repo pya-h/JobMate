@@ -21,6 +21,7 @@ import (
 	"github.com/pya-h/JobMate/internal/browser/cdp"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/fetch"
+	"github.com/pya-h/JobMate/internal/netguard"
 )
 
 const (
@@ -67,7 +68,7 @@ func CaptureForm(ctx context.Context, rawURL string, opts CaptureOptions) (Captu
 	now := nowFn().UTC()
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultFormTimeout}
+		hc = netguard.NewHTTPClient(defaultFormTimeout, netguard.Options{})
 	}
 
 	target := strings.TrimSpace(rawURL)
@@ -116,7 +117,9 @@ func CaptureForm(ctx context.Context, rawURL string, opts CaptureOptions) (Captu
 		}
 		// Lever public apply form renders plain static HTML at /{org}/{id}/apply.
 		if probe.ATSType == "lever" && !strings.HasSuffix(strings.TrimRight(u.Path, "/"), "/apply") {
-			target = strings.TrimRight(target, "/") + "/apply"
+			lu := *u
+			lu.Path = strings.TrimRight(lu.Path, "/") + "/apply"
+			target = lu.String()
 			res.Schema.ApplyURL = target
 		}
 	}
@@ -152,6 +155,25 @@ func CaptureForm(ctx context.Context, rawURL string, opts CaptureOptions) (Captu
 				visText = capRes.VisibleText
 			}
 			applyGateDetectors(&res, capRes.HTML, capRes.VisibleText+"\n"+visText, fields)
+			var xhrFields []domain.FormField
+			var xhrCL bool
+			for _, payload := range capRes.XHRJSON {
+				candFields, candCL := ParseSPAXHRJSON([]byte(payload))
+				if len(candFields) > len(xhrFields) {
+					xhrFields = candFields
+					xhrCL = candCL
+				}
+			}
+			// Prefer intercepted SPA XHR schema when DOM only surfaced trivial chrome inputs.
+			if len(xhrFields) > 0 && (len(fields) == 0 || (len(fields) <= 2 && len(xhrFields) > len(fields))) {
+				res.Schema.CaptureLayer = domain.CaptureLayerSPAXHRIntercept
+				res.Schema.Fields = xhrFields
+				res.Schema.HasCoverLetterInput = xhrCL
+				res.VisibleText = visText
+				res.FormSchemaHash = ComputeSchemaHash(xhrFields)
+				res.Schema.Capturability = finalizeCapturability(res)
+				return res, nil
+			}
 			if len(fields) > 0 {
 				res.Schema.CaptureLayer = domain.CaptureLayerCDPDOM
 				res.Schema.Fields = fields
@@ -160,18 +182,6 @@ func CaptureForm(ctx context.Context, rawURL string, opts CaptureOptions) (Captu
 				res.FormSchemaHash = ComputeSchemaHash(fields)
 				res.Schema.Capturability = finalizeCapturability(res)
 				return res, nil
-			}
-			for _, payload := range capRes.XHRJSON {
-				xhrFields, xhrCL := ParseSPAXHRJSON([]byte(payload))
-				if len(xhrFields) > 0 {
-					res.Schema.CaptureLayer = domain.CaptureLayerSPAXHRIntercept
-					res.Schema.Fields = xhrFields
-					res.Schema.HasCoverLetterInput = xhrCL
-					res.VisibleText = visText
-					res.FormSchemaHash = ComputeSchemaHash(xhrFields)
-					res.Schema.Capturability = finalizeCapturability(res)
-					return res, nil
-				}
 			}
 			res.VisibleText = visText
 			res.Schema.Capturability = finalizeCapturability(res)
@@ -375,8 +385,8 @@ func ParseHTMLForm(rawHTML string) ([]domain.FormField, string, bool) {
 				name := attr(n, "name")
 				req := hasAttr(n, "required") || strings.EqualFold(attr(n, "aria-required"), "true")
 				if inType == "radio" && name != "" {
-					optLabel := resolveLabel(n, id, labelsByFor, textByID, "")
-					if optLabel == "" || strings.EqualFold(optLabel, name) {
+					optLabel := resolveLabel(n, id, labelsByFor, textByID, parentLabel)
+					if optLabel == "" || strings.EqualFold(optLabel, name) || (curFieldset != "" && strings.EqualFold(optLabel, curFieldset)) {
 						optLabel = cleanText(attr(n, "value"))
 					}
 					if prevIdx, exists := radioIdxByName[name]; exists {
@@ -496,7 +506,16 @@ func ParseSPAXHRJSON(data []byte) ([]domain.FormField, bool) {
 			label := firstString(x, "title", "label", "question", "displayName")
 			name := firstString(x, "path", "name", "fieldName", "id")
 			fType := firstString(x, "type", "fieldType", "inputType")
-			if label != "" && fType != "" && looksLikeFieldType(fType) {
+			_, hasReq := x["isRequired"]
+			_, hasReq2 := x["required"]
+			_, hasOpts := x["selectableValues"]
+			_, hasOpts2 := x["options"]
+			_, hasOpts3 := x["choices"]
+			_, hasFieldType := x["fieldType"]
+			_, hasInputType := x["inputType"]
+			_, hasPath := x["path"]
+			hasFormCue := hasReq || hasReq2 || hasOpts || hasOpts2 || hasOpts3 || hasFieldType || hasInputType || hasPath
+			if label != "" && fType != "" && looksLikeFieldType(fType) && hasFormCue {
 				key := strings.ToLower(name + "|" + label)
 				if _, dup := seen[key]; !dup {
 					seen[key] = struct{}{}
@@ -757,6 +776,9 @@ func httpGetBytes(ctx context.Context, hc *http.Client, rawURL string) ([]byte, 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFormBodyBytes))
 	if err != nil {
 		return nil, resp.StatusCode, fmt.Errorf("form read body: %w", err)
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+		return body, resp.StatusCode, netguard.StatusError("form.httpGet", rawURL, resp, time.Now().UTC())
 	}
 	return body, resp.StatusCode, nil
 }

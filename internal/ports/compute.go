@@ -64,11 +64,13 @@ type Deduplicator interface {
 
 type CandidateDoc struct {
 	ID             string
+	SourceID       string
 	Title          []byte
 	MustHave       []byte
 	NiceToHave     []byte
 	Body           []byte
 	Skills         []string
+	OptionalSkills []string
 	SeniorityFit   float64
 	TimezoneFit    float64
 	CompFit        float64
@@ -81,6 +83,8 @@ type RankProfile struct {
 	SkillWeights   map[string]float64
 	MinScore       float64
 	FreshnessHalfL float64
+	TotalSeen      int
+	SourceCounts   map[string]int
 }
 
 type ScoreCard struct {

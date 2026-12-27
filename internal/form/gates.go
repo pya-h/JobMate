@@ -29,9 +29,9 @@ var antiBotHTMLPatterns = []struct {
 
 var antiBotTextPattern = regexp.MustCompile(`(?i)verify you are human|complete the captcha|i am not a robot|security check to continue`)
 
-var authTextPattern = regexp.MustCompile(`(?i)sign in with (?:linkedin|google|apple)|log in to apply|create an account to apply|sign in to continue`)
+var authTextPattern = regexp.MustCompile(`(?i)log in to apply|create an account to apply|sign in to apply|sign in required to continue`)
 
-var emailCodePattern = regexp.MustCompile(`(?i)enter (?:the )?(?:verification|security|one[- ]time) code|sent a code to your email|verify your email address to submit`)
+var emailCodePattern = regexp.MustCompile(`(?i)enter (?:the )?(?:verification|security|one[- ]time|6[- ]digit) code|sent a code to your email|check your email for a code|verify your email address to submit`)
 
 func applyGateDetectors(res *CaptureResult, rawHTML, visibleText string, fields []domain.FormField) {
 	// 1. Visible and invisible anti-bot / CAPTCHA gates (human-only; never bypassed).
@@ -117,6 +117,15 @@ func detectOwnWordsExcerpt(text string) string {
 				}
 				return clean
 			}
+		}
+	}
+	// Also match phrases that wrapped across HTML line breaks.
+	collapsed := strings.Join(strings.Fields(text), " ")
+	for _, re := range ownWordsPatterns {
+		if loc := re.FindStringIndex(collapsed); loc != nil {
+			start := max(0, loc[0]-40)
+			end := min(len(collapsed), loc[1]+80)
+			return strings.TrimSpace(collapsed[start:end])
 		}
 	}
 	return ""

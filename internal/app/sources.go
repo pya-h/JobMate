@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -44,10 +45,11 @@ type SourceTestResult struct {
 }
 
 type PullPacksOptions struct {
-	URL        string
-	FilePath   string
-	HTTPClient *http.Client
-	Now        func() time.Time
+	URL                     string
+	FilePath                string
+	ConfineFileToStatePacks bool
+	HTTPClient              *http.Client
+	Now                     func() time.Time
 }
 
 type PullPacksResult struct {
@@ -171,7 +173,7 @@ func (s *Service) AddSource(ctx context.Context, userSlug, rawURL string, opts S
 		}
 	}
 
-	sources, st, owned, userID, err := s.loadSources(ctx, ws, cfg)
+	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
 	if err != nil {
 		return ports.SourceRecord{}, err
 	}
@@ -179,7 +181,11 @@ func (s *Service) AddSource(ctx context.Context, userSlug, rawURL string, opts S
 		defer st.Close()
 	}
 	rec := src.ToRecord()
-	err = s.withWorkspaceLock(ctx, st, userID, func() error {
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		sources, lErr := s.loadSourcesWithStore(ctx, ws, cfg, st, userID)
+		if lErr != nil {
+			return lErr
+		}
 		found := false
 		for i := range sources {
 			if sources[i].ID == rec.ID {
@@ -243,6 +249,7 @@ func (s *Service) TestSource(ctx context.Context, userSlug, idOrURL string) (Sou
 	})
 	runner := adapters.NewRunner(adapters.RunnerOptions{
 		LinkedInGuest: cfg.Sources.LinkedInGuest,
+		AllowExec:     s.getenv("JOBMATE_ALLOW_EXEC_PLUGINS") == "1",
 	})
 	robotsOK := httpc.CheckRobots(ctx, target.EndpointURL)
 	res, err := runner.Fetch(ctx, target, httpc)
@@ -293,7 +300,15 @@ func (s *Service) PullRegistryPacks(ctx context.Context, userSlug string, opts P
 	var loaded packs.LoadedPack
 	switch {
 	case opts.FilePath != "":
-		loaded, err = packs.LoadFromFile(opts.FilePath, nowFn())
+		filePath := opts.FilePath
+		if opts.ConfineFileToStatePacks {
+			confined, cErr := workspace.Confine(filepath.Join(ws.StateDir, "packs"), filePath)
+			if cErr != nil {
+				return PullPacksResult{}, domain.NewError(domain.ErrKindValidationFailed, "app.PullRegistryPacks", "pack file_path must stay inside state/packs", cErr)
+			}
+			filePath = confined
+		}
+		loaded, err = packs.LoadFromFile(filePath, nowFn())
 	case opts.URL != "":
 		loaded, err = packs.FetchFromURL(ctx, opts.HTTPClient, opts.URL, nowFn())
 	case cfg.Discovery.RegistryPackURL != "":
@@ -310,7 +325,7 @@ func (s *Service) PullRegistryPacks(ctx context.Context, userSlug string, opts P
 		return PullPacksResult{}, fmt.Errorf("save registry pack payload: %w", err)
 	}
 
-	sources, st, owned, userID, err := s.loadSources(ctx, ws, cfg)
+	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
 	if err != nil {
 		return PullPacksResult{}, err
 	}
@@ -318,8 +333,13 @@ func (s *Service) PullRegistryPacks(ctx context.Context, userSlug string, opts P
 		defer st.Close()
 	}
 
+	aiTells := uniqueEvalStrings(loaded.Payload.AITellPatterns)
 	added := 0
-	err = s.withWorkspaceLock(ctx, st, userID, func() error {
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		sources, lErr := s.loadSourcesWithStore(ctx, ws, cfg, st, userID)
+		if lErr != nil {
+			return lErr
+		}
 		existing := make(map[string]struct{}, len(sources))
 		for _, s := range sources {
 			existing[s.ID] = struct{}{}
@@ -343,7 +363,7 @@ func (s *Service) PullRegistryPacks(ctx context.Context, userSlug string, opts P
 				}
 			}
 			if hs, ok := st.(ports.HumanizerStore); ok {
-				for _, tell := range loaded.Payload.AITellPatterns {
+				for _, tell := range aiTells {
 					tell = strings.TrimSpace(tell)
 					if tell == "" {
 						continue
@@ -372,7 +392,7 @@ func (s *Service) PullRegistryPacks(ctx context.Context, userSlug string, opts P
 		Version:       loaded.Record.Version,
 		Checksum:      loaded.Record.Checksum,
 		SourcesAdded:  added,
-		AITellsLoaded: len(loaded.Payload.AITellPatterns),
+		AITellsLoaded: len(aiTells),
 		LocalFile:     localPath,
 	}, nil
 }
@@ -387,7 +407,7 @@ func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts 
 	if err != nil {
 		return discoverweb.Report{}, err
 	}
-	sourcesRecs, st, owned, userID, err := s.loadSources(ctx, ws, cfg)
+	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
 	if err != nil {
 		return discoverweb.Report{}, err
 	}
@@ -396,7 +416,11 @@ func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts 
 	}
 
 	var report discoverweb.Report
-	err = s.withWorkspaceLock(ctx, st, userID, func() error {
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		sourcesRecs, lErr := s.loadSourcesWithStore(ctx, ws, cfg, st, userID)
+		if lErr != nil {
+			return lErr
+		}
 		var wErr error
 		report, _, wErr = s.discoverWebSourcesUnlocked(ctx, ws, cfg, st, userID, sourcesRecs, opts, nowFn)
 		return wErr
@@ -524,7 +548,7 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 
 	res := DiscoverResult{UserSlug: ws.UserSlug}
 
-	sourcesRecs, st, owned, userID, err := s.loadSources(ctx, ws, cfg)
+	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
 	if err != nil {
 		return res, err
 	}
@@ -533,6 +557,10 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 	}
 
 	run := func() error {
+		sourcesRecs, lErr := s.loadSourcesWithStore(ctx, ws, cfg, st, userID)
+		if lErr != nil {
+			return lErr
+		}
 		// Optional periodic AI/search web refresh before polling when interval elapsed.
 		if !opts.NoRefresh && cfg.Discovery.WebSourceRefreshIntervalHours > 0 && s.resolveSearchProvider(cfg) != nil {
 			if s.webRefreshDue(ws, now, time.Duration(cfg.Discovery.WebSourceRefreshIntervalHours)*time.Hour) {
@@ -695,7 +723,7 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		return s.persistSources(ctx, ws, st, userID, updatedRecs)
 	}
 
-	if err := s.withWorkspaceLock(ctx, st, userID, run); err != nil {
+	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, run); err != nil {
 		return res, err
 	}
 
@@ -840,15 +868,13 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 		path := filepath.Join(ws.StateDir, "jobs.json")
 		if err := os.MkdirAll(ws.StateDir, 0o700); err != nil {
 			s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("mkdir state dir: %v", err))
-		} else if b, err := json.MarshalIndent(canonical, "", "  "); err == nil {
-			tmpPath := path + ".tmp"
-			if wErr := os.WriteFile(tmpPath, b, 0o600); wErr != nil {
-				s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("write jobs.json.tmp: %v", wErr))
-			} else if rErr := os.Rename(tmpPath, path); rErr != nil {
-				s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("rename jobs.json: %v", rErr))
-			}
+		} else if b, err := json.MarshalIndent(canonical, "", "  "); err != nil {
+			s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("marshal jobs.json: %v", err))
+		} else if wErr := atomicWriteFile(path, b, 0o600); wErr != nil {
+			s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("write jobs.json: %v", wErr))
+		} else {
+			saved = len(canonical)
 		}
-		saved = len(canonical)
 	}
 
 	for i := 0; i < len(canonical) && i < 5; i++ {
@@ -901,14 +927,8 @@ func (s *Service) mergeDiscoveredSources(ctx context.Context, ws workspace.Paths
 }
 
 func mergeConfigCustomSources(recs []ports.SourceRecord, cfg config.Config) []ports.SourceRecord {
-	if len(cfg.Sources.Custom) == 0 {
-		return recs
-	}
-	existing := make(map[string]int, len(recs))
-	for i, r := range recs {
-		existing[r.ID] = i
-	}
-	out := append([]ports.SourceRecord(nil), recs...)
+	desired := make(map[string]ports.SourceRecord, len(cfg.Sources.Custom))
+	orderedIDs := make([]string, 0, len(cfg.Sources.Custom))
 	for _, c := range cfg.Sources.Custom {
 		rawURL := strings.TrimSpace(c.URL)
 		if rawURL == "" {
@@ -934,29 +954,79 @@ func mergeConfigCustomSources(recs []ports.SourceRecord, cfg config.Config) []po
 			HealthScore:      1.0,
 			Status:           registry.StatusActive,
 		}.ToRecord()
-		if _, exists := existing[id]; !exists {
-			existing[id] = len(out)
-			out = append(out, rec)
+		if _, dup := desired[id]; !dup {
+			orderedIDs = append(orderedIDs, id)
+		}
+		desired[id] = rec
+	}
+
+	out := make([]ports.SourceRecord, 0, len(recs)+len(desired))
+	seen := make(map[string]struct{}, len(recs)+len(desired))
+	for _, r := range recs {
+		if r.DiscoveredVia == "config" {
+			if updated, ok := desired[r.ID]; ok {
+				r.Name = updated.Name
+				r.Adapter = updated.Adapter
+				r.EndpointURL = updated.EndpointURL
+				out = append(out, r)
+				seen[r.ID] = struct{}{}
+			}
+			// Drop stale config-origin sources removed from config.toml.
+			continue
+		}
+		out = append(out, r)
+		seen[r.ID] = struct{}{}
+	}
+	for _, id := range orderedIDs {
+		if _, ok := seen[id]; !ok {
+			out = append(out, desired[id])
 		}
 	}
 	return out
 }
 
-func (s *Service) loadSources(ctx context.Context, ws workspace.Paths, cfg config.Config) ([]ports.SourceRecord, ports.Store, bool, int64, error) {
+func (s *Service) openSourcesStore(ctx context.Context, ws workspace.Paths, cfg config.Config) (ports.Store, bool, int64, error) {
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
-		st = nil
-		owned = false
+		s.emitWarning("sources", ws.UserSlug, fmt.Sprintf("postgres unavailable, using local sources.json: %v", dbErr))
+		return nil, false, 0, nil
 	}
+	if st == nil {
+		return nil, false, 0, nil
+	}
+	user, uErr := st.EnsureUser(ctx, ws.UserSlug)
+	if uErr != nil {
+		if owned {
+			st.Close()
+		}
+		return nil, false, 0, fmt.Errorf("ensure user for sources: %w", uErr)
+	}
+	return st, owned, user.ID, nil
+}
+
+func (s *Service) loadSources(ctx context.Context, ws workspace.Paths, cfg config.Config) ([]ports.SourceRecord, ports.Store, bool, int64, error) {
+	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
+	if err != nil {
+		return nil, nil, false, 0, err
+	}
+	recs, err := s.loadSourcesWithStore(ctx, ws, cfg, st, userID)
+	if err != nil {
+		if owned && st != nil {
+			st.Close()
+		}
+		return nil, nil, false, 0, err
+	}
+	return recs, st, owned, userID, nil
+}
+
+func (s *Service) loadSourcesWithStore(ctx context.Context, ws workspace.Paths, cfg config.Config, st ports.Store, userID int64) ([]ports.SourceRecord, error) {
 	if st != nil {
-		user, uErr := st.EnsureUser(ctx, ws.UserSlug)
-		if uErr == nil {
-			if ss, ok := st.(ports.SourceStore); ok {
-				recs, lErr := ss.ListSources(ctx, user.ID, "")
-				if lErr == nil {
-					return mergeConfigCustomSources(recs, cfg), st, owned, user.ID, nil
-				}
+		if ss, ok := st.(ports.SourceStore); ok {
+			recs, lErr := ss.ListSources(ctx, userID, "")
+			if lErr != nil {
+				return nil, fmt.Errorf("list sources from store: %w", lErr)
 			}
+			return mergeConfigCustomSources(recs, cfg), nil
 		}
 	}
 	// Offline / no-Postgres fallback file.
@@ -964,21 +1034,23 @@ func (s *Service) loadSources(ctx context.Context, ws workspace.Paths, cfg confi
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return mergeConfigCustomSources(nil, cfg), st, owned, 0, nil
+			return mergeConfigCustomSources(nil, cfg), nil
 		}
-		return nil, st, owned, 0, fmt.Errorf("read sources.json: %w", err)
+		return nil, fmt.Errorf("read sources.json: %w", err)
 	}
 	var recs []ports.SourceRecord
 	if err := json.Unmarshal(raw, &recs); err != nil {
-		return nil, st, owned, 0, fmt.Errorf("decode sources.json: %w", err)
+		return nil, fmt.Errorf("decode sources.json: %w", err)
 	}
-	return mergeConfigCustomSources(recs, cfg), st, owned, 0, nil
+	return mergeConfigCustomSources(recs, cfg), nil
 }
 
 func (s *Service) persistSources(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, recs []ports.SourceRecord) error {
+	sorted := append([]ports.SourceRecord(nil), recs...)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].ID < sorted[j].ID })
 	if st != nil {
 		if ss, ok := st.(ports.SourceStore); ok {
-			for _, rec := range recs {
+			for _, rec := range sorted {
 				if err := ss.UpsertSource(ctx, userID, rec); err != nil {
 					return fmt.Errorf("upsert source %s: %w", rec.ID, err)
 				}
@@ -989,7 +1061,7 @@ func (s *Service) persistSources(ctx context.Context, ws workspace.Paths, st por
 	if err := os.MkdirAll(ws.StateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
-	data, err := json.MarshalIndent(recs, "", "  ")
+	data, err := json.MarshalIndent(sorted, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal sources.json: %w", err)
 	}
@@ -1032,8 +1104,9 @@ func (s *Service) saveWebRefreshMarker(ws workspace.Paths, now time.Time) error 
 }
 
 func slugToken(raw string) string {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
 	var b strings.Builder
-	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+	for _, r := range trimmed {
 		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
 			b.WriteRune(r)
 		} else if b.Len() > 0 && b.String()[b.Len()-1] != '-' {
@@ -1042,7 +1115,7 @@ func slugToken(raw string) string {
 	}
 	out := strings.Trim(b.String(), "-")
 	if len(out) > 40 {
-		out = out[:40]
+		out = strings.TrimRight(out[:33], "-") + "-" + compute.HashBLAKE3Hex([]byte(trimmed))[:6]
 	}
 	if out == "" {
 		return "item"

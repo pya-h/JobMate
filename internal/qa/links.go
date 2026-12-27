@@ -10,6 +10,8 @@ import (
 	"time"
 
 	"golang.org/x/net/html"
+
+	"github.com/pya-h/JobMate/internal/netguard"
 )
 
 const (
@@ -66,7 +68,7 @@ func CheckLinksAsync(ctx context.Context, urls []string, client *http.Client) []
 		return nil
 	}
 	if client == nil {
-		client = &http.Client{Timeout: linkCheckTimeout}
+		client = netguard.NewHTTPClient(linkCheckTimeout, netguard.Options{})
 	}
 
 	results := make([]LinkStatus, len(urls))

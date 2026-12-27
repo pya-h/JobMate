@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -14,12 +15,14 @@ import (
 	"time"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 )
 
 const (
 	// Cap provider response reads so a misbehaving endpoint cannot exhaust RAM.
-	maxResponseBytes = 4 * 1024 * 1024
-	defaultTimeout   = 60 * time.Second
+	maxResponseBytes       = 4 * 1024 * 1024
+	defaultTimeout         = 60 * time.Second
+	modelDiscoveryRetryTTL = 30 * time.Second
 )
 
 type Dialect string
@@ -50,11 +53,12 @@ type OpenAICompatConfig struct {
 }
 
 type OpenAICompat struct {
-	cfg          OpenAICompatConfig
-	sem          chan struct{}
-	mu           sync.Mutex
-	cachedModels []ModelInfo
-	modelsLoaded bool
+	cfg                OpenAICompatConfig
+	sem                chan struct{}
+	mu                 sync.Mutex
+	cachedModels       []ModelInfo
+	modelsLoaded       bool
+	modelsRetryAfterAt time.Time
 }
 
 func NewOpenAICompat(cfg OpenAICompatConfig) *OpenAICompat {
@@ -141,20 +145,22 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		return nil, classifyHTTPError(p.cfg.Name+".ListModels", resp, body)
 	}
 
-	models := parseModelsBody(p.cfg.Name, p.cfg.Dialect, body)
+	models := parseModelsBody(p.cfg.Name, p.cfg.Dialect, p.cfg.CostTier, body)
 	seen := make(map[string]bool, len(models))
 	for _, m := range models {
 		seen[m.ID] = true
 	}
+	extraFree := p.cfg.Local || p.cfg.CostTier == "local_free"
 	for _, extra := range p.cfg.ExtraModels {
 		if extra != "" && !seen[extra] {
 			seen[extra] = true
-			models = append(models, ModelInfo{ID: extra, Provider: p.cfg.Name, IsFree: p.cfg.Local})
+			models = append(models, ModelInfo{ID: extra, Provider: p.cfg.Name, IsFree: extraFree})
 		}
 	}
 	p.mu.Lock()
 	p.cachedModels = append([]ModelInfo(nil), models...)
 	p.modelsLoaded = true
+	p.modelsRetryAfterAt = time.Time{}
 	p.mu.Unlock()
 	return models, nil
 }
@@ -168,16 +174,17 @@ func (p *OpenAICompat) resolveDefaultModel(ctx context.Context) string {
 	}
 	p.mu.Lock()
 	loaded := p.modelsLoaded
+	retryAfter := p.modelsRetryAfterAt
 	models := append([]ModelInfo(nil), p.cachedModels...)
 	p.mu.Unlock()
 
-	if !loaded {
+	if !loaded && (retryAfter.IsZero() || time.Now().After(retryAfter)) {
 		discovered, err := p.ListModels(ctx)
 		if err == nil {
 			models = discovered
 		} else {
 			p.mu.Lock()
-			p.modelsLoaded = true
+			p.modelsRetryAfterAt = time.Now().Add(modelDiscoveryRetryTTL)
 			p.mu.Unlock()
 		}
 	}
@@ -199,7 +206,16 @@ func (p *OpenAICompat) resolveDefaultModel(ctx context.Context) string {
 	return ""
 }
 
-func parseModelsBody(provName string, dialect Dialect, body []byte) []ModelInfo {
+func isZeroPrice(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if trimmed == "" {
+		return false
+	}
+	v, err := strconv.ParseFloat(trimmed, 64)
+	return err == nil && v == 0
+}
+
+func parseModelsBody(provName string, dialect Dialect, costTier string, body []byte) []ModelInfo {
 	out := make([]ModelInfo, 0)
 	switch dialect {
 	case DialectOllama:
@@ -242,10 +258,10 @@ func parseModelsBody(provName string, dialect Dialect, body []byte) []ModelInfo 
 				if m.ID == "" {
 					continue
 				}
-				isFree := dialect != DialectOpenRouter
+				isFree := costTier != "paid" && dialect != DialectOpenRouter
 				if dialect == DialectOpenRouter {
 					isFree = strings.HasSuffix(m.ID, ":free") ||
-						(m.Pricing != nil && m.Pricing.Prompt == "0" && m.Pricing.Completion == "0")
+						(m.Pricing != nil && isZeroPrice(m.Pricing.Prompt) && isZeroPrice(m.Pricing.Completion))
 				}
 				out = append(out, ModelInfo{
 					ID:            m.ID,
@@ -459,10 +475,10 @@ func classifyHTTPError(op string, resp *http.Response, body []byte) error {
 		return domain.NewError(domain.ErrKindAuthRequired, op, fmt.Sprintf("http 401: %s", snippet), domain.ErrAuthRequired)
 	case http.StatusForbidden:
 		lower := strings.ToLower(snippet)
-		if strings.Contains(lower, "region") || strings.Contains(lower, "country") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "terms") {
+		if strings.Contains(lower, "region") || strings.Contains(lower, "country") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "terms") || strings.Contains(lower, "territory") || strings.Contains(lower, "not available in your") {
 			return domain.NewError(domain.ErrKindRegionRefused, op, fmt.Sprintf("http 403 region/tos refusal: %s", snippet), domain.ErrRegionRefused)
 		}
-		return domain.NewError(domain.ErrKindRegionRefused, op, fmt.Sprintf("http 403 forbidden: %s", snippet), domain.ErrRegionRefused)
+		return domain.NewError(domain.ErrKindAuthRequired, op, fmt.Sprintf("http 403 forbidden: %s", snippet), domain.ErrAuthRequired)
 	default:
 		return domain.NewError(domain.ErrKindTransport, op, fmt.Sprintf("http %d: %s", resp.StatusCode, snippet), domain.ErrTransport)
 	}
@@ -481,8 +497,8 @@ func parseRateLimitHeaders(h http.Header) RateLimitSnapshot {
 		}
 	}
 	if v := h.Get("retry-after"); v != "" {
-		if secs, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && secs > 0 {
-			snap.RetryAfter = time.Duration(secs) * time.Second
+		if d := netguard.ParseRetryAfter(v, time.Now().UTC(), netguard.DefaultMaxRetryAfter); d > 0 {
+			snap.RetryAfter = d
 		}
 	}
 	return snap
@@ -496,7 +512,21 @@ func DetectPortCollisions(endpoints map[string]string) []string {
 		if err != nil || u.Host == "" {
 			continue
 		}
-		byHostPort[u.Host] = append(byHostPort[u.Host], name)
+		host := strings.ToLower(u.Hostname())
+		port := u.Port()
+		if port == "" {
+			if strings.EqualFold(u.Scheme, "https") {
+				port = "443"
+			} else {
+				port = "80"
+			}
+		}
+		switch host {
+		case "localhost", "127.0.0.1", "::1", "0.0.0.0":
+			host = "127.0.0.1"
+		}
+		key := net.JoinHostPort(host, port)
+		byHostPort[key] = append(byHostPort[key], name)
 	}
 	var warnings []string
 	for hp, names := range byHostPort {

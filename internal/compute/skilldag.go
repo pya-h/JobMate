@@ -225,8 +225,6 @@ func defaultSkillEdges() []SkillEdge {
 		{"aws", "gcp", 0.55},
 		{"gcp", "aws", 0.55},
 		{"aws", "azure", 0.5},
-		{"redis", "postgresql", 0.35},
-		{"elasticsearch", "postgresql", 0.3},
 		{"prometheus", "grafana", 0.75},
 		{"grafana", "prometheus", 0.65},
 	}

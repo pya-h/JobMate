@@ -19,6 +19,7 @@ import (
 	"github.com/markusmobius/go-trafilatura/v2"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 	"github.com/pya-h/JobMate/internal/sources/discoverweb"
 )
 
@@ -84,7 +85,7 @@ func NewRouter(opts Options, entries ...ProviderEntry) *Router {
 	}
 	hc := opts.HTTPClient
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultHTTPTimeout}
+		hc = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{})
 	}
 	states := make([]*entryState, 0, len(entries))
 	today := nowFn().UTC().Format("2006-01-02")
@@ -189,11 +190,15 @@ func (r *Router) SearchWithMeta(ctx context.Context, query string, maxResults in
 
 		hits, err := st.prov.Search(ctx, q, maxResults)
 		if err != nil {
-			r.mu.Lock()
-			if st.usedToday > 0 {
-				st.usedToday--
+			// Caller cancellation must not poison healthy providers with cooldowns.
+			if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+				r.mu.Lock()
+				if st.usedToday > 0 && st.usageDay == r.now().UTC().Format("2006-01-02") {
+					st.usedToday--
+				}
+				r.mu.Unlock()
+				return nil, "", fmt.Errorf("search router canceled: %w", err)
 			}
-			r.mu.Unlock()
 			r.recordFailure(st, err)
 			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 			continue
@@ -238,8 +243,17 @@ func (r *Router) recordFailure(st *entryState, err error) {
 	case errors.Is(err, domain.ErrRegionRefused), strings.Contains(msg, "http 403"), strings.Contains(msg, "http 401"):
 		st.disabledReason = "auth/region refused"
 	case errors.Is(err, domain.ErrRateLimited), strings.Contains(msg, "http 429"):
-		if secs, ok := parseRetryAfterSeconds(msg); ok {
-			st.cooldownUntil = now.Add(time.Duration(secs) * time.Second)
+		if ra := domain.RetryAfter(err); ra > 0 {
+			if ra > netguard.DefaultMaxRetryAfter {
+				ra = netguard.DefaultMaxRetryAfter
+			}
+			st.cooldownUntil = now.Add(ra)
+		} else if secs, ok := parseRetryAfterSeconds(msg); ok {
+			d := time.Duration(secs) * time.Second
+			if d > netguard.DefaultMaxRetryAfter {
+				d = netguard.DefaultMaxRetryAfter
+			}
+			st.cooldownUntil = now.Add(d)
 		} else {
 			st.cooldownUntil = now.Add(r.defaultCooldown * 2)
 		}
@@ -277,6 +291,15 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 		return "", "", domain.NewError(domain.ErrKindValidationFailed, "search.FetchPageText", "invalid URL", domain.ErrValidationFailed)
 	}
 
+	if err := netguard.ValidateURL(u, netguard.Options{AllowLoopback: true}); err != nil {
+		return "", "", err
+	}
+	if r.httpClient == nil {
+		r.httpClient = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{})
+	}
+	// Never exfiltrate private/loopback URLs to the remote Jina Reader service.
+	isLocalTarget := netguard.IsLoopbackURL(u.String())
+
 	rawHTML, fetchErr := r.httpGet(ctx, u.String(), map[string]string{
 		"Accept": "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
 	})
@@ -297,7 +320,7 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 		}
 	}
 
-	if r.allowJinaReader {
+	if r.allowJinaReader && !isLocalTarget {
 		jinaURL := "https://r.jina.ai/" + u.String()
 		body, jErr := r.httpGet(ctx, jinaURL, map[string]string{
 			"Accept": "text/plain",
@@ -344,7 +367,7 @@ func (r *Router) httpGet(ctx context.Context, rawURL string, headers map[string]
 		}
 	}()
 	if resp.StatusCode == http.StatusTooManyRequests {
-		return nil, rateLimitedError("search.httpGet", resp.Header.Get("Retry-After"))
+		return nil, rateLimitedError("search.httpGet", resp.Header.Get("Retry-After"), r.now().UTC())
 	}
 	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusUnauthorized {
 		return nil, domain.NewError(domain.ErrKindRegionRefused, "search.httpGet", fmt.Sprintf("http %d", resp.StatusCode), domain.ErrRegionRefused)
@@ -352,9 +375,12 @@ func (r *Router) httpGet(ctx context.Context, rawURL string, headers map[string]
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, domain.NewError(domain.ErrKindTransport, "search.httpGet", fmt.Sprintf("http %d", resp.StatusCode), nil)
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if len(body) > maxResponseBytes {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "search.httpGet", "response exceeds max size", domain.ErrValidationFailed)
 	}
 	return body, nil
 }
@@ -401,9 +427,12 @@ func (c JinaSearchClient) Search(ctx context.Context, query string, maxResults i
 	if err := mapSearchHTTPStatus("jina", resp.StatusCode, resp.Header.Get("Retry-After")); err != nil {
 		return nil, err
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("jina read: %w", err)
+	}
+	if len(body) > maxResponseBytes {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "jina", "response exceeds max size", domain.ErrValidationFailed)
 	}
 	var payload struct {
 		Data []struct {
@@ -474,9 +503,12 @@ func (c HNAlgoliaClient) Search(ctx context.Context, query string, maxResults in
 	if err := mapSearchHTTPStatus("hn_algolia", resp.StatusCode, resp.Header.Get("Retry-After")); err != nil {
 		return nil, err
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("hn_algolia read: %w", err)
+	}
+	if len(body) > maxResponseBytes {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "hn_algolia", "response exceeds max size", domain.ErrValidationFailed)
 	}
 	var payload struct {
 		Hits []struct {
@@ -519,7 +551,7 @@ func mapSearchHTTPStatus(provider string, status int, retryAfter string) error {
 	case http.StatusOK:
 		return nil
 	case http.StatusTooManyRequests:
-		return rateLimitedError(provider, retryAfter)
+		return rateLimitedError(provider, retryAfter, time.Now().UTC())
 	case http.StatusForbidden, http.StatusUnauthorized:
 		return domain.NewError(domain.ErrKindRegionRefused, provider, fmt.Sprintf("http %d", status), domain.ErrRegionRefused)
 	default:
@@ -527,17 +559,13 @@ func mapSearchHTTPStatus(provider string, status int, retryAfter string) error {
 	}
 }
 
-func rateLimitedError(op, retryAfter string) error {
+func rateLimitedError(op, retryAfter string, now time.Time) error {
+	d := netguard.ParseRetryAfter(retryAfter, now, netguard.DefaultMaxRetryAfter)
 	msg := "http 429"
-	ra := strings.TrimSpace(retryAfter)
-	if n, err := strconv.Atoi(ra); err == nil && n > 0 {
-		msg = fmt.Sprintf("http 429 retry-after=%d", n)
-	} else if t, err := http.ParseTime(ra); err == nil {
-		if secs := int(time.Until(t).Seconds()); secs > 0 {
-			msg = fmt.Sprintf("http 429 retry-after=%d", secs)
-		}
+	if d > 0 {
+		msg = fmt.Sprintf("http 429 retry-after=%d", int(d.Seconds()))
 	}
-	return domain.NewError(domain.ErrKindRateLimited, op, msg, domain.ErrRateLimited)
+	return domain.NewError(domain.ErrKindRateLimited, op, msg, domain.ErrRateLimited).WithRetryAfter(d)
 }
 
 var _ discoverweb.SearchProvider = (*Router)(nil)

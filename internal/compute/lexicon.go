@@ -24,7 +24,7 @@ var negativeContexts = map[string][]string{
 	"go": {
 		"go to market", "go-to-market", "go live", "go-live", "go ahead",
 		"go beyond", "go above", "go through", "go from", "go deep",
-		"go well", "go further", "to go ", "will go ", "we go ", "they go ",
+		"go well", "go further", "will go ", "we go ", "they go ",
 		"let's go", "lets go", "go-to ", "go to ", "as we go", "where we go",
 		"can go", "would go", "should go", "must go", "may go", "let go",
 		"go into", "go fast", "go far", "go on ", "go out", "go back",
@@ -85,7 +85,7 @@ func DefaultLexiconBundleWithExtras(extraSkills, extraEOR, extraDisqualifiers []
 			Phrase:       phrase,
 			Kind:         "disqualifier",
 			Weight:       1.0,
-			WordBoundary: !strings.Contains(phrase, " "),
+			WordBoundary: true,
 		})
 	}
 	remPats := defaultRemoteEORPatterns()
@@ -97,9 +97,9 @@ func DefaultLexiconBundleWithExtras(extraSkills, extraEOR, extraDisqualifiers []
 		remPats = append(remPats, Pattern{
 			ID:           "eor:" + strings.ToLower(strings.ReplaceAll(phrase, " ", "_")),
 			Phrase:       phrase,
-			Kind:         "eor",
+			Kind:         "remote_eor",
 			Weight:       1.0,
-			WordBoundary: !strings.Contains(phrase, " "),
+			WordBoundary: true,
 		})
 	}
 	geoPats := defaultGeoAssessmentPatterns()
@@ -230,31 +230,24 @@ func isNegativeContext(text string, m Match) bool {
 		}
 	}
 
-	// Slice on valid UTF-8 rune boundaries of the original text before lowercasing
-	// so multi-byte case-folding runes (e.g., Kelvin sign) never cause byte drift.
-	winStart := start - 16
-	if winStart < 0 {
-		winStart = 0
-	}
-	for winStart > 0 && !utf8.RuneStart(text[winStart]) {
-		winStart--
-	}
-	winEnd := end + 16
-	if winEnd > len(text) {
-		winEnd = len(text)
-	}
-	for winEnd < len(text) && !utf8.RuneStart(text[winEnd]) {
-		winEnd++
-	}
-	if winStart > winEnd {
-		winStart = winEnd
-	}
-	window := strings.ToLower(text[winStart:winEnd])
-
+	// Anchor negative-context phrases to the match span itself so nearby
+	// unrelated phrasing (e.g. "in Go. Go to market...") cannot suppress a real hit.
 	if ctxs, ok := negativeContexts[phrase]; ok {
 		for _, bad := range ctxs {
-			if strings.Contains(window, bad) {
-				return true
+			idx := 0
+			for {
+				pos := strings.Index(bad[idx:], phrase)
+				if pos < 0 {
+					break
+				}
+				pStart := idx + pos
+				pEnd := pStart + len(phrase)
+				winStart := start - pStart
+				winEnd := end + (len(bad) - pEnd)
+				if winStart >= 0 && winEnd <= len(text) && strings.ToLower(text[winStart:winEnd]) == bad {
+					return true
+				}
+				idx = pStart + 1
 			}
 		}
 	}

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/compute"
@@ -46,12 +47,15 @@ func (s *Service) resolveUserAndConfig(userSlug string) (workspace.Paths, config
 		return workspace.Paths{}, config.Config{}, fmt.Errorf("resolve workspace: %w", err)
 	}
 	cfg := config.Default()
-	if _, statErr := os.Stat(ws.ConfigFile); statErr == nil {
+	_, statErr := os.Stat(ws.ConfigFile)
+	if statErr == nil {
 		loaded, err := config.Load(ws.ConfigFile)
 		if err != nil {
 			return workspace.Paths{}, config.Config{}, fmt.Errorf("load config: %w", err)
 		}
 		cfg = loaded
+	} else if !os.IsNotExist(statErr) {
+		return workspace.Paths{}, config.Config{}, fmt.Errorf("stat config: %w", statErr)
 	}
 	return ws, cfg, nil
 }
@@ -71,7 +75,7 @@ func (s *Service) InitKB(userSlug string) ([]string, error) {
 	return created, nil
 }
 
-func (s *Service) withWorkspaceLock(ctx context.Context, st ports.Store, userID int64, fn func() error) error {
+func (s *Service) withWorkspaceLock(ctx context.Context, st ports.Store, userID int64, userSlug string, fn func() error) error {
 	if st == nil {
 		return fn()
 	}
@@ -83,11 +87,39 @@ func (s *Service) withWorkspaceLock(ctx context.Context, st ports.Store, userID 
 	if !acquired {
 		return domain.NewError(domain.ErrKindConflict, "app.Lock", "workspace is locked by another running operation", domain.ErrConflict)
 	}
+
+	stopRenew := make(chan struct{})
+	var renewWG sync.WaitGroup
+	renewWG.Add(1)
+	go func() {
+		defer renewWG.Done()
+		ticker := time.NewTicker(workspaceLockTTL / 3)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-stopRenew:
+				return
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				renewCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+				_, renewed, rErr := st.AcquireLock(renewCtx, userID, workspaceLockName, holder, workspaceLockTTL)
+				cancel()
+				if rErr != nil || !renewed {
+					s.emitWarning("lock", userSlug, fmt.Sprintf("renew workspace lock failed (renewed=%t): %v", renewed, rErr))
+					return
+				}
+			}
+		}
+	}()
+
 	defer func() {
+		close(stopRenew)
+		renewWG.Wait()
 		relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		if relErr := st.ReleaseLock(relCtx, userID, workspaceLockName, holder); relErr != nil {
-			s.emitWarning("lock", "", fmt.Sprintf("release workspace lock: %v", relErr))
+			s.emitWarning("lock", userSlug, fmt.Sprintf("release workspace lock: %v", relErr))
 		}
 	}()
 	return fn()
@@ -101,10 +133,10 @@ func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummar
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
 		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("skipping postgres KB sync: %v", dbErr))
-		return s.collectKBInternal(ctx, userSlug, true, nil, 0)
+		return s.collectKBWithStore(ctx, userSlug, true, nil, 0, true)
 	}
 	if st == nil {
-		return s.collectKBInternal(ctx, userSlug, true, nil, 0)
+		return s.collectKBWithStore(ctx, userSlug, true, nil, 0, true)
 	}
 	if owned {
 		defer st.Close()
@@ -114,15 +146,19 @@ func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummar
 		return CollectSummary{}, fmt.Errorf("ensure user for collect: %w", err)
 	}
 	var out CollectSummary
-	err = s.withWorkspaceLock(ctx, st, user.ID, func() error {
+	err = s.withWorkspaceLock(ctx, st, user.ID, ws.UserSlug, func() error {
 		var cErr error
-		out, cErr = s.collectKBInternal(ctx, userSlug, true, st, user.ID)
+		out, cErr = s.collectKBWithStore(ctx, userSlug, true, st, user.ID, true)
 		return cErr
 	})
 	return out, err
 }
 
 func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowAutoMine bool, st ports.Store, userID int64) (CollectSummary, error) {
+	return s.collectKBWithStore(ctx, userSlug, allowAutoMine, st, userID, false)
+}
+
+func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allowAutoMine bool, st ports.Store, userID int64, dbChecked bool) (CollectSummary, error) {
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return CollectSummary{}, err
@@ -154,7 +190,7 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 
 	if needsDBSync {
 		owned := false
-		if st == nil {
+		if st == nil && !dbChecked {
 			var dbErr error
 			st, owned, _, dbErr = s.openStoreIfAvailable(ctx, cfg)
 			if dbErr != nil {
@@ -229,7 +265,7 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 				}
 			}
 			if compiledHash != "" {
-				if err := os.WriteFile(markerPath, []byte(compiledHash+"\n"), 0o600); err != nil {
+				if err := atomicWriteFile(markerPath, []byte(compiledHash+"\n"), 0o600); err != nil {
 					s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("write db sync marker: %v", err))
 				}
 			}
@@ -310,47 +346,58 @@ func (s *Service) ResetKB(ctx context.Context, userSlug string, wipeKB bool) err
 	if err != nil {
 		return err
 	}
-	if err := kb.Reset(ws, wipeKB); err != nil {
-		return fmt.Errorf("reset kb: %w", err)
-	}
-	for _, marker := range []string{"miner_state.json", dbSyncMarkerFile} {
-		if err := os.Remove(filepath.Join(ws.StateDir, marker)); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove %s: %w", marker, err)
-		}
-	}
-	if wipeKB {
-		st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
-		if dbErr != nil {
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		if wipeKB {
 			s.emitWarning("reset", ws.UserSlug, fmt.Sprintf("skipping postgres wipe: %v", dbErr))
-			return nil
 		}
-		if st != nil {
-			if owned {
-				defer st.Close()
-			}
-			user, found, fErr := st.FindUser(ctx, ws.UserSlug)
-			if fErr != nil {
-				return fmt.Errorf("find user for reset: %w", fErr)
-			}
-			if found {
-				if err := st.DeleteMemoryBySourcePrefix(ctx, user.ID, "answer_bank", "kb:"); err != nil {
-					return fmt.Errorf("clear answer bank: %w", err)
-				}
-				if err := st.DeleteMemoryBySourcePrefix(ctx, user.ID, "preference", "kb:"); err != nil {
-					return fmt.Errorf("clear preferences: %w", err)
-				}
-				if ps, ok := st.(ports.PortfolioStore); ok {
-					if err := ps.DeleteProudProjectsNotIn(ctx, user.ID, nil); err != nil {
-						return fmt.Errorf("clear proud projects: %w", err)
-					}
-					if err := ps.DeleteSolvedProblemsNotIn(ctx, user.ID, nil); err != nil {
-						return fmt.Errorf("clear solved problems: %w", err)
-					}
-				}
-			}
-		}
+		st = nil
+		owned = false
 	}
-	return nil
+	if owned && st != nil {
+		defer st.Close()
+	}
+	var userID int64
+	var userFound bool
+	if st != nil {
+		user, found, fErr := st.FindUser(ctx, ws.UserSlug)
+		if fErr != nil {
+			return fmt.Errorf("find user for reset: %w", fErr)
+		}
+		userID = user.ID
+		userFound = found
+	}
+	lockStore := st
+	if !userFound {
+		lockStore = nil
+	}
+	return s.withWorkspaceLock(ctx, lockStore, userID, ws.UserSlug, func() error {
+		if err := kb.Reset(ws, wipeKB); err != nil {
+			return fmt.Errorf("reset kb: %w", err)
+		}
+		for _, marker := range []string{"miner_state.json", dbSyncMarkerFile} {
+			if err := os.Remove(filepath.Join(ws.StateDir, marker)); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove %s: %w", marker, err)
+			}
+		}
+		if wipeKB && st != nil && userFound {
+			if err := st.DeleteMemoryBySourcePrefix(ctx, userID, "answer_bank", "kb:"); err != nil {
+				return fmt.Errorf("clear answer bank: %w", err)
+			}
+			if err := st.DeleteMemoryBySourcePrefix(ctx, userID, "preference", "kb:"); err != nil {
+				return fmt.Errorf("clear preferences: %w", err)
+			}
+			if ps, ok := st.(ports.PortfolioStore); ok {
+				if err := ps.DeleteProudProjectsNotIn(ctx, userID, nil); err != nil {
+					return fmt.Errorf("clear proud projects: %w", err)
+				}
+				if err := ps.DeleteSolvedProblemsNotIn(ctx, userID, nil); err != nil {
+					return fmt.Errorf("clear solved problems: %w", err)
+				}
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Service) StageKBFile(userSlug, relName string, r io.Reader) (string, error) {
@@ -392,48 +439,92 @@ func (s *Service) RemoveStagedKBFile(userSlug, relName string) error {
 }
 
 func (s *Service) CommitStagedKB(ctx context.Context, userSlug string) ([]string, CollectSummary, error) {
-	ws, _, err := s.resolveUserAndConfig(userSlug)
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return nil, CollectSummary{}, err
 	}
-	moved, err := kb.CommitStaged(ws.StagingDir, ws.KBDir)
-	if err != nil {
-		return moved, CollectSummary{}, fmt.Errorf("commit staged kb: %w", err)
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("skipping postgres KB sync: %v", dbErr))
+		st = nil
+		owned = false
 	}
-	if hasImportableFile(moved) {
-		if _, impErr := kb.ImportFromDir(ws.KBImportsDir, ws.KBDir); impErr != nil {
-			return moved, CollectSummary{}, fmt.Errorf("auto-import staged files: %w", impErr)
+	if owned && st != nil {
+		defer st.Close()
+	}
+	var userID int64
+	if st != nil {
+		user, uErr := st.EnsureUser(ctx, ws.UserSlug)
+		if uErr != nil {
+			return nil, CollectSummary{}, fmt.Errorf("ensure user for commit: %w", uErr)
 		}
+		userID = user.ID
 	}
-	summary, err := s.CollectKB(ctx, userSlug)
-	if err != nil {
-		return moved, summary, err
-	}
-	return moved, summary, nil
+	var (
+		moved   []string
+		summary CollectSummary
+	)
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		var cErr error
+		moved, cErr = kb.CommitStaged(ws.StagingDir, ws.KBDir)
+		if cErr != nil {
+			return fmt.Errorf("commit staged kb: %w", cErr)
+		}
+		if hasImportableFile(moved) {
+			if _, impErr := kb.ImportFromDir(ws.KBImportsDir, ws.KBDir); impErr != nil {
+				return fmt.Errorf("auto-import staged files: %w", impErr)
+			}
+		}
+		summary, cErr = s.collectKBWithStore(ctx, userSlug, true, st, userID, true)
+		return cErr
+	})
+	return moved, summary, err
 }
 
 func (s *Service) UploadKBZip(ctx context.Context, userSlug, zipPath string) ([]string, CollectSummary, error) {
-	ws, _, err := s.resolveUserAndConfig(userSlug)
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return nil, CollectSummary{}, err
 	}
 	if err := ws.EnsureDirs(); err != nil {
 		return nil, CollectSummary{}, fmt.Errorf("ensure dirs: %w", err)
 	}
-	written, err := kb.ExtractZipUpload(zipPath, ws.KBDir, kb.DefaultUploadLimits())
-	if err != nil {
-		return nil, CollectSummary{}, fmt.Errorf("extract zip kb: %w", err)
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("skipping postgres KB sync: %v", dbErr))
+		st = nil
+		owned = false
 	}
-	if hasImportableFile(written) {
-		if _, impErr := kb.ImportFromDir(ws.KBImportsDir, ws.KBDir); impErr != nil {
-			return written, CollectSummary{}, fmt.Errorf("auto-import uploaded archive files: %w", impErr)
+	if owned && st != nil {
+		defer st.Close()
+	}
+	var userID int64
+	if st != nil {
+		user, uErr := st.EnsureUser(ctx, ws.UserSlug)
+		if uErr != nil {
+			return nil, CollectSummary{}, fmt.Errorf("ensure user for upload: %w", uErr)
 		}
+		userID = user.ID
 	}
-	summary, err := s.CollectKB(ctx, userSlug)
-	if err != nil {
-		return written, summary, err
-	}
-	return written, summary, nil
+	var (
+		written []string
+		summary CollectSummary
+	)
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		var zErr error
+		written, zErr = kb.ExtractZipUpload(zipPath, ws.KBDir, kb.DefaultUploadLimits())
+		if zErr != nil {
+			return fmt.Errorf("extract zip kb: %w", zErr)
+		}
+		if hasImportableFile(written) {
+			if _, impErr := kb.ImportFromDir(ws.KBImportsDir, ws.KBDir); impErr != nil {
+				return fmt.Errorf("auto-import uploaded archive files: %w", impErr)
+			}
+		}
+		summary, zErr = s.collectKBWithStore(ctx, userSlug, true, st, userID, true)
+		return zErr
+	})
+	return written, summary, err
 }
 
 func (s *Service) QueueQuestion(ctx context.Context, userSlug string, q ports.PendingQuestion) error {
@@ -502,7 +593,7 @@ func (s *Service) AnswerQuestion(ctx context.Context, userSlug, id, answer strin
 	if dbErr != nil {
 		return ports.PendingQuestion{}, dbErr
 	}
-	var answered ports.PendingQuestion
+	var userID int64
 	if st != nil {
 		if owned {
 			defer st.Close()
@@ -511,38 +602,45 @@ func (s *Service) AnswerQuestion(ctx context.Context, userSlug, id, answer strin
 		if err != nil {
 			return ports.PendingQuestion{}, fmt.Errorf("ensure user: %w", err)
 		}
-		q, found, err := st.AnswerPendingQuestion(ctx, user.ID, id, answer)
-		if err != nil {
-			return ports.PendingQuestion{}, fmt.Errorf("answer question: %w", err)
-		}
-		if !found {
-			return ports.PendingQuestion{}, domain.NewError(domain.ErrKindNotFound, "app.AnswerQuestion", id, domain.ErrNotFound)
-		}
-		answered = q
-		if err := s.mirrorPendingQuestionsJSON(ctx, st, user.ID, ws.StateDir); err != nil {
-			return answered, err
-		}
-	} else {
-		q, found, err := answerPendingQuestionJSON(ws.StateDir, id, answer)
-		if err != nil {
-			return ports.PendingQuestion{}, err
-		}
-		if !found {
-			return ports.PendingQuestion{}, domain.NewError(domain.ErrKindNotFound, "app.AnswerQuestion", id, domain.ErrNotFound)
-		}
-		answered = q
+		userID = user.ID
 	}
+	var answered ports.PendingQuestion
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		if st != nil {
+			q, found, err := st.AnswerPendingQuestion(ctx, userID, id, answer)
+			if err != nil {
+				return fmt.Errorf("answer question: %w", err)
+			}
+			if !found {
+				return domain.NewError(domain.ErrKindNotFound, "app.AnswerQuestion", id, domain.ErrNotFound)
+			}
+			answered = q
+			if err := s.mirrorPendingQuestionsJSON(ctx, st, userID, ws.StateDir); err != nil {
+				return err
+			}
+		} else {
+			q, found, err := answerPendingQuestionJSON(ws.StateDir, id, answer)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return domain.NewError(domain.ErrKindNotFound, "app.AnswerQuestion", id, domain.ErrNotFound)
+			}
+			answered = q
+		}
 
-	if answered.PersistToKB {
-		fact := fmt.Sprintf("%s -> %s", answered.Question, answer)
-		if err := kb.AppendLearnedFact(ws.KBDir, fact, confirmed, time.Now().UTC()); err != nil {
-			return answered, fmt.Errorf("append learned fact: %w", err)
+		if answered.PersistToKB {
+			fact := fmt.Sprintf("%s -> %s", answered.Question, answer)
+			if err := kb.AppendLearnedFact(ws.KBDir, fact, confirmed, time.Now().UTC()); err != nil {
+				return fmt.Errorf("append learned fact: %w", err)
+			}
+			if _, err := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); err != nil {
+				return fmt.Errorf("sync kb after answer: %w", err)
+			}
 		}
-		if _, err := s.collectKBInternal(ctx, ws.UserSlug, false, nil, 0); err != nil {
-			return answered, fmt.Errorf("sync kb after answer: %w", err)
-		}
-	}
-	return answered, nil
+		return nil
+	})
+	return answered, err
 }
 
 func (s *Service) mirrorPendingQuestionsJSON(ctx context.Context, st ports.Store, userID int64, stateDir string) error {
@@ -618,7 +716,7 @@ func writePendingQuestionsJSON(stateDir string, list []ports.PendingQuestion) er
 	if err != nil {
 		return fmt.Errorf("marshal pending questions: %w", err)
 	}
-	if err := os.WriteFile(pendingQuestionsPath(stateDir), data, 0o600); err != nil {
+	if err := atomicWriteFile(pendingQuestionsPath(stateDir), data, 0o600); err != nil {
 		return fmt.Errorf("write pending_questions.json: %w", err)
 	}
 	return nil
@@ -641,15 +739,26 @@ func (s *Service) ExportDB(ctx context.Context, userSlug, format string, w io.Wr
 	if err != nil {
 		return backup.Manifest{}, fmt.Errorf("read schema version: %w", err)
 	}
-	user, err := pg.EnsureUser(ctx, ws.UserSlug)
-	if err != nil {
-		return backup.Manifest{}, fmt.Errorf("ensure user: %w", err)
+	if ver <= 0 {
+		return backup.Manifest{}, domain.NewError(domain.ErrKindValidationFailed, "app.ExportDB", "database schema not migrated (run jobmate init)", domain.ErrValidationFailed)
 	}
-	manifest, err := backup.Export(ctx, pg.Pool(), user.ID, ws.UserSlug, format, ver, w)
+	user, found, err := pg.FindUser(ctx, ws.UserSlug)
 	if err != nil {
-		return backup.Manifest{}, fmt.Errorf("export db: %w", err)
+		return backup.Manifest{}, fmt.Errorf("find user: %w", err)
 	}
-	return manifest, nil
+	if !found {
+		return backup.Manifest{}, domain.NewError(domain.ErrKindNotFound, "app.ExportDB", fmt.Sprintf("user %q not found in database", ws.UserSlug), domain.ErrNotFound)
+	}
+	var manifest backup.Manifest
+	err = s.withWorkspaceLock(ctx, pg, user.ID, ws.UserSlug, func() error {
+		var eErr error
+		manifest, eErr = backup.Export(ctx, pg.Pool(), user.ID, ws.UserSlug, format, ver, w)
+		if eErr != nil {
+			return fmt.Errorf("export db: %w", eErr)
+		}
+		return nil
+	})
+	return manifest, err
 }
 
 func (s *Service) ImportDB(ctx context.Context, userSlug, format, mode string, r io.Reader) (backup.ImportSummary, error) {
@@ -672,11 +781,16 @@ func (s *Service) ImportDB(ctx context.Context, userSlug, format, mode string, r
 	if err != nil {
 		return backup.ImportSummary{}, fmt.Errorf("ensure user: %w", err)
 	}
-	summary, err := backup.Import(ctx, pg.Pool(), user.ID, ws.UserSlug, format, mode, r)
-	if err != nil {
-		return backup.ImportSummary{}, fmt.Errorf("import db: %w", err)
-	}
-	return summary, nil
+	var summary backup.ImportSummary
+	err = s.withWorkspaceLock(ctx, pg, user.ID, ws.UserSlug, func() error {
+		var iErr error
+		summary, iErr = backup.Import(ctx, pg.Pool(), user.ID, ws.UserSlug, format, mode, r)
+		if iErr != nil {
+			return fmt.Errorf("import db: %w", iErr)
+		}
+		return nil
+	})
+	return summary, err
 }
 
 func (s *Service) openPostgresForBackup(ctx context.Context, cfg config.Config, op string) (*store.PostgresStore, bool, error) {

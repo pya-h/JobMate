@@ -253,11 +253,28 @@ func newKBCmd(r *Runner) *cobra.Command {
 		},
 	})
 
-	var wipeKB bool
+	var wipeKB, yes bool
 	resetCmd := &cobra.Command{
 		Use:   "reset",
-		Short: "Reset compiled KB cache and staging (pass --wipe-kb to also clear kb/)",
+		Short: "Reset compiled KB cache and staging (pass --wipe-kb --yes to also clear kb/)",
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if wipeKB && !yes {
+				if !isStdinTTY() {
+					return domain.NewError(domain.ErrKindValidationFailed, "cli.kb.reset", "refusing to wipe kb/ without --yes in non-interactive mode", domain.ErrValidationFailed)
+				}
+				var confirmed bool
+				form := huh.NewForm(huh.NewGroup(
+					huh.NewConfirm().
+						Title("Wipe all documents in kb/ and synced KB database projections?").
+						Value(&confirmed),
+				))
+				if err := form.Run(); err != nil {
+					return fmt.Errorf("confirm kb wipe: %w", err)
+				}
+				if !confirmed {
+					return domain.NewError(domain.ErrKindValidationFailed, "cli.kb.reset", "aborted by user", domain.ErrValidationFailed)
+				}
+			}
 			cctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
 			if err := r.serviceForFlags().ResetKB(cctx, r.Flags.UserSlug, wipeKB); err != nil {
@@ -273,9 +290,18 @@ func newKBCmd(r *Runner) *cobra.Command {
 		},
 	}
 	resetCmd.Flags().BoolVar(&wipeKB, "wipe-kb", false, "also wipe kb/ documents")
+	resetCmd.Flags().BoolVar(&yes, "yes", false, "skip confirmation prompt when used with --wipe-kb")
 	cmd.AddCommand(resetCmd)
 
 	return cmd
+}
+
+func isStdinTTY() bool {
+	info, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return info.Mode()&os.ModeCharDevice != 0
 }
 
 func newAnswerCmd(r *Runner) *cobra.Command {
@@ -319,6 +345,9 @@ func newAnswerCmd(r *Runner) *cobra.Command {
 					return fmt.Errorf("write answer output: %w", err)
 				}
 				return nil
+			}
+			if !isStdinTTY() {
+				return domain.NewError(domain.ErrKindValidationFailed, "cli.answer", "interactive stdin unavailable; pass --id and --text (or --json to list)", domain.ErrValidationFailed)
 			}
 			for _, q := range open {
 				var val string

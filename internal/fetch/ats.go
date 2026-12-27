@@ -305,9 +305,15 @@ func ResolveATSProbe(rawURL string) (ATSProbe, bool) {
 			}
 			if startIdx+2 < len(segs) && segs[startIdx+1] == "job" {
 				site := segs[startIdx]
-				tail := strings.Join(segs[startIdx+2:], "/")
+				rawTailSegs := segs[startIdx+2:]
+				escapedTail := make([]string, len(rawTailSegs))
+				for i, seg := range rawTailSegs {
+					escapedTail[i] = url.PathEscape(seg)
+				}
+				tail := strings.Join(escapedTail, "/")
 				if tail != "" {
-					extID := segs[len(segs)-1]
+					// Keep full /job/... externalPath consistent with the Workday board adapter.
+					extID := "/job/" + strings.Join(rawTailSegs, "/")
 					return ATSProbe{
 						ATSType:     "workday",
 						CompanySlug: slugify(tenant),

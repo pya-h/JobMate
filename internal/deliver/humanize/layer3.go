@@ -47,7 +47,7 @@ var deterministicReplacements = []struct {
 	{regexp.MustCompile(`(?i)\btestament to\b`), "proof of"},
 }
 
-var rewriteNumTokenRE = regexp.MustCompile(`\d+(?:[.,]\d+)?\s*(?:%|x\b|ms\b|s\b|k\b|m\b|b\b|\+)?`)
+var rewriteNumTokenRE = regexp.MustCompile(`(?:[$€£]\s*)?\d+(?:[.,]\d+)?\s*(?:%|x\b|ms\b|s\b|gb\b|mb\b|kb\b|req/s\b|rps\b|qps\b|users\b|k\b|m\b|b\b|\+)?`)
 
 // RewriteLayer3 applies surgical single-line rewrites strictly to flagged lines,
 // using the VoiceProfile-guided LLM router when available and deterministic
@@ -125,7 +125,10 @@ func rewriteLineWithAI(ctx context.Context, line string, flagged []Finding, prev
 	if err != nil {
 		return "", false
 	}
-	candidate := strings.TrimSpace(strings.Trim(resp.Text, "\""))
+	candidate := strings.TrimSpace(resp.Text)
+	if len(candidate) >= 2 && candidate[0] == '"' && candidate[len(candidate)-1] == '"' {
+		candidate = strings.TrimSpace(candidate[1 : len(candidate)-1])
+	}
 	if candidate == "" || strings.Contains(candidate, "\n") {
 		return "", false
 	}
@@ -154,7 +157,10 @@ func validateAIRewrite(origLine, candidate string, prevErrors int, opts Options)
 		VoiceProfile:    opts.VoiceProfile,
 	})
 	postErrs := countBlockingFindings(post.Findings)
-	if postErrs > 0 || (prevErrors > 0 && postErrs >= prevErrors) {
+	if prevErrors > 0 && postErrs >= prevErrors {
+		return "", false
+	}
+	if prevErrors == 0 && postErrs > 0 {
 		return "", false
 	}
 	return cleaned, true

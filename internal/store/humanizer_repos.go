@@ -68,6 +68,7 @@ func (s *PostgresStore) InsertHumanizerEvent(ctx context.Context, userID int64, 
 	_, err = s.pool.Exec(ctx, `
 		INSERT INTO humanizer_events (id, user_id, doc_kind, model, before_text, after_text, rules_hit)
 		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		ON CONFLICT (user_id, id) DO NOTHING
 	`, ev.ID, userID, ev.DocKind, ev.Model, ev.BeforeText, ev.AfterText, rulesJSON)
 	if err != nil {
 		return domain.NewError(domain.ErrKindTransport, "store.InsertHumanizerEvent", "insert humanizer_events", err)

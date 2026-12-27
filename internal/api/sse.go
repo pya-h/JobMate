@@ -53,7 +53,7 @@ func (h *EventHub) Emit(ev app.Event) {
 		h.history = append(h.history, ev)
 	}
 	for sub := range h.subs {
-		if sub.userSlug != "" && ev.UserSlug != "" && sub.userSlug != ev.UserSlug {
+		if sub.userSlug != "" && sub.userSlug != ev.UserSlug {
 			continue
 		}
 		select {
@@ -99,7 +99,7 @@ func (h *EventHub) subscribe(userSlug string) (*subscriber, []app.Event, bool) {
 	h.subs[sub] = struct{}{}
 	hist := make([]app.Event, 0, len(h.history))
 	for _, ev := range h.history {
-		if userSlug != "" && ev.UserSlug != "" && ev.UserSlug != userSlug {
+		if userSlug != "" && ev.UserSlug != userSlug {
 			continue
 		}
 		hist = append(hist, ev)

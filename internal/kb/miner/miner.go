@@ -15,6 +15,7 @@ import (
 
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/kb"
+	"github.com/pya-h/JobMate/internal/netguard"
 )
 
 const (
@@ -70,7 +71,19 @@ func New(opts Options) *Miner {
 	}
 	opts.GitLabAPIBase = strings.TrimRight(opts.GitLabAPIBase, "/")
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = &http.Client{Timeout: defaultTimeout}
+		opts.HTTPClient = &http.Client{
+			Timeout: defaultTimeout,
+			CheckRedirect: func(req *http.Request, via []*http.Request) error {
+				if len(via) >= netguard.DefaultMaxRedirects {
+					return fmt.Errorf("stopped after %d redirects", netguard.DefaultMaxRedirects)
+				}
+				if len(via) > 0 && !strings.EqualFold(via[len(via)-1].URL.Hostname(), req.URL.Hostname()) {
+					req.Header.Del("Authorization")
+					req.Header.Del("PRIVATE-TOKEN")
+				}
+				return nil
+			},
+		}
 	}
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -139,11 +152,15 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 	if st == nil {
 		st = &State{
 			RepoETags:     make(map[string]string),
+			ReadmeCache:   make(map[string]string),
 			LastCommitSHA: make(map[string]string),
 		}
 	}
 	if st.RepoETags == nil {
 		st.RepoETags = make(map[string]string)
+	}
+	if st.ReadmeCache == nil {
+		st.ReadmeCache = make(map[string]string)
 	}
 	if st.LastCommitSHA == nil {
 		st.LastCommitSHA = make(map[string]string)
@@ -194,8 +211,14 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 		if seenRepos[strings.ToLower(slug)] {
 			continue
 		}
-		repoURL := fmt.Sprintf("%s/repos/%s", m.opts.GitHubAPIBase, slug)
-		etagKey := "gh:repo:" + slug
+		owner, repoName, ok := splitRepoSlug(slug)
+		if !ok {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("invalid github repo slug %q skipped", slug))
+			continue
+		}
+		safeSlug := owner + "/" + repoName
+		repoURL := fmt.Sprintf("%s/repos/%s/%s", m.opts.GitHubAPIBase, url.PathEscape(owner), url.PathEscape(repoName))
+		etagKey := "gh:repo:" + safeSlug
 		reqETag := ""
 		if mineProjects && !mineProblems {
 			reqETag = st.RepoETags[etagKey]
@@ -234,13 +257,24 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 				continue
 			}
 			res.ReposChecked++
-			readmeURL := fmt.Sprintf("%s/repos/%s/readme", m.opts.GitHubAPIBase, r.FullName)
+			owner, repoName, ok := splitRepoSlug(r.FullName)
+			if !ok {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("invalid repo full_name %q skipped", r.FullName))
+				continue
+			}
+			readmeURL := fmt.Sprintf("%s/repos/%s/%s/readme", m.opts.GitHubAPIBase, url.PathEscape(owner), url.PathEscape(repoName))
 			etagKey := "gh:readme:" + r.FullName
 			readme, etag, notMod := m.fetchGitHubReadme(ctx, readmeURL, st.RepoETags[etagKey])
 			if notMod {
 				res.ReposNotModified++
-			} else if etag != "" {
-				st.RepoETags[etagKey] = etag
+				readme = st.ReadmeCache[etagKey]
+			} else {
+				if etag != "" {
+					st.RepoETags[etagKey] = etag
+				}
+				if readme != "" {
+					st.ReadmeCache[etagKey] = truncateClean(readme, 8192)
+				}
 			}
 			score := scoreRepo(r, readme, m.opts.TargetTracks, m.now())
 			if score >= minProjectScore {
@@ -309,7 +343,8 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 			if !mineProjects {
 				res.ReposChecked++
 			}
-			probs, scanned, skipped, unchanged, err := m.mineRepoCommits(ctx, r, user, st)
+			probs, scanned, skipped, unchanged, warnings, err := m.mineRepoCommits(ctx, r, user, st)
+			res.Warnings = append(res.Warnings, warnings...)
 			if err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("github commits %s: %v", r.FullName, err))
 				continue
@@ -339,35 +374,47 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 	return res, nil
 }
 
-func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, author string, st *State) (probs []domain.SolvedProblem, scanned, skipped int, unchanged bool, err error) {
-	u := fmt.Sprintf("%s/repos/%s/commits?per_page=%d", m.opts.GitHubAPIBase, repo.FullName, maxCommitsPerRepo)
+func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, author string, st *State) (probs []domain.SolvedProblem, scanned, skipped int, unchanged bool, warnings []string, err error) {
+	owner, repoName, ok := splitRepoSlug(repo.FullName)
+	if !ok {
+		return nil, 0, 0, false, nil, domain.NewError(domain.ErrKindValidationFailed, "miner.mineRepoCommits", fmt.Sprintf("invalid repo slug %q", repo.FullName), domain.ErrValidationFailed)
+	}
+	u := fmt.Sprintf("%s/repos/%s/%s/commits?per_page=%d", m.opts.GitHubAPIBase, url.PathEscape(owner), url.PathEscape(repoName), maxCommitsPerRepo)
 	if author != "" && strings.EqualFold(repo.Owner.Login, author) {
 		u += "&author=" + url.QueryEscape(author)
 	}
 	raw, _, _, err := m.getJSON(ctx, u, "", m.opts.GitHubToken, "")
 	if err != nil {
-		return nil, 0, 0, false, err
+		return nil, 0, 0, false, nil, err
 	}
 	var commits []ghCommitSummary
 	if err := json.Unmarshal(raw, &commits); err != nil {
-		return nil, 0, 0, false, fmt.Errorf("decode commits: %w", err)
+		return nil, 0, 0, false, nil, fmt.Errorf("decode commits: %w", err)
 	}
 	if len(commits) == 0 {
-		return nil, 0, 0, true, nil
+		return nil, 0, 0, true, nil, nil
 	}
 
 	lastSHA := st.LastCommitSHA[repo.FullName]
 	if lastSHA != "" && commits[0].SHA == lastSHA {
-		return nil, 0, 0, true, nil
+		return nil, 0, 0, true, nil, nil
 	}
 
 	newestSHA := commits[0].SHA
+	holdCursor := false
 	for _, c := range commits {
 		if lastSHA != "" && c.SHA == lastSHA {
 			break
 		}
+		if !validSHARe.MatchString(c.SHA) {
+			warnings = append(warnings, fmt.Sprintf("skipping invalid commit sha in %s", repo.FullName))
+			skipped++
+			continue
+		}
 		scanned++
 		if len(probs) >= maxProblemsPerRepo {
+			// Hold back the cursor so older high-signal commits in the same window are not skipped forever.
+			holdCursor = true
 			break
 		}
 		if author != "" && c.Author != nil && c.Author.Login != "" && !strings.EqualFold(c.Author.Login, author) {
@@ -380,14 +427,18 @@ func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, author string,
 			continue
 		}
 
-		detailURL := fmt.Sprintf("%s/repos/%s/commits/%s", m.opts.GitHubAPIBase, repo.FullName, c.SHA)
+		detailURL := fmt.Sprintf("%s/repos/%s/%s/commits/%s", m.opts.GitHubAPIBase, url.PathEscape(owner), url.PathEscape(repoName), url.PathEscape(c.SHA))
 		detailRaw, _, _, dErr := m.getJSON(ctx, detailURL, "", m.opts.GitHubToken, "")
 		if dErr != nil {
+			warnings = append(warnings, fmt.Sprintf("commit detail %s@%s: %v", repo.FullName, c.SHA[:min(7, len(c.SHA))], dErr))
+			holdCursor = true
 			skipped++
 			continue
 		}
 		var detail ghCommitDetail
 		if err := json.Unmarshal(detailRaw, &detail); err != nil {
+			warnings = append(warnings, fmt.Sprintf("decode commit detail %s@%s: %v", repo.FullName, c.SHA[:min(7, len(c.SHA))], err))
+			holdCursor = true
 			skipped++
 			continue
 		}
@@ -399,10 +450,10 @@ func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, author string,
 		probs = append(probs, buildSolvedProblem(repo, detail, tags))
 	}
 
-	if newestSHA != "" {
+	if !holdCursor && newestSHA != "" {
 		st.LastCommitSHA[repo.FullName] = newestSHA
 	}
-	return probs, scanned, skipped, false, nil
+	return probs, scanned, skipped, false, warnings, nil
 }
 
 func (m *Miner) fetchGitHubReadme(ctx context.Context, readmeURL, etag string) (string, string, bool) {
@@ -480,7 +531,11 @@ func (m *Miner) getJSON(ctx context.Context, rawURL, etag, ghToken, glToken stri
 	if err != nil {
 		return nil, "", false, fmt.Errorf("build request: %w", err)
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
+	if glToken != "" {
+		req.Header.Set("Accept", "application/json")
+	} else {
+		req.Header.Set("Accept", "application/vnd.github+json")
+	}
 	req.Header.Set("User-Agent", "JobMate/1.0")
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
@@ -510,7 +565,8 @@ func (m *Miner) getJSON(ctx context.Context, rawURL, etag, ghToken, glToken stri
 		return nil, etag, true, nil
 	}
 	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(string(body)), "rate limit")) {
-		return nil, "", false, domain.NewError(domain.ErrKindRateLimited, "miner.HTTP", fmt.Sprintf("http %d rate limited", resp.StatusCode), domain.ErrRateLimited)
+		ra := netguard.ParseRetryAfter(resp.Header.Get("Retry-After"), m.now(), netguard.DefaultMaxRetryAfter)
+		return nil, "", false, domain.NewError(domain.ErrKindRateLimited, "miner.HTTP", fmt.Sprintf("http %d rate limited", resp.StatusCode), domain.ErrRateLimited).WithRetryAfter(ra)
 	}
 	if resp.StatusCode == http.StatusNotFound {
 		return nil, "", false, domain.NewError(domain.ErrKindNotFound, "miner.HTTP", rawURL, domain.ErrNotFound)
@@ -653,7 +709,7 @@ func isLockfileOrDoc(filename string) bool {
 		base = lower[idx+1:]
 	}
 	switch base {
-	case "go.sum", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock", "gemfile.lock":
+	case "go.mod", "go.sum", "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "cargo.lock", "poetry.lock", "composer.lock", "gemfile.lock":
 		return true
 	}
 	for _, ext := range []string{".lock", ".md", ".txt", ".rst", ".png", ".jpg", ".jpeg", ".svg", ".gif"} {
@@ -765,7 +821,7 @@ func buildProudProject(r ghRepo, readme, sourceETag string) MinedProject {
 	}
 	return MinedProject{
 		Project: domain.ProudProject{
-			ID:                     kb.ProjectID(r.Name),
+			ID:                     kb.ProjectIDForRepo(r.HTMLURL, r.Name),
 			Title:                  r.Name,
 			RepoURL:                r.HTMLURL,
 			LiveURL:                r.Homepage,
@@ -863,23 +919,60 @@ func normalizeProfileURL(raw string) (*url.URL, bool) {
 	return u, true
 }
 
+	validRepoPartRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$`)
+	validSHARe      = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
+)
+
+func splitRepoSlug(slug string) (owner, repo string, ok bool) {
+	parts := strings.Split(strings.Trim(strings.TrimSpace(slug), "/"), "/")
+	if len(parts) != 2 {
+		return "", "", false
+	}
+	if !validRepoPartRe.MatchString(parts[0]) || !validRepoPartRe.MatchString(parts[1]) {
+		return "", "", false
+	}
+	if parts[0] == ".." || parts[1] == ".." {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
+}
+
+func isHostExact(host string, allowed ...string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	for _, a := range allowed {
+		if h == a {
+			return true
+		}
+	}
+	return false
+}
+
 func extractGitHubTargets(links domain.IdentityLinks) (username string, repos []string) {
-	all := make([]string, 0, 1+len(links.Custom))
+	all := make([]string, 0, 3+len(links.Custom))
 	if links.GitHub != "" {
 		all = append(all, links.GitHub)
+	}
+	if links.Portfolio != "" {
+		all = append(all, links.Portfolio)
+	}
+	if links.Website != "" {
+		all = append(all, links.Website)
 	}
 	all = append(all, links.Custom...)
 
 	for _, raw := range all {
 		u, ok := normalizeProfileURL(raw)
-		if !ok || !strings.Contains(strings.ToLower(u.Host), "github.com") {
+		if !ok || !isHostExact(u.Hostname(), "github.com", "www.github.com") {
 			continue
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(parts) == 1 && parts[0] != "" && username == "" {
+		if len(parts) == 1 && validRepoPartRe.MatchString(parts[0]) && parts[0] != ".." && username == "" {
 			username = parts[0]
-		} else if len(parts) >= 2 && parts[0] != "" && parts[1] != "" {
-			repos = append(repos, parts[0]+"/"+strings.TrimSuffix(parts[1], ".git"))
+		} else if len(parts) >= 2 {
+			slug := parts[0] + "/" + strings.TrimSuffix(parts[1], ".git")
+			if o, r, valid := splitRepoSlug(slug); valid {
+				repos = append(repos, o+"/"+r)
+			}
 		}
 	}
 	return username, repos
@@ -902,11 +995,11 @@ func extractGitLabUsers(links domain.IdentityLinks) []string {
 	var users []string
 	for _, raw := range all {
 		u, ok := normalizeProfileURL(raw)
-		if !ok || !strings.Contains(strings.ToLower(u.Host), "gitlab.com") {
+		if !ok || !isHostExact(u.Hostname(), "gitlab.com", "www.gitlab.com") {
 			continue
 		}
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-		if len(parts) >= 1 && parts[0] != "" {
+		if len(parts) >= 1 && validRepoPartRe.MatchString(parts[0]) && parts[0] != ".." {
 			key := strings.ToLower(parts[0])
 			if !seen[key] {
 				seen[key] = true

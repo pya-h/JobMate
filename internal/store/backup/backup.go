@@ -27,8 +27,14 @@ const (
 	ModeMerge    = "merge"
 	ModeReplace  = "replace"
 
-	// Guard against oversized JSONL lines during archive import.
-	maxJSONLLineBytes = 16 * 1024 * 1024
+	// Guard against oversized lines, decompression bombs, and runaway archives.
+	maxJSONLLineBytes           = 16 * 1024 * 1024
+	maxZstdDecoderMemory        = 64 * 1024 * 1024
+	maxArchiveUncompressedBytes = 1024 * 1024 * 1024
+	maxJSONBackupBytes          = 512 * 1024 * 1024
+	maxTarEntries               = 64
+	maxManifestBytes            = 1 * 1024 * 1024
+	mergeBatchSize              = 500
 )
 
 type Manifest struct {
@@ -105,7 +111,7 @@ var userTables = []tableDef{
 	{
 		name:    "ai_calls",
 		pkCols:  []string{"user_id", "id"},
-		columns: []string{"id", "user_id", "run_id", "prompt_hash", "tier", "provider", "model", "tokens_in", "tokens_out", "latency_ms", "outcome", "error_kind", "created_at"},
+		columns: []string{"id", "user_id", "run_id", "prompt_hash", "tier", "provider", "model", "is_local", "tokens_in", "tokens_out", "latency_ms", "outcome", "error_kind", "created_at"},
 	},
 	{
 		name:    "quota_ledger",
@@ -138,12 +144,21 @@ func tableByName(name string) (tableDef, bool) {
 	return tableDef{}, false
 }
 
+type rowQuerier interface {
+	Query(ctx context.Context, sql string, args ...any) (pgx.Rows, error)
+	QueryRow(ctx context.Context, sql string, args ...any) pgx.Row
+}
+
 func RowCounts(ctx context.Context, pool *pgxpool.Pool, userID int64) (map[string]int64, error) {
+	return rowCountsTx(ctx, pool, userID)
+}
+
+func rowCountsTx(ctx context.Context, q rowQuerier, userID int64) (map[string]int64, error) {
 	counts := make(map[string]int64, len(userTables))
 	for _, td := range userTables {
 		var n int64
-		q := fmt.Sprintf("SELECT count(*) FROM %s WHERE user_id = $1", td.name)
-		if err := pool.QueryRow(ctx, q, userID).Scan(&n); err != nil {
+		sql := fmt.Sprintf("SELECT count(*) FROM %s WHERE user_id = $1", td.name)
+		if err := q.QueryRow(ctx, sql, userID).Scan(&n); err != nil {
 			return nil, domain.NewError(domain.ErrKindTransport, "backup.RowCounts", td.name, err)
 		}
 		counts[td.name] = n
@@ -151,13 +166,30 @@ func RowCounts(ctx context.Context, pool *pgxpool.Pool, userID int64) (map[strin
 	return counts, nil
 }
 
-// Export writes a user's complete PostgreSQL state in streaming .tar.zst JSONL
-// (default) or readable .json format.
-func Export(ctx context.Context, pool *pgxpool.Pool, userID int64, userSlug, format string, schemaVersion int, w io.Writer) (Manifest, error) {
+// Export writes a user's complete PostgreSQL state from a consistent
+// REPEATABLE READ snapshot in streaming .tar.zst JSONL (default) or .json format.
+func Export(ctx context.Context, pool *pgxpool.Pool, userID int64, userSlug, format string, schemaVersion int, w io.Writer) (res Manifest, retErr error) {
 	if format == "" {
 		format = FormatTarZst
 	}
-	counts, err := RowCounts(ctx, pool, userID)
+	if format != FormatTarZst && format != FormatJSON {
+		return Manifest{}, domain.NewError(domain.ErrKindValidationFailed, "backup.Export", fmt.Sprintf("unsupported format %q", format), domain.ErrValidationFailed)
+	}
+
+	tx, err := pool.BeginTx(ctx, pgx.TxOptions{
+		IsoLevel:   pgx.RepeatableRead,
+		AccessMode: pgx.ReadOnly,
+	})
+	if err != nil {
+		return Manifest{}, domain.NewError(domain.ErrKindTransport, "backup.Export", "begin snapshot transaction", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(ctx); rbErr != nil && !errors.Is(rbErr, pgx.ErrTxClosed) && retErr == nil {
+			retErr = domain.NewError(domain.ErrKindTransport, "backup.Export", "rollback snapshot transaction", rbErr)
+		}
+	}()
+
+	counts, err := rowCountsTx(ctx, tx, userID)
 	if err != nil {
 		return Manifest{}, err
 	}
@@ -171,21 +203,23 @@ func Export(ctx context.Context, pool *pgxpool.Pool, userID int64, userSlug, for
 
 	switch format {
 	case FormatTarZst:
-		if err := exportTarZst(ctx, pool, userID, manifest, w); err != nil {
+		if err := exportTarZst(ctx, tx, userID, manifest, w); err != nil {
 			return Manifest{}, err
 		}
-		return manifest, nil
 	case FormatJSON:
-		if err := exportJSON(ctx, pool, userID, manifest, w); err != nil {
+		if err := exportJSON(ctx, tx, userID, manifest, w); err != nil {
 			return Manifest{}, err
 		}
-		return manifest, nil
 	default:
 		return Manifest{}, domain.NewError(domain.ErrKindValidationFailed, "backup.Export", fmt.Sprintf("unsupported format %q", format), domain.ErrValidationFailed)
 	}
+	if err := tx.Commit(ctx); err != nil {
+		return Manifest{}, domain.NewError(domain.ErrKindTransport, "backup.Export", "commit snapshot transaction", err)
+	}
+	return manifest, nil
 }
 
-func exportTarZst(ctx context.Context, pool *pgxpool.Pool, userID int64, manifest Manifest, w io.Writer) (retErr error) {
+func exportTarZst(ctx context.Context, q rowQuerier, userID int64, manifest Manifest, w io.Writer) (retErr error) {
 	zw, err := zstd.NewWriter(w)
 	if err != nil {
 		return fmt.Errorf("create zstd writer: %w", err)
@@ -211,16 +245,16 @@ func exportTarZst(ctx context.Context, pool *pgxpool.Pool, userID int64, manifes
 	}
 
 	for _, td := range userTables {
-		if err := writeTarStreamedTable(ctx, pool, userID, tw, td); err != nil {
+		if err := writeTarStreamedTable(ctx, q, userID, tw, td); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// writeTarStreamedTable spools one table's JSONL to a temp file so tar.Header.Size
-// is exact without holding large tables in memory.
-func writeTarStreamedTable(ctx context.Context, pool *pgxpool.Pool, userID int64, tw *tar.Writer, td tableDef) (retErr error) {
+// writeTarStreamedTable spools one table's JSONL to a private temp file so
+// tar.Header.Size is exact without holding large tables in memory.
+func writeTarStreamedTable(ctx context.Context, q rowQuerier, userID int64, tw *tar.Writer, td tableDef) (retErr error) {
 	tmp, err := os.CreateTemp("", "jobmate-export-*.jsonl")
 	if err != nil {
 		return fmt.Errorf("create export temp file for %s: %w", td.name, err)
@@ -235,7 +269,7 @@ func writeTarStreamedTable(ctx context.Context, pool *pgxpool.Pool, userID int64
 		}
 	}()
 
-	if err := streamTableJSONL(ctx, pool, userID, td, tmp); err != nil {
+	if err := streamTableJSONL(ctx, q, userID, td, tmp); err != nil {
 		return err
 	}
 	info, err := tmp.Stat()
@@ -274,9 +308,9 @@ func writeTarBytes(tw *tar.Writer, name string, data []byte) error {
 	return nil
 }
 
-func streamTableJSONL(ctx context.Context, pool *pgxpool.Pool, userID int64, td tableDef, w io.Writer) error {
-	q := fmt.Sprintf("SELECT row_to_json(t)::text FROM (SELECT %s FROM %s WHERE user_id = $1) t", strings.Join(td.columns, ", "), td.name)
-	rows, err := pool.Query(ctx, q, userID)
+func streamTableJSONL(ctx context.Context, q rowQuerier, userID int64, td tableDef, w io.Writer) error {
+	sql := fmt.Sprintf("SELECT row_to_json(t)::text FROM (SELECT %s FROM %s WHERE user_id = $1) t", strings.Join(td.columns, ", "), td.name)
+	rows, err := q.Query(ctx, sql, userID)
 	if err != nil {
 		return domain.NewError(domain.ErrKindTransport, "backup.Export", td.name, err)
 	}
@@ -304,7 +338,7 @@ func streamTableJSONL(ctx context.Context, pool *pgxpool.Pool, userID int64, td 
 	return nil
 }
 
-func exportJSON(ctx context.Context, pool *pgxpool.Pool, userID int64, manifest Manifest, w io.Writer) error {
+func exportJSON(ctx context.Context, q rowQuerier, userID int64, manifest Manifest, w io.Writer) error {
 	bw := bufio.NewWriter(w)
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")
 	if err != nil {
@@ -322,8 +356,8 @@ func exportJSON(ctx context.Context, pool *pgxpool.Pool, userID int64, manifest 
 		if _, err := fmt.Fprintf(bw, "    %q: [", td.name); err != nil {
 			return fmt.Errorf("write table key %s: %w", td.name, err)
 		}
-		q := fmt.Sprintf("SELECT row_to_json(t)::text FROM (SELECT %s FROM %s WHERE user_id = $1) t", strings.Join(td.columns, ", "), td.name)
-		rows, err := pool.Query(ctx, q, userID)
+		sql := fmt.Sprintf("SELECT row_to_json(t)::text FROM (SELECT %s FROM %s WHERE user_id = $1) t", strings.Join(td.columns, ", "), td.name)
+		rows, err := q.Query(ctx, sql, userID)
 		if err != nil {
 			return domain.NewError(domain.ErrKindTransport, "backup.Export", td.name, err)
 		}
@@ -372,8 +406,8 @@ type ImportSummary struct {
 }
 
 // Import restores a user's tables transactionally from .tar.zst or .json.
-// Replace mode clears target user rows and bulk-loads via pgx.CopyFrom.
-// Merge mode upserts each row via ON CONFLICT without deleting unrelated rows.
+// Replace mode clears target user rows and streams via pgx.CopyFromSource.
+// Merge mode pipelines batched ON CONFLICT upserts without deleting unrelated rows.
 func Import(ctx context.Context, pool *pgxpool.Pool, targetUserID int64, targetUserSlug, format, mode string, r io.Reader) (summary ImportSummary, retErr error) {
 	if format == "" {
 		format = FormatTarZst
@@ -383,6 +417,9 @@ func Import(ctx context.Context, pool *pgxpool.Pool, targetUserID int64, targetU
 	}
 	if mode != ModeMerge && mode != ModeReplace {
 		return ImportSummary{}, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("invalid mode %q (want merge or replace)", mode), domain.ErrValidationFailed)
+	}
+	if format != FormatTarZst && format != FormatJSON {
+		return ImportSummary{}, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unsupported format %q", format), domain.ErrValidationFailed)
 	}
 
 	tx, err := pool.Begin(ctx)
@@ -395,6 +432,11 @@ func Import(ctx context.Context, pool *pgxpool.Pool, targetUserID int64, targetU
 		}
 	}()
 
+	currentSchema, err := currentSchemaVersionTx(ctx, tx)
+	if err != nil {
+		return ImportSummary{}, err
+	}
+
 	if mode == ModeReplace {
 		for i := len(userTables) - 1; i >= 0; i-- {
 			q := fmt.Sprintf("DELETE FROM %s WHERE user_id = $1", userTables[i].name)
@@ -405,17 +447,18 @@ func Import(ctx context.Context, pool *pgxpool.Pool, targetUserID int64, targetU
 	}
 
 	loaded := make(map[string]int64, len(userTables))
+	var manifest *Manifest
 	switch format {
 	case FormatTarZst:
-		if err := importTarZst(ctx, tx, targetUserID, mode, r, loaded); err != nil {
-			return ImportSummary{}, err
-		}
+		manifest, err = importTarZst(ctx, tx, targetUserID, mode, r, loaded)
 	case FormatJSON:
-		if err := importJSON(ctx, tx, targetUserID, mode, r, loaded); err != nil {
-			return ImportSummary{}, err
-		}
-	default:
-		return ImportSummary{}, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unsupported format %q", format), domain.ErrValidationFailed)
+		manifest, err = importJSON(ctx, tx, targetUserID, mode, r, loaded)
+	}
+	if err != nil {
+		return ImportSummary{}, err
+	}
+	if err := validateManifest(manifest, format, currentSchema, loaded); err != nil {
+		return ImportSummary{}, err
 	}
 
 	if err := tx.Commit(ctx); err != nil {
@@ -429,49 +472,253 @@ func Import(ctx context.Context, pool *pgxpool.Pool, targetUserID int64, targetU
 	}, nil
 }
 
-func importTarZst(ctx context.Context, tx pgx.Tx, targetUserID int64, mode string, r io.Reader, loaded map[string]int64) error {
-	zr, err := zstd.NewReader(r)
+func currentSchemaVersionTx(ctx context.Context, tx pgx.Tx) (int, error) {
+	var exists bool
+	if err := tx.QueryRow(ctx, "SELECT to_regclass('public.schema_migrations') IS NOT NULL").Scan(&exists); err != nil {
+		return 0, domain.NewError(domain.ErrKindTransport, "backup.Import", "check schema_migrations", err)
+	}
+	if !exists {
+		return 0, nil
+	}
+	var current int
+	if err := tx.QueryRow(ctx, "SELECT COALESCE(MAX(version), 0) FROM schema_migrations").Scan(&current); err != nil {
+		return 0, domain.NewError(domain.ErrKindTransport, "backup.Import", "read schema version", err)
+	}
+	return current, nil
+}
+
+func validateManifest(m *Manifest, expectedFormat string, currentSchema int, loaded map[string]int64) error {
+	if m == nil {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "backup archive missing manifest.json", domain.ErrValidationFailed)
+	}
+	if m.Format != "" && m.Format != expectedFormat {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("manifest format %q does not match requested %q", m.Format, expectedFormat), domain.ErrValidationFailed)
+	}
+	if m.SchemaVersion <= 0 {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("invalid manifest schema_version %d", m.SchemaVersion), domain.ErrValidationFailed)
+	}
+	if currentSchema > 0 && m.SchemaVersion > currentSchema {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("backup schema_version %d is newer than database %d", m.SchemaVersion, currentSchema), domain.ErrValidationFailed)
+	}
+	for table, expected := range m.Tables {
+		if _, ok := tableByName(table); !ok {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("manifest references unknown table %q", table), domain.ErrValidationFailed)
+		}
+		got := loaded[table]
+		if got != expected {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("table %q row count mismatch: manifest=%d loaded=%d", table, expected, got), domain.ErrValidationFailed)
+		}
+	}
+	for table, got := range loaded {
+		if m.Tables != nil {
+			if expected, ok := m.Tables[table]; ok && expected != got {
+				return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("table %q row count mismatch: manifest=%d loaded=%d", table, expected, got), domain.ErrValidationFailed)
+			}
+		}
+	}
+	return nil
+}
+
+type byteCapReader struct {
+	r   io.Reader
+	max int64
+	n   int64
+}
+
+func (b *byteCapReader) Read(p []byte) (int, error) {
+	if b.n >= b.max {
+		var probe [1]byte
+		nr, err := b.r.Read(probe[:])
+		if nr > 0 {
+			return 0, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "backup payload exceeds maximum allowed uncompressed size", domain.ErrValidationFailed)
+		}
+		if err != nil {
+			return 0, fmt.Errorf("read backup stream: %w", err)
+		}
+		return 0, io.EOF
+	}
+	rem := b.max - b.n
+	if int64(len(p)) > rem {
+		p = p[:rem]
+	}
+	nr, err := b.r.Read(p)
+	b.n += int64(nr)
 	if err != nil {
-		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "invalid zstd stream", err)
+		if errors.Is(err, io.EOF) {
+			return nr, io.EOF
+		}
+		return nr, fmt.Errorf("read backup stream: %w", err)
+	}
+	return nr, nil
+}
+
+func importTarZst(ctx context.Context, tx pgx.Tx, targetUserID int64, mode string, r io.Reader, loaded map[string]int64) (*Manifest, error) {
+	zr, err := zstd.NewReader(r, zstd.WithDecoderMaxMemory(maxZstdDecoderMemory))
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "invalid zstd stream", err)
 	}
 	defer zr.Close()
 
-	tr := tar.NewReader(zr)
+	capped := &byteCapReader{r: zr, max: maxArchiveUncompressedBytes}
+	tr := tar.NewReader(capped)
+	seen := make(map[string]bool, len(userTables)+1)
+	var manifest *Manifest
+	entries := 0
+
 	for {
 		hdr, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "corrupt tar stream", err)
+			var de *domain.Error
+			if errors.As(err, &de) {
+				return nil, de
+			}
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "corrupt tar stream", err)
+		}
+		entries++
+		if entries > maxTarEntries {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "tar archive exceeds maximum entry count", domain.ErrValidationFailed)
+		}
+		if hdr.Typeflag != tar.TypeReg && hdr.Typeflag != tar.TypeRegA {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("disallowed tar entry type %d for %q", hdr.Typeflag, hdr.Name), domain.ErrValidationFailed)
+		}
+		if err := validateRawTarName(hdr.Name); err != nil {
+			return nil, err
 		}
 		clean := path.Clean(hdr.Name)
-		if strings.HasPrefix(clean, "/") || hasParentSegment(clean) {
-			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unsafe tar entry %q", hdr.Name), domain.ErrValidationFailed)
+		if clean == "manifest.json" {
+			if seen["manifest.json"] {
+				return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "duplicate manifest.json entry", domain.ErrValidationFailed)
+			}
+			seen["manifest.json"] = true
+			if hdr.Size > maxManifestBytes {
+				return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "manifest.json exceeds size limit", domain.ErrValidationFailed)
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, maxManifestBytes+1))
+			if err != nil {
+				return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "read manifest.json", err)
+			}
+			if int64(len(data)) > maxManifestBytes {
+				return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "manifest.json exceeds size limit", domain.ErrValidationFailed)
+			}
+			var m Manifest
+			if err := json.Unmarshal(data, &m); err != nil {
+				return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "invalid manifest.json", err)
+			}
+			manifest = &m
+			continue
 		}
-		if clean == "manifest.json" || !strings.HasPrefix(clean, "tables/") || !strings.HasSuffix(clean, ".jsonl") {
+		if !strings.HasPrefix(clean, "tables/") || !strings.HasSuffix(clean, ".jsonl") {
 			continue
 		}
 		name := strings.TrimSuffix(strings.TrimPrefix(clean, "tables/"), ".jsonl")
 		td, ok := tableByName(name)
 		if !ok {
-			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unknown table %q", name), domain.ErrValidationFailed)
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unknown table %q", name), domain.ErrValidationFailed)
 		}
+		if seen[td.name] {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("duplicate table entry %q", td.name), domain.ErrValidationFailed)
+		}
+		seen[td.name] = true
 		n, err := loadTableJSONL(ctx, tx, targetUserID, mode, td, tr)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		loaded[td.name] = n
 	}
+	return manifest, nil
+}
+
+func validateRawTarName(name string) error {
+	if name == "" || strings.ContainsRune(name, '\x00') || strings.Contains(name, "\\") || strings.HasPrefix(name, "/") {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unsafe tar entry %q", name), domain.ErrValidationFailed)
+	}
+	if hasParentSegment(name) {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unsafe tar entry %q", name), domain.ErrValidationFailed)
+	}
 	return nil
+}
+
+type jsonlCopySource struct {
+	scanner      *bufio.Scanner
+	td           tableDef
+	targetUserID int64
+	vals         []any
+	count        int64
+	err          error
+}
+
+func (s *jsonlCopySource) Next() bool {
+	for s.scanner.Scan() {
+		line := bytes.TrimSpace(s.scanner.Bytes())
+		if len(line) == 0 {
+			continue
+		}
+		vals, err := decodeRowValues(line, s.td, s.targetUserID)
+		if err != nil {
+			s.err = err
+			return false
+		}
+		s.vals = vals
+		s.count++
+		return true
+	}
+	if err := s.scanner.Err(); err != nil {
+		s.err = fmt.Errorf("scan jsonl %s: %w", s.td.name, err)
+	}
+	return false
+}
+
+func (s *jsonlCopySource) Values() ([]any, error) {
+	return s.vals, nil
+}
+
+func (s *jsonlCopySource) Err() error {
+	return s.err
 }
 
 func loadTableJSONL(ctx context.Context, tx pgx.Tx, targetUserID int64, mode string, td tableDef, r io.Reader) (int64, error) {
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 64*1024), maxJSONLLineBytes)
 
-	var rowsData [][]any
+	if mode == ModeReplace {
+		src := &jsonlCopySource{
+			scanner:      scanner,
+			td:           td,
+			targetUserID: targetUserID,
+		}
+		if _, err := tx.CopyFrom(ctx, pgx.Identifier{td.name}, td.columns, src); err != nil {
+			return 0, domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("copy %s", td.name), err)
+		}
+		if src.err != nil {
+			return 0, src.err
+		}
+		return src.count, nil
+	}
+
+	sql := upsertSQL(td)
+	batch := &pgx.Batch{}
 	var count int64
+	flush := func() error {
+		if batch.Len() == 0 {
+			return nil
+		}
+		br := tx.SendBatch(ctx, batch)
+		for range batch.Len() {
+			if _, err := br.Exec(); err != nil {
+				_ = br.Close()
+				return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("upsert %s", td.name), err)
+			}
+		}
+		if err := br.Close(); err != nil {
+			return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("close batch %s", td.name), err)
+		}
+		batch = &pgx.Batch{}
+		return nil
+	}
+
 	for scanner.Scan() {
 		line := bytes.TrimSpace(scanner.Bytes())
 		if len(line) == 0 {
@@ -481,59 +728,201 @@ func loadTableJSONL(ctx context.Context, tx pgx.Tx, targetUserID int64, mode str
 		if err != nil {
 			return 0, err
 		}
-		if mode == ModeReplace {
-			rowsData = append(rowsData, vals)
-		} else {
-			if err := upsertRow(ctx, tx, td, vals); err != nil {
+		batch.Queue(sql, vals...)
+		count++
+		if batch.Len() >= mergeBatchSize {
+			if err := flush(); err != nil {
 				return 0, err
 			}
 		}
-		count++
 	}
 	if err := scanner.Err(); err != nil {
 		return 0, fmt.Errorf("scan jsonl %s: %w", td.name, err)
 	}
-	if mode == ModeReplace && len(rowsData) > 0 {
-		if _, err := tx.CopyFrom(ctx, pgx.Identifier{td.name}, td.columns, pgx.CopyFromRows(rowsData)); err != nil {
-			return 0, domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("copy %s", td.name), err)
-		}
+	if err := flush(); err != nil {
+		return 0, err
 	}
 	return count, nil
 }
 
-func importJSON(ctx context.Context, tx pgx.Tx, targetUserID int64, mode string, r io.Reader, loaded map[string]int64) error {
-	var doc struct {
-		Manifest Manifest                     `json:"manifest"`
-		Tables   map[string][]json.RawMessage `json:"tables"`
+type jsonArrayCopySource struct {
+	dec          *json.Decoder
+	td           tableDef
+	targetUserID int64
+	vals         []any
+	count        int64
+	err          error
+}
+
+func (s *jsonArrayCopySource) Next() bool {
+	if !s.dec.More() {
+		return false
 	}
-	if err := json.NewDecoder(r).Decode(&doc); err != nil {
-		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "invalid json backup", err)
+	var raw json.RawMessage
+	if err := s.dec.Decode(&raw); err != nil {
+		s.err = domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("decode %s row", s.td.name), err)
+		return false
 	}
-	for _, td := range userTables {
-		rawRows, ok := doc.Tables[td.name]
-		if !ok || len(rawRows) == 0 {
-			continue
+	vals, err := decodeRowValues(raw, s.td, s.targetUserID)
+	if err != nil {
+		s.err = err
+		return false
+	}
+	s.vals = vals
+	s.count++
+	return true
+}
+
+func (s *jsonArrayCopySource) Values() ([]any, error) {
+	return s.vals, nil
+}
+
+func (s *jsonArrayCopySource) Err() error {
+	return s.err
+}
+
+func importJSON(ctx context.Context, tx pgx.Tx, targetUserID int64, mode string, r io.Reader, loaded map[string]int64) (*Manifest, error) {
+	capped := &byteCapReader{r: r, max: maxJSONBackupBytes}
+	dec := json.NewDecoder(capped)
+	tok, err := dec.Token()
+	if err != nil {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "invalid json backup", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "expected top-level JSON object", domain.ErrValidationFailed)
+	}
+
+	var manifest *Manifest
+	seenTables := make(map[string]bool, len(userTables))
+	for dec.More() {
+		keyTok, err := dec.Token()
+		if err != nil {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "read top-level key", err)
 		}
-		var rowsData [][]any
-		for _, raw := range rawRows {
-			vals, err := decodeRowValues(raw, td, targetUserID)
-			if err != nil {
-				return err
+		key, ok := keyTok.(string)
+		if !ok {
+			return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "expected string key", domain.ErrValidationFailed)
+		}
+		switch key {
+		case "manifest":
+			var m Manifest
+			if err := dec.Decode(&m); err != nil {
+				return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "invalid json manifest", err)
 			}
-			if mode == ModeReplace {
-				rowsData = append(rowsData, vals)
-			} else {
-				if err := upsertRow(ctx, tx, td, vals); err != nil {
-					return err
-				}
+			manifest = &m
+		case "tables":
+			if err := streamJSONTables(ctx, dec, tx, targetUserID, mode, seenTables, loaded); err != nil {
+				return nil, err
+			}
+		default:
+			var skip json.RawMessage
+			if err := dec.Decode(&skip); err != nil {
+				return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("skip unknown field %q", key), err)
 			}
 		}
-		if mode == ModeReplace && len(rowsData) > 0 {
-			if _, err := tx.CopyFrom(ctx, pgx.Identifier{td.name}, td.columns, pgx.CopyFromRows(rowsData)); err != nil {
+	}
+	if _, err := dec.Token(); err != nil {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "unterminated json backup object", err)
+	}
+	return manifest, nil
+}
+
+func streamJSONTables(ctx context.Context, dec *json.Decoder, tx pgx.Tx, targetUserID int64, mode string, seen map[string]bool, loaded map[string]int64) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "read tables object", err)
+	}
+	if delim, ok := tok.(json.Delim); !ok || delim != '{' {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "expected tables object", domain.ErrValidationFailed)
+	}
+	for dec.More() {
+		nameTok, err := dec.Token()
+		if err != nil {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "read table key", err)
+		}
+		name, ok := nameTok.(string)
+		if !ok {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "expected table name string", domain.ErrValidationFailed)
+		}
+		td, known := tableByName(name)
+		if !known {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unknown table %q", name), domain.ErrValidationFailed)
+		}
+		if seen[td.name] {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("duplicate table %q", td.name), domain.ErrValidationFailed)
+		}
+		seen[td.name] = true
+
+		arrTok, err := dec.Token()
+		if err != nil {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("read %s array", td.name), err)
+		}
+		if delim, ok := arrTok.(json.Delim); !ok || delim != '[' {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("expected array for table %q", td.name), domain.ErrValidationFailed)
+		}
+
+		if mode == ModeReplace {
+			src := &jsonArrayCopySource{
+				dec:          dec,
+				td:           td,
+				targetUserID: targetUserID,
+			}
+			if _, err := tx.CopyFrom(ctx, pgx.Identifier{td.name}, td.columns, src); err != nil {
 				return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("copy %s", td.name), err)
 			}
+			if src.err != nil {
+				return src.err
+			}
+			loaded[td.name] = src.count
+		} else {
+			sql := upsertSQL(td)
+			batch := &pgx.Batch{}
+			var count int64
+			flush := func() error {
+				if batch.Len() == 0 {
+					return nil
+				}
+				br := tx.SendBatch(ctx, batch)
+				for range batch.Len() {
+					if _, err := br.Exec(); err != nil {
+						_ = br.Close()
+						return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("upsert %s", td.name), err)
+					}
+				}
+				if err := br.Close(); err != nil {
+					return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("close batch %s", td.name), err)
+				}
+				batch = &pgx.Batch{}
+				return nil
+			}
+			for dec.More() {
+				var raw json.RawMessage
+				if err := dec.Decode(&raw); err != nil {
+					return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("decode %s row", td.name), err)
+				}
+				vals, err := decodeRowValues(raw, td, targetUserID)
+				if err != nil {
+					return err
+				}
+				batch.Queue(sql, vals...)
+				count++
+				if batch.Len() >= mergeBatchSize {
+					if err := flush(); err != nil {
+						return err
+					}
+				}
+			}
+			if err := flush(); err != nil {
+				return err
+			}
+			loaded[td.name] = count
 		}
-		loaded[td.name] = int64(len(rawRows))
+		if _, err := dec.Token(); err != nil {
+			return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", fmt.Sprintf("unterminated array for table %q", td.name), err)
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return domain.NewError(domain.ErrKindValidationFailed, "backup.Import", "unterminated tables object", err)
 	}
 	return nil
 }
@@ -554,6 +943,11 @@ func decodeRowValues(raw []byte, td tableDef, targetUserID int64) ([]any, error)
 		}
 		v, ok := m[col]
 		if !ok || v == nil {
+			// Backfill added NOT NULL columns when restoring older backup snapshots.
+			if td.name == "ai_calls" && col == "is_local" {
+				vals[i] = false
+				continue
+			}
 			vals[i] = nil
 			continue
 		}
@@ -593,7 +987,7 @@ func isTimestampColumn(col string) bool {
 	return strings.HasSuffix(col, "_at") || col == "cooldown_until"
 }
 
-func upsertRow(ctx context.Context, tx pgx.Tx, td tableDef, vals []any) error {
+func upsertSQL(td tableDef) string {
 	placeholders := make([]string, len(td.columns))
 	updates := make([]string, 0, len(td.columns))
 	pkSet := make(map[string]bool, len(td.pkCols))
@@ -606,7 +1000,7 @@ func upsertRow(ctx context.Context, tx pgx.Tx, td tableDef, vals []any) error {
 			updates = append(updates, fmt.Sprintf("%s = EXCLUDED.%s", col, col))
 		}
 	}
-	q := fmt.Sprintf(
+	return fmt.Sprintf(
 		"INSERT INTO %s (%s) VALUES (%s) ON CONFLICT (%s) DO UPDATE SET %s",
 		td.name,
 		strings.Join(td.columns, ", "),
@@ -614,10 +1008,6 @@ func upsertRow(ctx context.Context, tx pgx.Tx, td tableDef, vals []any) error {
 		strings.Join(td.pkCols, ", "),
 		strings.Join(updates, ", "),
 	)
-	if _, err := tx.Exec(ctx, q, vals...); err != nil {
-		return domain.NewError(domain.ErrKindTransport, "backup.Import", fmt.Sprintf("upsert %s", td.name), err)
-	}
-	return nil
 }
 
 func hasParentSegment(p string) bool {

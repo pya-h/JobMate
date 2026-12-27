@@ -268,6 +268,26 @@ func (r *Runner) serviceForFlags() *app.Service {
 // future Web UI Help screens never drift out of sync with the binary.
 func ExportCatalog(root *cobra.Command) app.CommandCatalog {
 	var specs []app.CommandSpec
+	var globalFlags []app.FlagSpec
+	root.PersistentFlags().VisitAll(func(f *pflag.Flag) {
+		globalFlags = append(globalFlags, app.FlagSpec{
+			Name:        f.Name,
+			Shorthand:   f.Shorthand,
+			Type:        f.Value.Type(),
+			Default:     f.DefValue,
+			Description: f.Usage,
+		})
+	})
+	if len(globalFlags) > 0 {
+		specs = append(specs, app.CommandSpec{
+			Path:      root.CommandPath(),
+			Use:       root.Use,
+			Short:     "Global flags accepted by every JobMate command",
+			Example:   "jobmate --user alice --json status",
+			Available: true,
+			Flags:     globalFlags,
+		})
+	}
 	var walk func(cmd *cobra.Command)
 	walk = func(cmd *cobra.Command) {
 		for _, sub := range cmd.Commands() {

@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,13 +24,17 @@ import (
 	"lukechampine.com/blake3"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/sources/registry"
 )
 
 const maxPackBytes = 4 * 1024 * 1024
 
-var validPackIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
+var (
+	validPackIDRE  = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]{1,63}$`)
+	validATSSlugRE = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,79}$`)
+)
 
 // PackEnvelope is the verified container format for a remote or local pack.
 // Payload is hashed verbatim in canonical JSON or raw bytes when SHA256/BLAKE3
@@ -148,7 +153,7 @@ func ComputeChecksum(algorithm string, payload []byte) (string, error) {
 // FetchFromURL downloads a pack JSON document over HTTP(S) and verifies it.
 func FetchFromURL(ctx context.Context, client *http.Client, packURL string, now time.Time) (LoadedPack, error) {
 	if client == nil {
-		client = &http.Client{Timeout: 20 * time.Second}
+		client = netguard.NewHTTPClient(20*time.Second, netguard.Options{})
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, packURL, nil)
 	if err != nil {
@@ -179,14 +184,22 @@ func FetchFromURL(ctx context.Context, client *http.Client, packURL string, now 
 
 // LoadFromFile reads and verifies a local pack JSON file.
 func LoadFromFile(path string, now time.Time) (LoadedPack, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return LoadedPack{}, fmt.Errorf("open pack file: %w", err)
+	}
+	defer func() { _ = f.Close() }()
+	data, err := io.ReadAll(io.LimitReader(f, maxPackBytes+1))
 	if err != nil {
 		return LoadedPack{}, fmt.Errorf("read pack file: %w", err)
+	}
+	if len(data) > maxPackBytes {
+		return LoadedPack{}, domain.NewError(domain.ErrKindValidationFailed, "packs.LoadFromFile", "pack file exceeds size limit", domain.ErrValidationFailed)
 	}
 	return VerifyAndParse(data, "file://"+filepath.Clean(path), now)
 }
 
-// SaveLocalPayload writes verified pack payload JSON inside stateDir/packs/.
+// SaveLocalPayload writes verified pack payload JSON atomically inside stateDir/packs/.
 func SaveLocalPayload(stateDir string, pack LoadedPack) (string, error) {
 	dir := filepath.Join(stateDir, "packs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -197,34 +210,58 @@ func SaveLocalPayload(stateDir string, pack LoadedPack) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("marshal pack payload: %w", err)
 	}
-	if err := os.WriteFile(outPath, data, 0o600); err != nil {
+	tmp, err := os.CreateTemp(dir, ".pack-*.tmp")
+	if err != nil {
+		return "", fmt.Errorf("create temp pack file: %w", err)
+	}
+	tmpName := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
 		return "", fmt.Errorf("write pack file: %w", err)
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("sync pack file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close pack file: %w", err)
+	}
+	if err := os.Rename(tmpName, outPath); err != nil {
+		return "", fmt.Errorf("rename pack file: %w", err)
+	}
+	ok = true
 	return outPath, nil
 }
 
-// ExpandATSSlugs converts pack slug lists into Type-A registry sources.
+// ExpandATSSlugs converts validated pack slug lists into Type-A registry sources.
 func ExpandATSSlugs(slugs map[string][]string, via string) []registry.Source {
 	var out []registry.Source
 	for adapter, list := range slugs {
 		ad := strings.ToLower(strings.TrimSpace(adapter))
 		for _, slug := range list {
 			sl := strings.ToLower(strings.TrimSpace(slug))
-			if sl == "" {
+			if sl == "" || !validATSSlugRE.MatchString(sl) {
 				continue
 			}
+			esc := url.PathEscape(sl)
 			var endpoint string
 			switch ad {
 			case "greenhouse":
-				endpoint = "https://boards-api.greenhouse.io/v1/boards/" + sl + "/jobs?content=true"
+				endpoint = "https://boards-api.greenhouse.io/v1/boards/" + esc + "/jobs?content=true"
 			case "ashby":
-				endpoint = "https://api.ashbyhq.com/posting-api/job-board/" + sl + "?includeCompensation=true"
+				endpoint = "https://api.ashbyhq.com/posting-api/job-board/" + esc + "?includeCompensation=true"
 			case "lever":
-				endpoint = "https://api.lever.co/v0/postings/" + sl + "?mode=json"
+				endpoint = "https://api.lever.co/v0/postings/" + esc + "?mode=json"
 			case "workable":
-				endpoint = "https://apply.workable.com/api/v3/accounts/" + sl + "/jobs"
+				endpoint = "https://apply.workable.com/api/v3/accounts/" + esc + "/jobs"
 			case "smartrecruiters":
-				endpoint = "https://api.smartrecruiters.com/v1/companies/" + sl + "/postings"
+				endpoint = "https://api.smartrecruiters.com/v1/companies/" + esc + "/postings"
 			case "recruitee":
 				endpoint = "https://" + sl + ".recruitee.com/api/offers/"
 			case "personio":

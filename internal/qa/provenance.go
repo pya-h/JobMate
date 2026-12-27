@@ -64,8 +64,8 @@ func ExtractProvenance(resumeHTML, coverHTML string, kb domain.CompiledKB) ([]Pr
 				ref := getAttr(n, "data-kb-ref")
 				if ref != "" && (n.Data == "li" || n.Data == "p" || n.Data == "article") {
 					preview := collectText(n)
-					if len(preview) > 96 {
-						preview = preview[:93] + "..."
+					if r := []rune(preview); len(r) > 96 {
+						preview = string(r[:93]) + "..."
 					}
 					prov, ok := refs[ref]
 					entries = append(entries, ProvenanceEntry{
@@ -89,8 +89,8 @@ func ExtractProvenance(resumeHTML, coverHTML string, kb domain.CompiledKB) ([]Pr
 					}
 				} else if requireBulletRef && n.Data == "li" && ref == "" {
 					preview := collectText(n)
-					if len(preview) > 96 {
-						preview = preview[:93] + "..."
+					if r := []rune(preview); len(r) > 96 {
+						preview = string(r[:93]) + "..."
 					}
 					issues = append(issues, Issue{
 						Code:    "MISSING_KB_REF",

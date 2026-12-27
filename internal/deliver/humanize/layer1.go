@@ -8,15 +8,19 @@ import (
 )
 
 var (
-	// Preserve bounded en-dash date ranges (e.g. Jan 2024 – Dec 2026) and CLI flags (--flag),
-	// targeting prose double-hyphen breaks surrounded by whitespace.
-	proseDoubleDashRE = regexp.MustCompile(`(\s)--(\s)`)
+	// Preserve bounded en-dash date ranges (e.g. Jan 2024 – Dec 2026), CLI flags (--flag),
+	// and POSIX '--' separators; target prose double-hyphen breaks surrounded by words.
+	proseDoubleDashRE = regexp.MustCompile(`([A-Za-z0-9.,!?])([ \t]+)--([ \t]+)([A-Za-z0-9])`)
 	inlineCodeSpanRE  = regexp.MustCompile("`[^`]+`")
 	urlSpanRE         = regexp.MustCompile(`https?://\S+`)
 	multiSpaceRE      = regexp.MustCompile(`[ \t]{2,}`)
 )
 
 func isInvisibleAIChar(r rune) bool {
+	if r >= 0xE0001 && r <= 0xE007F {
+		// Plane-14 tag characters are invisible watermark carriers even where unicode.Cf omits unassigned slots.
+		return true
+	}
 	switch r {
 	case 0x200B, // zero-width space
 		0x200C,                                 // zero-width non-joiner
@@ -44,10 +48,15 @@ func SanitizeLayer1(text string) (string, []Finding) {
 
 	var findings []Finding
 	var protected []string
+	// Pick a sentinel absent from input so literal text can never collide with stashed spans.
+	sentinel := "\x00JMPROT_"
+	for strings.Contains(text, sentinel) {
+		sentinel += "X"
+	}
 	stash := func(s string) string {
 		idx := len(protected)
 		protected = append(protected, s)
-		return fmt.Sprintf("\x00PROT_%d_\x00", idx)
+		return fmt.Sprintf("%s%d_\x00", sentinel, idx)
 	}
 
 	// Only stash short safe spans when the text contains markers to avoid unnecessary allocations.
@@ -155,7 +164,7 @@ func SanitizeLayer1(text string) (string, []Finding) {
 			Message: "replaced prose double-hyphen break",
 			Sev:     SeverityError,
 		})
-		out = proseDoubleDashRE.ReplaceAllString(out, ", ")
+		out = proseDoubleDashRE.ReplaceAllString(out, "$1, $4")
 	}
 	out = strings.ReplaceAll(out, " , ", ", ")
 	out = strings.ReplaceAll(out, ", ,", ",")
@@ -166,7 +175,7 @@ func SanitizeLayer1(text string) (string, []Finding) {
 	out = strings.Join(lines, "\n")
 
 	for i, orig := range protected {
-		out = strings.ReplaceAll(out, fmt.Sprintf("\x00PROT_%d_\x00", i), orig)
+		out = strings.ReplaceAll(out, fmt.Sprintf("%s%d_\x00", sentinel, i), orig)
 	}
 	return out, findings
 }

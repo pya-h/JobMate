@@ -355,7 +355,7 @@ func FormatDateRange(startDate, endDate string, now time.Time, ongoingEndCfg str
 	start := formatSingleDate(startDate)
 	endRaw := strings.TrimSpace(endDate)
 	if endRaw == "" || presentWordRE.MatchString(endRaw) {
-		if ongoingEndCfg != "" && !strings.EqualFold(ongoingEndCfg, "current_month") {
+		if ongoingEndCfg != "" && !strings.EqualFold(ongoingEndCfg, "current_month") && !presentWordRE.MatchString(ongoingEndCfg) {
 			endRaw = formatSingleDate(ongoingEndCfg)
 		} else {
 			endRaw = now.UTC().Format("Jan 2006")
@@ -608,14 +608,18 @@ func RenderNotesMD(in NotesInput) string {
 	}
 	b.WriteByte('\n')
 
+	escCell := func(s string) string {
+		clean := strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+		return strings.ReplaceAll(clean, "|", "/")
+	}
 	b.WriteString("## Requirement Map & Gaps\n\n")
 	b.WriteString("| Requirement | KB Evidence | Maturity | Gap |\n")
 	b.WriteString("|---|---|---|---|\n")
 	for _, kw := range in.Plan.MatchedKeywords {
-		fmt.Fprintf(&b, "| %s | Verified KB skill | production/project | None |\n", kw)
+		fmt.Fprintf(&b, "| %s | Verified KB skill | production/project | None |\n", escCell(kw))
 	}
 	for _, g := range in.Plan.GapBridges {
-		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", g.Requirement, g.KBEvidence, g.Maturity, g.Bridge)
+		fmt.Fprintf(&b, "| %s | %s | %s | %s |\n", escCell(g.Requirement), escCell(g.KBEvidence), escCell(g.Maturity), escCell(g.Bridge))
 	}
 	b.WriteByte('\n')
 
@@ -661,13 +665,13 @@ func RenderNotesMD(in NotesInput) string {
 		b.WriteString("| Field | Type | Required | Classification | Suggested / Source |\n")
 		b.WriteString("|---|---|---|---|---|\n")
 		for _, f := range in.Form.Fields {
-			label := strings.ReplaceAll(strings.TrimSpace(f.Label), "|", "/")
+			label := escCell(f.Label)
 			if label == "" {
-				label = f.Name
+				label = escCell(f.Name)
 			}
-			val := strings.ReplaceAll(strings.TrimSpace(f.SuggestedValue), "|", "/")
-			if len(val) > 60 {
-				val = val[:57] + "..."
+			val := escCell(f.SuggestedValue)
+			if r := []rune(val); len(r) > 60 {
+				val = string(r[:57]) + "..."
 			}
 			if val == "" && f.MappedKBKey != "" {
 				val = "`" + f.MappedKBKey + "`"

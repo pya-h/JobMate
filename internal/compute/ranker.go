@@ -117,7 +117,11 @@ func (r *Ranker) ScoreBatch(ctx context.Context, docs []ports.CandidateDoc, prof
 	if dag == nil {
 		dag = NewSkillDAG()
 	}
-	totalN := max(r.TotalSeen, len(docs))
+	totalN := max(profile.TotalSeen, r.TotalSeen, len(docs))
+	sourceCounts := profile.SourceCounts
+	if len(sourceCounts) == 0 {
+		sourceCounts = r.SourceCounts
+	}
 	ucbC := r.UCBCoeff
 	if ucbC <= 0 {
 		ucbC = 0.25
@@ -140,7 +144,7 @@ func (r *Ranker) ScoreBatch(ctx context.Context, docs []ports.CandidateDoc, prof
 		}
 		bm25Norm := bm25Raw / (bm25Raw + 4.0)
 
-		cov := dag.ScoreCoverage(profile.SkillWeights, d.Skills, nil)
+		cov := dag.ScoreCoverage(profile.SkillWeights, d.Skills, d.OptionalSkills)
 		matched := make([]string, 0, len(cov.Matched))
 		for k := range cov.Matched {
 			matched = append(matched, k)
@@ -164,7 +168,11 @@ func (r *Ranker) ScoreBatch(ctx context.Context, docs []ports.CandidateDoc, prof
 		senPen := (1.0 - clamp01F(d.SeniorityFit)) * 0.18
 
 		// UCB exploration bonus over under-sampled sources/archetypes.
-		srcN := r.SourceCounts[d.ID]
+		srcKey := d.SourceID
+		if srcKey == "" {
+			srcKey = d.ID
+		}
+		srcN := sourceCounts[srcKey]
 		ucbBonus := math.Min(1.0, ucbC*math.Sqrt(math.Log(float64(totalN)+1.0)/float64(srcN+1)))
 
 		rawTotal := 0.35*bm25Norm +

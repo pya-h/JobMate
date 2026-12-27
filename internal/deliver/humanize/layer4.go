@@ -27,14 +27,13 @@ var (
 		"connection": {}, "connections": {}, "query": {}, "queries": {}, "request": {}, "requests": {},
 	}
 	immediateAITellWords = map[string]struct{}{
-		"undoubtedly": {}, "effortlessly": {}, "holistic": {}, "ecosystem": {},
+		"undoubtedly": {}, "effortlessly": {}, "holistic": {},
 		"paradigm": {}, "empower": {}, "empowered": {}, "empowering": {},
 		"elevate": {}, "elevated": {}, "elevating": {}, "streamline": {},
-		"streamlined": {}, "streamlining": {}, "catalyze": {}, "catalyst": {},
-		"unleash": {}, "unlock": {}, "supercharge": {}, "revolutionize": {},
+		"streamlined": {}, "streamlining": {}, "catalyze": {},
+		"unleash": {}, "supercharge": {}, "revolutionize": {},
 		"groundbreaking": {}, "bespoke": {}, "multifaceted": {}, "nuanced": {},
-		"intricate": {}, "unwavering": {}, "orchestrate": {}, "orchestrated": {},
-		"harness": {}, "harnessing": {}, "navigate": {}, "navigating": {},
+		"intricate": {}, "unwavering": {}, "harness": {}, "harnessing": {},
 		"underscore": {}, "underscores": {}, "cornerstone": {}, "beacon": {},
 	}
 )
@@ -94,7 +93,7 @@ func DiffLearnedTells(beforeText, afterText string, ignoreTerms ...string) []Can
 		if _, kept := afterBigramSet[bg]; kept {
 			continue
 		}
-		if isTechnicalOrCommonToken(t1, ignore, defaultLex) && isTechnicalOrCommonToken(t2, ignore, defaultLex) {
+		if isProtectedBigram(t1, t2, ignore, defaultLex) {
 			continue
 		}
 		if _, dup := seen[bg]; dup {
@@ -106,10 +105,17 @@ func DiffLearnedTells(beforeText, afterText string, ignoreTerms ...string) []Can
 	return out
 }
 
-func isTechnicalOrCommonToken(tok string, ignore map[string]struct{}, lex *compute.LexiconBundle) bool {
-	if _, stop := stopwords[tok]; stop {
+func isProtectedBigram(t1, t2 string, ignore map[string]struct{}, lex *compute.LexiconBundle) bool {
+	// Never ban a bigram when either word is a technical skill, ignored term, or number.
+	if isTechnicalOrIgnoredToken(t1, ignore, lex) || isTechnicalOrIgnoredToken(t2, ignore, lex) {
 		return true
 	}
+	_, s1 := stopwords[t1]
+	_, s2 := stopwords[t2]
+	return s1 && s2
+}
+
+func isTechnicalOrIgnoredToken(tok string, ignore map[string]struct{}, lex *compute.LexiconBundle) bool {
 	if _, skip := ignore[tok]; skip {
 		return true
 	}
@@ -122,6 +128,13 @@ func isTechnicalOrCommonToken(tok string, ignore map[string]struct{}, lex *compu
 		return true
 	}
 	return false
+}
+
+func isTechnicalOrCommonToken(tok string, ignore map[string]struct{}, lex *compute.LexiconBundle) bool {
+	if _, stop := stopwords[tok]; stop {
+		return true
+	}
+	return isTechnicalOrIgnoredToken(tok, ignore, lex)
 }
 
 func isImmediateAITellShape(cand CandidateTell) bool {

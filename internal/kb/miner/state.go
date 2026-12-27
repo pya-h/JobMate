@@ -17,6 +17,7 @@ const stateFileName = "miner_state.json"
 type State struct {
 	LinksHash     string            `json:"links_hash"`
 	RepoETags     map[string]string `json:"repo_etags,omitempty"`
+	ReadmeCache   map[string]string `json:"readme_cache,omitempty"`
 	LastCommitSHA map[string]string `json:"last_commit_sha,omitempty"`
 }
 
@@ -27,6 +28,7 @@ func LoadState(stateDir string) (State, error) {
 		if os.IsNotExist(err) {
 			return State{
 				RepoETags:     make(map[string]string),
+				ReadmeCache:   make(map[string]string),
 				LastCommitSHA: make(map[string]string),
 			}, nil
 		}
@@ -38,6 +40,9 @@ func LoadState(stateDir string) (State, error) {
 	}
 	if st.RepoETags == nil {
 		st.RepoETags = make(map[string]string)
+	}
+	if st.ReadmeCache == nil {
+		st.ReadmeCache = make(map[string]string)
 	}
 	if st.LastCommitSHA == nil {
 		st.LastCommitSHA = make(map[string]string)

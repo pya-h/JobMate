@@ -167,7 +167,8 @@ func AppendLearnedFact(kbDir, fact string, confirmed bool, at time.Time) error {
 	if !confirmed {
 		tag = "[UNCONFIRMED] "
 	}
-	line := fmt.Sprintf("- [%s] %s%s\n", at.UTC().Format("2006-01-02"), tag, clean)
+	// Flatten newlines so appended entries cannot inject Markdown headings into kb/.
+	line := fmt.Sprintf("- [%s] %s%s\n", at.UTC().Format("2006-01-02"), tag, singleLine(clean))
 	_, writeErr := f.WriteString(line)
 	closeErr := f.Close()
 	if writeErr != nil {

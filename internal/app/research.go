@@ -283,35 +283,38 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 }
 
 func (s *Service) buildSearchRouter(cfg config.Config) *search.Router {
+	offlineLocal := cfg.AI.Mode == domain.AIModeOfflineLocalOnly
 	var entries []search.ProviderEntry
-	if u := strings.TrimSpace(cfg.Search.SearXNGURL); u != "" {
+	if u := strings.TrimSpace(cfg.Search.SearXNGURL); u != "" && (!offlineLocal || isLoopbackURL(u)) {
 		entries = append(entries, search.ProviderEntry{
 			Provider: discoverweb.SearXNGClient{BaseURL: u},
 		})
 	}
-	if key := strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv)); key != "" {
-		entries = append(entries, search.ProviderEntry{
-			Provider:   discoverweb.SerperClient{APIKey: key},
-			DailyLimit: 80,
-		})
+	if !offlineLocal {
+		if key := strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv)); key != "" {
+			entries = append(entries, search.ProviderEntry{
+				Provider:   discoverweb.SerperClient{APIKey: key},
+				DailyLimit: 80,
+			})
+		}
+		if key := strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv)); key != "" {
+			entries = append(entries, search.ProviderEntry{
+				Provider:   discoverweb.TavilyClient{APIKey: key},
+				DailyLimit: 30,
+			})
+		}
+		if key := strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv)); key != "" {
+			entries = append(entries, search.ProviderEntry{
+				Provider:   discoverweb.BraveClient{APIKey: key},
+				DailyLimit: 60,
+			})
+		}
+		entries = append(entries,
+			search.ProviderEntry{Provider: search.JinaSearchClient{}, DailyLimit: 20},
+			search.ProviderEntry{Provider: search.HNAlgoliaClient{}, DailyLimit: 100},
+		)
 	}
-	if key := strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv)); key != "" {
-		entries = append(entries, search.ProviderEntry{
-			Provider:   discoverweb.TavilyClient{APIKey: key},
-			DailyLimit: 30,
-		})
-	}
-	if key := strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv)); key != "" {
-		entries = append(entries, search.ProviderEntry{
-			Provider:   discoverweb.BraveClient{APIKey: key},
-			DailyLimit: 60,
-		})
-	}
-	entries = append(entries,
-		search.ProviderEntry{Provider: search.JinaSearchClient{}, DailyLimit: 20},
-		search.ProviderEntry{Provider: search.HNAlgoliaClient{}, DailyLimit: 100},
-	)
-	return search.NewRouter(search.Options{AllowJinaReader: true}, entries...)
+	return search.NewRouter(search.Options{AllowJinaReader: !offlineLocal}, entries...)
 }
 
 func (s *Service) loadCachedBrief(ctx context.Context, st ports.Store, userID int64, stateDir, slug string) (domain.CompanyIntelBrief, bool) {

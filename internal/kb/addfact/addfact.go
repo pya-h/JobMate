@@ -43,8 +43,12 @@ type Result struct {
 }
 
 var (
-	urlRe = regexp.MustCompile(`https?://[^\s,)]+`)
-	qaRe  = regexp.MustCompile(`(?is)^(?:q:\s*)(.+?)\s+(?:a:\s*)(.+)$`)
+	urlRe       = regexp.MustCompile(`https?://[^\s,)]+`)
+	qaRe        = regexp.MustCompile(`(?is)^(?:q:\s*)(.+?)\s+(?:a:\s*)(.+)$`)
+	problemWord = regexp.MustCompile(`(?i)\b(?:deadlock|race condition|memory leak|root cause|outage|production bug|regression|bottleneck|timeout|crash|debugged|diagnosed|fixed a|solved a|p99|oom|latency spike)\b`)
+	projectWord = regexp.MustCompile(`(?i)\b(?:proud of|flagship project|built a|built an|shipped|open-source project|my project|architected)\b|github\.com/|gitlab\.com/`)
+	prefWord    = regexp.MustCompile(`(?i)\b(?:i prefer|prefer|looking for|only remote|remote only|avoid|no onsite|no crypto|no gambling|minimum salary|target salary|salary expectation|target role|timezone|want to work|don't want|do not want|must be)\b`)
+	problemFix  = regexp.MustCompile(`(?i)\b(?:fixed|solved|reduced|resolved|root cause)\b`)
 )
 
 // Classify categorizes a free-form sentence or paragraph rule-first, calling
@@ -67,33 +71,27 @@ func Classify(ctx context.Context, raw string, fallback FallbackClassifier) (Cat
 		return CategoryLearnedFact, 1.0, false
 	}
 
-	_, afterQ, hasQ := strings.Cut(text, "?")
+	// Strip URLs before checking for '?' so query strings do not route into answer-bank.
+	withoutURLs := urlRe.ReplaceAllString(text, "")
+	_, afterQ, hasQ := strings.Cut(withoutURLs, "?")
 	if qaRe.MatchString(text) || containsAny(lower, "when asked ", "standard answer", "form answer") ||
 		(hasQ && len(strings.TrimSpace(afterQ)) > 8) {
 		return CategoryAnswerBank, 0.9, false
 	}
 
-	problemScore := countMatches(lower,
-		"deadlock", "race condition", "memory leak", "root cause", "outage",
-		"production bug", "regression", "bottleneck", "timeout", "crash",
-		"debugged", "diagnosed", "fixed a ", "solved a ", "p99", "oom", "latency spike",
-	)
-	projectScore := countMatches(lower,
-		"proud of", "flagship project", "built a ", "built an ", "shipped ",
-		"open-source project", "my project", "architected ", "github.com/", "gitlab.com/",
-	)
-	prefScore := countMatches(lower,
-		"i prefer", "prefer ", "looking for", "only remote", "remote only",
-		"avoid ", "no onsite", "no crypto", "no gambling", "minimum salary",
-		"target salary", "salary expectation", "target role", "timezone",
-		"want to work", "don't want", "do not want", "must be",
-	)
+	problemScore := len(problemWord.FindAllString(lower, -1))
+	projectScore := len(projectWord.FindAllString(lower, -1))
+	prefScore := len(prefWord.FindAllString(lower, -1))
 
-	if problemScore >= 2 || (problemScore >= 1 && containsAny(lower, "fixed", "solved", "reduced", "resolved", "root cause")) {
+	hasFixVerb := problemFix.MatchString(lower)
+	if (problemScore >= 2 && problemScore > projectScore) || (problemScore >= 1 && hasFixVerb && projectScore == 0) {
 		return CategoryComplexProblem, 0.85, false
 	}
-	if projectScore >= 1 && problemScore == 0 {
+	if projectScore >= 1 && projectScore >= problemScore {
 		return CategoryProudProject, 0.85, false
+	}
+	if problemScore >= 1 && hasFixVerb {
+		return CategoryComplexProblem, 0.85, false
 	}
 	if prefScore >= 1 && problemScore == 0 && projectScore == 0 {
 		return CategoryPreference, 0.85, false
@@ -169,10 +167,12 @@ func Apply(ctx context.Context, kbDir, raw string, confirmed bool, at time.Time,
 }
 
 func classifyWithAI(ctx context.Context, text string, fallback FallbackClassifier) (Category, bool) {
+	schema := []byte(`{"type":"object","properties":{"category":{"type":"string","enum":["learned_fact","preference","answer_bank","proud_project","complex_problem"]}},"required":["category"],"additionalProperties":false}`)
 	resp, err := fallback.Generate(ctx, provider.GenerateRequest{
-		Tier:   domain.TierNano,
-		System: `Classify the user note into one JSON object {"category":"learned_fact|preference|answer_bank|proud_project|complex_problem"}.`,
-		Prompt: text,
+		Tier:       domain.TierNano,
+		System:     `Classify the user note into one JSON object {"category":"learned_fact|preference|answer_bank|proud_project|complex_problem"}.`,
+		Prompt:     text,
+		JSONSchema: schema,
 	})
 	if err != nil {
 		return CategoryLearnedFact, false
@@ -304,14 +304,4 @@ func containsAny(lower string, needles ...string) bool {
 		}
 	}
 	return false
-}
-
-func countMatches(lower string, needles ...string) int {
-	n := 0
-	for _, needle := range needles {
-		if strings.Contains(lower, needle) {
-			n++
-		}
-	}
-	return n
 }

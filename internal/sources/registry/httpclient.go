@@ -3,15 +3,14 @@ package registry
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 )
 
 const (
@@ -72,19 +71,24 @@ func NewClient(opts ClientOptions) *Client {
 		timeout = 30 * time.Second
 	}
 	hc := opts.HTTPClient
+	var robots *RobotsChecker
 	if hc == nil {
-		hc = &http.Client{
-			Timeout: timeout,
-			CheckRedirect: func(_ *http.Request, via []*http.Request) error {
-				if len(via) >= maxRedirects {
-					return errors.New("too many redirects")
+		safe := netguard.NewHTTPClient(timeout, netguard.Options{MaxRedirects: maxRedirects})
+		if opts.RespectRobots {
+			robots = NewRobotsChecker(safe, ua)
+			origCheck := safe.CheckRedirect
+			safe.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+				if err := origCheck(req, via); err != nil {
+					return err
+				}
+				if allowed, _ := robots.Allowed(req.Context(), req.URL.String()); !allowed {
+					return domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "redirect disallowed by robots.txt: "+req.URL.String(), ErrRobotsDisallowed)
 				}
 				return nil
-			},
+			}
 		}
-	}
-	var robots *RobotsChecker
-	if opts.RespectRobots {
+		hc = safe
+	} else if opts.RespectRobots {
 		robots = NewRobotsChecker(hc, ua)
 	}
 	return &Client{
@@ -122,30 +126,25 @@ func (c *Client) PostJSON(ctx context.Context, target string, payload []byte) (H
 }
 
 func (c *Client) do(ctx context.Context, method, target, accept, contentType string, payload []byte, etag, lastModified string) (HTTPResponse, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+
+	var crawlFloor time.Duration
 	if c.respectRobots && c.robots != nil {
-		allowed, crawlDelay := c.robots.Allowed(ctx, target)
+		allowed, crawlDelay := c.robots.Allowed(reqCtx, target)
 		if !allowed {
-			return HTTPResponse{}, domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "disallowed by robots.txt: "+target, nil)
+			return HTTPResponse{}, domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "disallowed by robots.txt: "+target, ErrRobotsDisallowed)
 		}
 		if crawlDelay > 0 {
 			if crawlDelay > 5*time.Second {
 				crawlDelay = 5 * time.Second
 			}
-			timer := time.NewTimer(crawlDelay)
-			select {
-			case <-ctx.Done():
-				timer.Stop()
-				return HTTPResponse{}, fmt.Errorf("robots crawl-delay: %w", ctx.Err())
-			case <-timer.C:
-			}
+			crawlFloor = crawlDelay
 		}
 	}
-	if err := c.limiter.Wait(ctx, HostOf(target)); err != nil {
+	if err := c.limiter.WaitWithFloor(reqCtx, HostOf(target), crawlFloor); err != nil {
 		return HTTPResponse{}, fmt.Errorf("rate limit wait: %w", err)
 	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
 
 	var bodyReader io.Reader
 	if len(payload) > 0 {
@@ -236,17 +235,5 @@ func classifyStatus(code int, hdr http.Header, target string, body []byte) error
 }
 
 func parseRetryAfter(raw string) time.Duration {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return 0
-	}
-	if secs, err := strconv.Atoi(raw); err == nil && secs > 0 {
-		return time.Duration(secs) * time.Second
-	}
-	if ts, err := http.ParseTime(raw); err == nil {
-		if d := time.Until(ts); d > 0 {
-			return d
-		}
-	}
-	return 0
+	return netguard.ParseRetryAfter(raw, time.Now().UTC(), netguard.DefaultMaxRetryAfter)
 }

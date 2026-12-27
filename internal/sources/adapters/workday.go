@@ -41,7 +41,7 @@ func (a workdayAdapter) Fetch(ctx context.Context, src registry.Source, httpc *r
 		resp, err := httpc.PostJSON(ctx, src.EndpointURL, reqBody)
 		if err != nil {
 			if page > 0 && len(res.Jobs) > 0 {
-				break
+				return res, formatRespErr("workday", err)
 			}
 			return FetchResult{StatusCode: resp.StatusCode}, formatRespErr("workday", err)
 		}

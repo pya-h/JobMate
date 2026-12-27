@@ -176,8 +176,13 @@ func newProjectsEditCmd(r *Runner) *cobra.Command {
 				patch.Impact = splitTrimCSV(impact)
 			}
 			if cmd.Flags().Changed("status") {
-				st := domain.ItemStatus(status)
-				patch.Status = &st
+				st := domain.ItemStatus(strings.ToLower(strings.TrimSpace(status)))
+				switch st {
+				case domain.ItemConfirmed, domain.ItemAutoMined, domain.ItemArchived:
+					patch.Status = &st
+				default:
+					return domain.NewError(domain.ErrKindValidationFailed, "cli.projects.edit", fmt.Sprintf("invalid status %q (expected confirmed|auto_mined|archived)", status), domain.ErrValidationFailed)
+				}
 			}
 			updated, err := r.serviceForFlags().EditProudProject(ctx, r.Flags.UserSlug, args[0], patch)
 			if err != nil {
@@ -196,7 +201,7 @@ func newProjectsEditCmd(r *Runner) *cobra.Command {
 	cmd.Flags().StringVar(&stack, "stack", "", "comma-separated stack")
 	cmd.Flags().StringVar(&arch, "architecture", "", "comma-separated architecture highlights")
 	cmd.Flags().StringVar(&impact, "impact", "", "comma-separated impact metrics")
-	cmd.Flags().StringVar(&status, "status", "", "status: confirmed or auto_mined")
+	cmd.Flags().StringVar(&status, "status", "", "status: confirmed, auto_mined, or archived")
 	return cmd
 }
 
@@ -363,8 +368,13 @@ func newProblemsEditCmd(r *Runner) *cobra.Command {
 				patch.Tags = splitTrimCSV(tags)
 			}
 			if cmd.Flags().Changed("status") {
-				st := domain.ItemStatus(status)
-				patch.Status = &st
+				st := domain.ItemStatus(strings.ToLower(strings.TrimSpace(status)))
+				switch st {
+				case domain.ItemConfirmed, domain.ItemAutoMined, domain.ItemArchived:
+					patch.Status = &st
+				default:
+					return domain.NewError(domain.ErrKindValidationFailed, "cli.problems.edit", fmt.Sprintf("invalid status %q (expected confirmed|auto_mined|archived)", status), domain.ErrValidationFailed)
+				}
 			}
 			updated, err := r.serviceForFlags().EditSolvedProblem(ctx, r.Flags.UserSlug, args[0], patch)
 			if err != nil {
@@ -385,7 +395,7 @@ func newProblemsEditCmd(r *Runner) *cobra.Command {
 	cmd.Flags().StringVar(&solution, "solution", "", "new solution")
 	cmd.Flags().StringVar(&impact, "impact", "", "new impact")
 	cmd.Flags().StringVar(&tags, "tags", "", "comma-separated tags")
-	cmd.Flags().StringVar(&status, "status", "", "status: confirmed or auto_mined")
+	cmd.Flags().StringVar(&status, "status", "", "status: confirmed, auto_mined, or archived")
 	return cmd
 }
 

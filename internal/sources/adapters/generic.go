@@ -61,6 +61,26 @@ func (a genericAdapter) Fetch(ctx context.Context, src registry.Source, httpc *r
 		// Check for fill-rate drift even when some rows extracted.
 		if fillRate < driftMinFillRate && src.Selectors.CardSelector != "" {
 			res.DriftDetected = true
+			canRepair := a.repairFn != nil && (src.Selectors.LastRepairAt == nil || now.Sub(*src.Selectors.LastRepairAt) >= repairCooldown)
+			if canRepair {
+				skeleton := CompactHTMLSkeleton(resp.Body, maxSkeletonRunes)
+				if proposed, ok, repErr := a.repairFn(ctx, src, skeleton); repErr == nil && ok && proposed.CardSelector != "" {
+					repairedJobs, rFill := extractWithSelectors(src, resp.Body, proposed, now)
+					if len(repairedJobs) > 0 && rFill > fillRate {
+						ts := now.UTC()
+						proposed.LastRepairAt = &ts
+						proposed.AvgFillRate = rFill
+						proposed.ZeroYieldStreak = 0
+						res.Jobs = repairedJobs
+						res.SelectorCache = &proposed
+						res.Repaired = true
+						res.DiscoveredURLs = res.DiscoveredURLs[:0]
+						for _, j := range repairedJobs {
+							res.DiscoveredURLs = append(res.DiscoveredURLs, j.ApplyURL)
+						}
+					}
+				}
+			}
 		}
 		return res, nil
 	}

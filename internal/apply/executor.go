@@ -6,10 +6,14 @@ package apply
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/browser/cdp"
@@ -138,7 +142,10 @@ func CheckPreconditions(req Request, now time.Time) (domain.BlockerCode, string,
 		return domain.BlockerSPA, fmt.Sprintf("capturability is %s", req.Capture.Schema.Capturability), false
 	}
 	for _, f := range req.Capture.Schema.Fields {
-		if f.Required && f.InputType != "checkbox" && strings.TrimSpace(f.SuggestedValue) == "" {
+		if f.Classification == domain.FieldConsentGate && (f.MappedKBKey == "own_words_attestation" || f.RequiresUserRewrite) {
+			return domain.BlockerOwnWordsRequired, fmt.Sprintf("own-words attestation required for %q", f.Label), false
+		}
+		if f.Required && strings.TrimSpace(f.SuggestedValue) == "" {
 			if f.InputType == "file" && f.MappedKBKey == "resume_file" && req.ResumePDFPath != "" {
 				continue
 			}
@@ -253,10 +260,15 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 
 	receiptPath := ""
 	if len(subRes.ReceiptPNG) > 0 {
-		rp := filepath.Join(pendingDir, "submission-receipt.png")
-		if wErr := os.WriteFile(rp, subRes.ReceiptPNG, 0o600); wErr == nil {
-			receiptPath = rp
+		receiptName := "submission-attempt.png"
+		if subRes.Submitted {
+			receiptName = "submission-receipt.png"
 		}
+		rp := filepath.Join(pendingDir, receiptName)
+		if wErr := os.WriteFile(rp, subRes.ReceiptPNG, 0o600); wErr != nil {
+			return Outcome{}, fmt.Errorf("write %s: %w", receiptName, wErr)
+		}
+		receiptPath = rp
 	}
 
 	if subRes.EmailCodeRequired {
@@ -297,14 +309,15 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 		}, nil
 	}
 
-	// Remove stale handoff file if present after successful approval->submit.
-	if err := os.Remove(filepath.Join(pendingDir, "handoff.json")); err != nil && !os.IsNotExist(err) {
-		return Outcome{}, fmt.Errorf("remove stale handoff: %w", err)
-	}
+	// Move first so a failed transition never deletes pendingDir/handoff.json.
 	appliedDir, err := TransitionFolder(req.Workspace, req.Slug, req.Workspace.AppliedDir)
 	if err != nil {
 		return Outcome{}, fmt.Errorf("transition to applied: %w", err)
 	}
+	if err := os.Remove(filepath.Join(appliedDir, "handoff.json")); err != nil && !os.IsNotExist(err) {
+		return Outcome{}, fmt.Errorf("remove stale handoff: %w", err)
+	}
+	syncDir(appliedDir)
 	if receiptPath != "" {
 		receiptPath = filepath.Join(appliedDir, "submission-receipt.png")
 	}
@@ -366,10 +379,12 @@ func WriteHandoff(bundleDir string, payload HandoffPayload) (string, error) {
 		cleanup()
 		return "", fmt.Errorf("rename temp handoff: %w", err)
 	}
+	syncDir(bundleDir)
 	return path, nil
 }
 
-// TransitionFolder atomically moves a bundle directory into targetRoot/<slug>/.
+// TransitionFolder atomically moves a bundle directory into targetRoot/<slug>/,
+// falling back to copy+fsync+rename+delete if source and target span filesystems.
 func TransitionFolder(ws workspace.Paths, slug, targetRoot string) (string, error) {
 	dst, err := workspace.Confine(targetRoot, slug)
 	if err != nil {
@@ -402,9 +417,92 @@ func TransitionFolder(ws workspace.Paths, slug, targetRoot string) (string, erro
 		}
 	}
 	if err := os.Rename(src, dst); err != nil {
-		return "", fmt.Errorf("atomic move %s -> %s: %w", src, dst, err)
+		if !errors.Is(err, syscall.EXDEV) {
+			return "", fmt.Errorf("atomic move %s -> %s: %w", src, dst, err)
+		}
+		if cErr := copyDirAtomicAndRemove(src, dst); cErr != nil {
+			return "", fmt.Errorf("cross-device move %s -> %s: %w", src, dst, cErr)
+		}
 	}
+	syncDir(filepath.Dir(dst))
+	syncDir(filepath.Dir(src))
 	return dst, nil
+}
+
+func copyDirAtomicAndRemove(src, dst string) error {
+	stage, err := os.MkdirTemp(filepath.Dir(dst), ".move-*")
+	if err != nil {
+		return fmt.Errorf("create staging dir: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.RemoveAll(stage)
+		}
+	}()
+	err = filepath.WalkDir(src, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		rel, err := filepath.Rel(src, path)
+		if err != nil {
+			return fmt.Errorf("rel: %w", err)
+		}
+		if rel == "." {
+			return nil
+		}
+		target := filepath.Join(stage, rel)
+		if d.IsDir() {
+			return os.MkdirAll(target, 0o700)
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return domain.NewError(domain.ErrKindValidationFailed, "apply.TransitionFolder", "symlink inside bundle rejected", domain.ErrValidationFailed)
+		}
+		in, err := os.Open(path)
+		if err != nil {
+			return fmt.Errorf("open %s: %w", rel, err)
+		}
+		out, err := os.OpenFile(target, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+		if err != nil {
+			_ = in.Close()
+			return fmt.Errorf("create %s: %w", rel, err)
+		}
+		_, cpErr := io.Copy(out, in)
+		_ = in.Close()
+		syncErr := out.Sync()
+		closeErr := out.Close()
+		if cpErr != nil {
+			return fmt.Errorf("copy %s: %w", rel, cpErr)
+		}
+		if syncErr != nil {
+			return fmt.Errorf("sync %s: %w", rel, syncErr)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close %s: %w", rel, closeErr)
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	syncDir(stage)
+	if err := os.Rename(stage, dst); err != nil {
+		return fmt.Errorf("rename staged dir: %w", err)
+	}
+	ok = true
+	if err := os.RemoveAll(src); err != nil {
+		return fmt.Errorf("remove source dir: %w", err)
+	}
+	return nil
+}
+
+func syncDir(dir string) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return
+	}
+	_ = f.Sync()
+	_ = f.Close()
 }
 
 func makeHandoff(bundleDir string, req Request, status string, blocker domain.BlockerCode, detail string, prefill []PrefillField) HandoffPayload {

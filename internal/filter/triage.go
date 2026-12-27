@@ -161,9 +161,14 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 			res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief confirmed high jurisdiction/sanctions risk")
 		}
 
-	case in.CachedBrief != nil && strings.EqualFold(in.CachedBrief.USEUNexusRisk, "review_required") && cfg.DeepCountryRestrictionCheck:
+	case in.CachedBrief != nil && strings.EqualFold(in.CachedBrief.USEUNexusRisk, "review_required"):
 		res.EligibilityStatus = domain.EligibilityNeedsDeepResearch
 		res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief flags jurisdiction review required")
+
+	case in.CachedBrief != nil && in.CachedBrief.HiringModelEvidence == domain.HiringModelEntityOnly && cfg.RequiresEOROrContractor:
+		res.EligibilityStatus = domain.EligibilityNeedsDeepResearch
+		res.RiskFlags = appendUnique(res.RiskFlags, "entity_only_hiring")
+		res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief reports entity-only hiring while EOR/contractor is required")
 
 	case in.CachedBrief != nil && (in.CachedBrief.HiringModelEvidence == domain.HiringModelEOR || in.CachedBrief.HiringModelEvidence == domain.HiringModelB2BContractor) && !hasGeoCaution:
 		res.EligibilityStatus = domain.EligibilityEligible
@@ -215,7 +220,7 @@ func classifyTrack(lowerTitle string, primary, planB []string) domain.Track {
 
 func hasStrongWorldwideSignal(hits []ports.LexiconMatch) bool {
 	for _, h := range hits {
-		if h.Term == "worldwide" || h.Term == "eor" || h.Term == "contractor" {
+		if h.Term == "worldwide" || h.Term == "eor" || h.Term == "contractor" || strings.HasPrefix(h.Term, "eor:") {
 			return true
 		}
 	}
@@ -298,7 +303,7 @@ func disqualifierExemptForUser(term string, cfg TriageConfig) bool {
 			return true
 		}
 	case "no_contractors":
-		if !cfg.RequiresEOROrContractor && strings.TrimSpace(cfg.ResidenceCountry) != "" {
+		if !cfg.RequiresEOROrContractor && isUSCountry(cfg.ResidenceCountry) {
 			return true
 		}
 	}

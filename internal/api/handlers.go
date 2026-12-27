@@ -3,10 +3,13 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -14,6 +17,23 @@ import (
 	"github.com/pya-h/JobMate/internal/app"
 	"github.com/pya-h/JobMate/internal/domain"
 )
+
+func isMaxBytesErr(err error) bool {
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+func isMultipartForm(r *http.Request) bool {
+	ct := r.Header.Get("Content-Type")
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(mediaType, "multipart/form-data")
+}
 
 func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
 	var zero T
@@ -28,8 +48,25 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
 	}
 	var v T
 	dec := json.NewDecoder(r.Body)
-	if err := dec.Decode(&v); err != nil && err != io.EOF {
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&v); err != nil {
+		if errors.Is(err, io.EOF) {
+			return zero, true
+		}
+		if isMaxBytesErr(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
+			return zero, false
+		}
 		writeError(w, http.StatusBadRequest, "invalid_json", fmt.Sprintf("invalid JSON body: %v", err))
+		return zero, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		if isMaxBytesErr(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum allowed size")
+			return zero, false
+		}
+		writeError(w, http.StatusBadRequest, "invalid_json", "request body must contain a single JSON value")
 		return zero, false
 	}
 	return v, true
@@ -157,13 +194,23 @@ func (s *Server) handleKBListStaged(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleKBStageFile(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxZipUploadBytes)
-	ct := r.Header.Get("Content-Type")
 	var relName string
 	var reader io.Reader
-	if strings.HasPrefix(ct, "multipart/form-data") {
+	if isMultipartForm(r) {
 		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			if isMaxBytesErr(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds maximum allowed size")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "invalid_multipart", err.Error())
 			return
+		}
+		if r.MultipartForm != nil {
+			defer func() {
+				if rmErr := r.MultipartForm.RemoveAll(); rmErr != nil {
+					return
+				}
+			}()
 		}
 		file, hdr, err := r.FormFile("file")
 		if err != nil {
@@ -190,6 +237,10 @@ func (s *Server) handleKBStageFile(w http.ResponseWriter, r *http.Request) {
 	}
 	saved, err := s.svc.StageKBFile(s.userSlug(r), relName, reader)
 	if err != nil {
+		if isMaxBytesErr(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds maximum allowed size")
+			return
+		}
 		writeDomainError(w, err)
 		return
 	}
@@ -217,10 +268,21 @@ func (s *Server) handleKBCommitStaged(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleKBUploadZip(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxZipUploadBytes)
 	var src io.Reader = r.Body
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+	if isMultipartForm(r) {
 		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			if isMaxBytesErr(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds maximum allowed size")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "invalid_multipart", err.Error())
 			return
+		}
+		if r.MultipartForm != nil {
+			defer func() {
+				if rmErr := r.MultipartForm.RemoveAll(); rmErr != nil {
+					return
+				}
+			}()
 		}
 		file, _, err := r.FormFile("file")
 		if err != nil {
@@ -248,6 +310,10 @@ func (s *Server) handleKBUploadZip(w http.ResponseWriter, r *http.Request) {
 	}()
 	if _, err := io.Copy(tmp, src); err != nil {
 		if cErr := tmp.Close(); cErr != nil {
+			return
+		}
+		if isMaxBytesErr(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds maximum allowed size")
 			return
 		}
 		writeError(w, http.StatusBadRequest, "upload_read_failed", err.Error())
@@ -442,6 +508,7 @@ func (lw *lazyExportWriter) Write(p []byte) (int, error) {
 	if !lw.started {
 		lw.w.Header().Set("Content-Type", lw.ct)
 		lw.w.Header().Set("Content-Disposition", lw.disp)
+		lw.w.Header().Set("Cache-Control", "no-store")
 		lw.started = true
 	}
 	n, err := lw.w.Write(p)
@@ -498,10 +565,21 @@ func (s *Server) handleDBImport(w http.ResponseWriter, r *http.Request) {
 		mode = "merge"
 	}
 	var src io.Reader = r.Body
-	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+	if isMultipartForm(r) {
 		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			if isMaxBytesErr(err) {
+				writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "backup upload exceeds maximum allowed size")
+				return
+			}
 			writeError(w, http.StatusBadRequest, "invalid_multipart", err.Error())
 			return
+		}
+		if r.MultipartForm != nil {
+			defer func() {
+				if rmErr := r.MultipartForm.RemoveAll(); rmErr != nil {
+					return
+				}
+			}()
 		}
 		file, _, err := r.FormFile("file")
 		if err != nil {
@@ -517,6 +595,10 @@ func (s *Server) handleDBImport(w http.ResponseWriter, r *http.Request) {
 	}
 	sum, err := s.svc.ImportDB(r.Context(), s.userSlug(r), format, mode, src)
 	if err != nil {
+		if isMaxBytesErr(err) {
+			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "backup upload exceeds maximum allowed size")
+			return
+		}
 		writeDomainError(w, err)
 		return
 	}
@@ -565,7 +647,11 @@ func (s *Server) handleTestSource(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	res, err := s.svc.TestSource(r.Context(), s.userSlug(r), body.IDOrURL)
+	if strings.TrimSpace(body.IDOrURL) == "" {
+		writeError(w, http.StatusBadRequest, "missing_id_or_url", "source id_or_url is required")
+		return
+	}
+	res, err := s.svc.TestSource(r.Context(), s.userSlug(r), strings.TrimSpace(body.IDOrURL))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -605,8 +691,9 @@ func (s *Server) handlePullPacks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	res, err := s.svc.PullRegistryPacks(r.Context(), s.userSlug(r), app.PullPacksOptions{
-		URL:      body.URL,
-		FilePath: body.FilePath,
+		URL:                     body.URL,
+		FilePath:                body.FilePath,
+		ConfineFileToStatePacks: true,
 	})
 	if err != nil {
 		writeDomainError(w, err)
@@ -950,10 +1037,22 @@ func serveConfinedFile(w http.ResponseWriter, r *http.Request, absPath, ct strin
 }
 
 func (s *Server) handleServeDeliverableFile(w http.ResponseWriter, r *http.Request) {
-	absPath, ct, err := s.svc.ResolveDeliverableFile(s.userSlug(r), r.PathValue("slug"), r.PathValue("path"))
+	relPath := r.PathValue("path")
+	absPath, ct, err := s.svc.ResolveDeliverableFile(s.userSlug(r), r.PathValue("slug"), relPath)
 	if err != nil {
 		writeDomainError(w, err)
 		return
+	}
+	ext := strings.ToLower(filepath.Ext(absPath))
+	switch ext {
+	case ".html", ".htm", ".js":
+		normRel := strings.ToLower(strings.TrimPrefix(strings.ReplaceAll(relPath, "\\", "/"), "/"))
+		if normRel == "prep-app/index.html" {
+			// Sandbox without allow-same-origin isolates the interactive tutorial to an opaque origin.
+			w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:")
+		} else {
+			w.Header().Set("Content-Security-Policy", "sandbox; default-src 'none'; style-src 'unsafe-inline'; img-src data:")
+		}
 	}
 	serveConfinedFile(w, r, absPath, ct)
 }
@@ -961,7 +1060,7 @@ func (s *Server) handleServeDeliverableFile(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleListReports(w http.ResponseWriter, r *http.Request) {
 	reps, err := s.svc.ListReports(s.userSlug(r))
 	if err != nil {
-		if strings.Contains(strings.ToLower(err.Error()), "no reports found") {
+		if domain.IsKind(err, domain.ErrKindNotFound) {
 			writeJSON(w, http.StatusOK, map[string]any{"reports": []app.RunReportPayload{}})
 			return
 		}

@@ -41,6 +41,9 @@ var ignoredSlugs = map[string]struct{}{
 	"robots.txt": {}, "sitemap.xml": {}, "login": {}, "signup": {}, "privacy": {},
 	"terms": {}, "pricing": {}, "about": {}, "blog": {}, "docs": {}, "help": {},
 	"www": {}, "app": {}, "boards": {}, "apply": {}, "posting-api": {}, "wday": {},
+	"support": {}, "status": {}, "cdn": {}, "community": {}, "resources": {},
+	"developers": {}, "files": {}, "marketing": {}, "eu": {}, "my": {},
+	"admin": {}, "dashboard": {},
 }
 
 // ExtractSource inspects a single URL and returns a Type-B Source definition
@@ -89,6 +92,9 @@ func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
 	case host == "boards.eu.greenhouse.io" || host == "job-boards.eu.greenhouse.io":
 		if len(segs) >= 1 {
 			slug := segs[0]
+			if slug == "embed" && len(segs) >= 2 && segs[1] == "job_board" {
+				slug = u.Query().Get("for")
+			}
 			return makeSrc("greenhouse", slug, "https://boards-api.eu.greenhouse.io/v1/boards/"+url.PathEscape(slug)+"/jobs?content=true")
 		}
 	case host == "jobs.lever.co":
@@ -137,6 +143,12 @@ func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
 			site := segs[0]
 			if isLocaleSegment(site) && len(segs) >= 2 {
 				site = segs[1]
+			}
+			if _, skipT := ignoredSlugs[strings.ToLower(tenant)]; skipT {
+				return registry.Source{}, false
+			}
+			if _, skipS := ignoredSlugs[strings.ToLower(site)]; skipS {
+				return registry.Source{}, false
 			}
 			if site != "" && site != "job" && site != "details" {
 				return makeSrc("workday", tenant+"-"+site, "https://"+host+"/wday/cxs/"+url.PathEscape(tenant)+"/"+url.PathEscape(site)+"/jobs")

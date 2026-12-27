@@ -48,7 +48,7 @@ func (s *PostgresStore) UpsertProudProject(ctx context.Context, userID int64, p 
 			architecture_highlights = EXCLUDED.architecture_highlights,
 			impact_metrics = EXCLUDED.impact_metrics,
 			status = EXCLUDED.status,
-			source_etag = EXCLUDED.source_etag,
+			source_etag = CASE WHEN EXCLUDED.source_etag <> '' THEN EXCLUDED.source_etag ELSE proud_projects.source_etag END,
 			provenance = EXCLUDED.provenance,
 			updated_at = now()
 	`, p.ID, userID, p.Title, p.RepoURL, p.LiveURL, p.Summary, stackJSON, archJSON, impactJSON, status, sourceETag, provJSON)

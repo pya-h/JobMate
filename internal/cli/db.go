@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -32,20 +33,50 @@ func newDBCmd(r *Runner) *cobra.Command {
 			if exportOut == "" {
 				exportOut = fmt.Sprintf("jobmate-%s.%s", r.Flags.UserSlug, exportFmt)
 			}
-			f, err := os.OpenFile(exportOut, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
-			if err != nil {
-				return fmt.Errorf("create export file: %w", err)
+			dir := filepath.Dir(exportOut)
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return fmt.Errorf("create export directory: %w", err)
 			}
+			tmp, err := os.CreateTemp(dir, ".jobmate-export-*")
+			if err != nil {
+				return fmt.Errorf("create temp export file: %w", err)
+			}
+			tmpPath := tmp.Name()
+			committed := false
 			defer func() {
-				if cErr := f.Close(); cErr != nil && retErr == nil {
-					retErr = fmt.Errorf("close export file: %w", cErr)
+				if !committed {
+					if rmErr := os.Remove(tmpPath); rmErr != nil && !os.IsNotExist(rmErr) && retErr == nil {
+						retErr = fmt.Errorf("cleanup temp export file: %w", rmErr)
+					}
 				}
 			}()
 
-			manifest, err := r.serviceForFlags().ExportDB(cctx, r.Flags.UserSlug, exportFmt, f)
+			manifest, err := r.serviceForFlags().ExportDB(cctx, r.Flags.UserSlug, exportFmt, tmp)
 			if err != nil {
+				if cErr := tmp.Close(); cErr != nil {
+					return fmt.Errorf("db export: %w (close temp: %v)", err, cErr)
+				}
 				return fmt.Errorf("db export: %w", err)
 			}
+			if err := tmp.Chmod(0o600); err != nil {
+				if cErr := tmp.Close(); cErr != nil {
+					return fmt.Errorf("chmod export file: %w (close temp: %v)", err, cErr)
+				}
+				return fmt.Errorf("chmod export file: %w", err)
+			}
+			if err := tmp.Sync(); err != nil {
+				if cErr := tmp.Close(); cErr != nil {
+					return fmt.Errorf("sync export file: %w (close temp: %v)", err, cErr)
+				}
+				return fmt.Errorf("sync export file: %w", err)
+			}
+			if err := tmp.Close(); err != nil {
+				return fmt.Errorf("close export file: %w", err)
+			}
+			if err := os.Rename(tmpPath, exportOut); err != nil {
+				return fmt.Errorf("move export file into place: %w", err)
+			}
+			committed = true
 			if r.Flags.JSON {
 				return writeJSON(r.Out, manifest)
 			}

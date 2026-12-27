@@ -5,6 +5,7 @@ package cdp
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -45,10 +46,12 @@ type Options struct {
 }
 
 type CDPEngine struct {
-	browser  *rod.Browser
-	launcher *launcher.Launcher
-	sem      chan struct{}
-	timeout  time.Duration
+	browser   *rod.Browser
+	launcher  *launcher.Launcher
+	sem       chan struct{}
+	timeout   time.Duration
+	closeOnce sync.Once
+	closeErr  error
 }
 
 // ResolveBrowserBinary finds an executable Chromium/Chrome binary while
@@ -318,9 +321,18 @@ func (e *CDPEngine) CaptureForm(ctx context.Context, rawURL string) (PageCapture
 	mu.Unlock()
 	for _, id := range ids {
 		bodyRes, bErr := (proto.NetworkGetResponseBody{RequestID: id}).Call(page)
-		if bErr == nil && strings.TrimSpace(bodyRes.Body) != "" && len(bodyRes.Body) <= 512*1024 {
-			xhrBodies = append(xhrBodies, bodyRes.Body)
+		if bErr != nil || strings.TrimSpace(bodyRes.Body) == "" || len(bodyRes.Body) > 512*1024 {
+			continue
 		}
+		body := bodyRes.Body
+		if bodyRes.Base64Encoded {
+			if decoded, decErr := base64.StdEncoding.DecodeString(body); decErr == nil {
+				body = string(decoded)
+			} else {
+				continue
+			}
+		}
+		xhrBodies = append(xhrBodies, body)
 	}
 
 	htmlStr, err := page.HTML()
@@ -347,16 +359,17 @@ func (e *CDPEngine) Close() error {
 	if e == nil {
 		return nil
 	}
-	var closeErr error
-	if e.browser != nil {
-		closeErr = e.browser.Close()
-	}
-	if e.launcher != nil {
-		e.launcher.Kill()
-		e.launcher.Cleanup()
-	}
-	if closeErr != nil {
-		return fmt.Errorf("close browser: %w", closeErr)
+	e.closeOnce.Do(func() {
+		if e.browser != nil {
+			e.closeErr = e.browser.Close()
+		}
+		if e.launcher != nil {
+			e.launcher.Kill()
+			e.launcher.Cleanup()
+		}
+	})
+	if e.closeErr != nil {
+		return fmt.Errorf("close browser: %w", e.closeErr)
 	}
 	return nil
 }

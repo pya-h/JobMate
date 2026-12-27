@@ -5,11 +5,14 @@ import (
 	"encoding/json"
 	"fmt"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	_ "time/tzdata"
 
+	"github.com/pya-h/JobMate/internal/ai/bench"
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/ai/redact"
 	"github.com/pya-h/JobMate/internal/compute"
@@ -18,11 +21,18 @@ import (
 )
 
 const (
-	defaultCooldown   = 60 * time.Second
-	DefaultNanoBatch  = 25
-	minNanoBatchItems = 1
-	maxNanoBatchItems = 30
+	defaultCooldown        = 60 * time.Second
+	modelDiscoveryRetryTTL = 30 * time.Second
+	promptCacheTTL         = 24 * time.Hour
+	maxMemCacheEntries     = 512
+	DefaultNanoBatch       = 25
+	minNanoBatchItems      = 1
+	maxNanoBatchItems      = 30
 )
+
+// Process-wide sequence avoids ai_calls primary-key collisions when multiple
+// routers (e.g. council proposers and judge) finish within the same nanosecond.
+var globalCallSeq atomic.Uint64
 
 type Options struct {
 	Mode                   domain.AIMode
@@ -35,6 +45,7 @@ type Options struct {
 	MaxRequestsPerRun      int
 	DailyCloudTokenBudget  int64
 	Redactor               *redact.Redactor
+	Tracker                *bench.ThompsonTracker
 	AIStore                ports.AIStore
 	OnStoreError           func(error)
 	UserID                 int64
@@ -43,29 +54,31 @@ type Options struct {
 }
 
 type providerState struct {
-	prov           provider.Provider
-	disabledReason string // permanent for session on region/ToS 403
-	cooldownUntil  time.Time
-	rpdUsed        int
-	tokensUsed     int64
-	modelRPD       map[string]int
-	modelTokens    map[string]int64
-	rpmRemaining   *int
-	models         []provider.ModelInfo
-	modelsFetched  bool
+	prov               provider.Provider
+	disabledReason     string // permanent for session on region/ToS 403
+	cooldownUntil      time.Time
+	resetAt            time.Time
+	rpdUsed            int
+	tokensUsed         int64
+	modelRPD           map[string]int
+	modelTokens        map[string]int64
+	rpmRemaining       *int
+	models             []provider.ModelInfo
+	modelsFetched      bool
+	modelsRetryAfterAt time.Time
 }
 
 type Router struct {
-	opts     Options
-	mu       sync.Mutex
-	states   map[string]*providerState
-	order    []string
-	memCache map[string]provider.GenerateResponse
-	hydrated bool
-	reqCount int
-	cloudTok int64
-	callSeq  atomic.Uint64
-	now      func() time.Time
+	opts        Options
+	mu          sync.Mutex
+	states      map[string]*providerState
+	order       []string
+	memCache    map[string]provider.GenerateResponse
+	hydrated    bool
+	reqCount    int
+	cloudTok    int64
+	cloudDayEnd time.Time
+	now         func() time.Time
 }
 
 // ParseProviderModel splits "provider:model" specs while keeping bare model IDs
@@ -169,7 +182,6 @@ func (r *Router) hydrateIfNeeded(ctx context.Context) {
 		r.mu.Unlock()
 		return
 	}
-	r.hydrated = true
 	r.mu.Unlock()
 
 	entries, err := r.opts.AIStore.ListQuotaLedger(ctx, r.opts.UserID)
@@ -181,6 +193,13 @@ func (r *Router) hydrateIfNeeded(ctx context.Context) {
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.hydrated {
+		return
+	}
+	r.hydrated = true
+	if r.cloudDayEnd.IsZero() || !now.Before(r.cloudDayEnd) {
+		r.cloudDayEnd = *NextResetClock("utc", now)
+	}
 	for _, e := range entries {
 		if e.ResetAt != nil && !now.Before(*e.ResetAt) {
 			continue
@@ -194,6 +213,9 @@ func (r *Router) hydrateIfNeeded(ctx context.Context) {
 		}
 		if st.modelTokens == nil {
 			st.modelTokens = make(map[string]int64)
+		}
+		if e.ResetAt != nil && (st.resetAt.IsZero() || e.ResetAt.After(st.resetAt)) {
+			st.resetAt = *e.ResetAt
 		}
 		st.modelRPD[e.Model] = e.RPDUsedToday
 		st.modelTokens[e.Model] = e.TokensUsedDay
@@ -215,6 +237,28 @@ func (r *Router) hydrateIfNeeded(ctx context.Context) {
 	}
 }
 
+func (r *Router) resetExpiredLocked(now time.Time) {
+	if !r.cloudDayEnd.IsZero() && !now.Before(r.cloudDayEnd) {
+		r.cloudTok = 0
+		r.cloudDayEnd = *NextResetClock("utc", now)
+	}
+	for name, st := range r.states {
+		if st == nil {
+			continue
+		}
+		if !st.cooldownUntil.IsZero() && !now.Before(st.cooldownUntil) {
+			st.cooldownUntil = time.Time{}
+		}
+		if !st.resetAt.IsZero() && !now.Before(st.resetAt) {
+			st.rpdUsed = 0
+			st.tokensUsed = 0
+			st.modelRPD = make(map[string]int)
+			st.modelTokens = make(map[string]int64)
+			st.resetAt = *NextResetClock(name, now)
+		}
+	}
+}
+
 func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (provider.GenerateResponse, error) {
 	if req.Tier == domain.TierDeterministic {
 		return provider.GenerateResponse{}, domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "T0_DETERMINISTIC tasks must not invoke LLMs", domain.ErrValidationFailed)
@@ -225,7 +269,17 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 	if r.opts.Mode == domain.AIModePinned && (req.Tier != domain.TierNano || !r.opts.ForceCheapForTrivial) {
 		pinKey = r.opts.PinnedProvider + ":" + r.opts.PinnedModel
 	}
-	promptHash := compute.HashBLAKE3Hex([]byte(string(req.Tier) + "\n" + req.Model + "\n" + pinKey + "\n" + req.System + "\n" + req.Prompt + "\n" + string(req.JSONSchema)))
+	promptHash := compute.HashBLAKE3Hex([]byte(
+		string(r.opts.Mode) + "\n" +
+			string(req.Tier) + "\n" +
+			req.Model + "\n" +
+			pinKey + "\n" +
+			strconv.Itoa(req.MaxTokens) + "\n" +
+			strconv.FormatFloat(req.Temperature, 'g', -1, 64) + "\n" +
+			req.System + "\n" +
+			req.Prompt + "\n" +
+			string(req.JSONSchema),
+	))
 	if cached, ok := r.lookupCache(ctx, promptHash); ok {
 		return cached, nil
 	}
@@ -237,7 +291,8 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 
 	var lastErr error
 	for _, cand := range candidates {
-		if err := r.checkBudget(cand.IsLocal()); err != nil {
+		// Reserve cloud request slot before dispatching to prevent concurrent budget overrun.
+		if err := r.reserveBudget(cand.IsLocal()); err != nil {
 			lastErr = err
 			continue
 		}
@@ -274,6 +329,10 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 
 		resp, err := cand.Generate(ctx, dispatchReq)
 		if err != nil {
+			r.refundBudget(cand.IsLocal())
+			if r.opts.Tracker != nil {
+				r.opts.Tracker.Observe(cand.Name()+":"+modelOrDefault(dispatchReq.Model), false)
+			}
 			lastErr = err
 			r.handleFailure(ctx, cand, dispatchReq.Model, promptHash, req.Tier, err)
 			continue
@@ -281,6 +340,9 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 
 		if len(piiMap) > 0 {
 			resp.Text = redact.Restore(resp.Text, piiMap)
+		}
+		if r.opts.Tracker != nil {
+			r.opts.Tracker.Observe(cand.Name()+":"+modelOrDefault(resp.Model), true)
 		}
 		r.recordSuccess(ctx, cand, resp, promptHash, req.Tier)
 		r.storeCache(ctx, promptHash, resp)
@@ -343,6 +405,7 @@ func (r *Router) selectCandidates(req provider.GenerateRequest) []provider.Provi
 	defer r.mu.Unlock()
 
 	now := r.now()
+	r.resetExpiredLocked(now)
 	forceCheap := req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial
 	out := make([]provider.Provider, 0, len(r.order))
 
@@ -379,9 +442,26 @@ func (r *Router) selectCandidates(req provider.GenerateRequest) []provider.Provi
 		}
 		ci := costRank(out[i], forceCheap)
 		cj := costRank(out[j], forceCheap)
-		return ci < cj
+		if ci != cj {
+			return ci < cj
+		}
+		if r.opts.Tracker != nil {
+			si, oki := r.trackerScoreLocked(out[i].Name())
+			sj, okj := r.trackerScoreLocked(out[j].Name())
+			if oki && okj && si != sj {
+				return si > sj
+			}
+		}
+		return false
 	})
 	return out
+}
+
+func (r *Router) trackerScoreLocked(provName string) (float64, bool) {
+	if r.opts.Tracker == nil {
+		return 0, false
+	}
+	return r.opts.Tracker.Score(provName + ":auto")
 }
 
 func (r *Router) isRPMExhaustedLocked(provName string) bool {
@@ -421,7 +501,10 @@ func (r *Router) resolveModelForTier(ctx context.Context, cand provider.Provider
 		r.mu.Unlock()
 		return ""
 	}
-	needFetch := len(st.models) == 0 && !st.modelsFetched && (r.opts.AutoDiscoverFreeModels || forceCheap)
+	now := r.now()
+	needFetch := len(st.models) == 0 && !st.modelsFetched &&
+		(st.modelsRetryAfterAt.IsZero() || !now.Before(st.modelsRetryAfterAt)) &&
+		(r.opts.AutoDiscoverFreeModels || forceCheap)
 	models := append([]provider.ModelInfo(nil), st.models...)
 	r.mu.Unlock()
 
@@ -429,10 +512,13 @@ func (r *Router) resolveModelForTier(ctx context.Context, cand provider.Provider
 		discovered, err := cand.ListModels(ctx)
 		r.mu.Lock()
 		if cur, exists := r.states[cand.Name()]; exists && cur != nil {
-			cur.modelsFetched = true
 			if err == nil && len(discovered) > 0 {
+				cur.modelsFetched = true
+				cur.modelsRetryAfterAt = time.Time{}
 				cur.models = append([]provider.ModelInfo(nil), discovered...)
 				models = append([]provider.ModelInfo(nil), discovered...)
+			} else {
+				cur.modelsRetryAfterAt = r.now().Add(modelDiscoveryRetryTTL)
 			}
 		}
 		r.mu.Unlock()
@@ -503,16 +589,32 @@ func modelTierAffinity(modelID string, tier domain.TaskTier) int {
 	return score
 }
 
-func (r *Router) checkBudget(isLocal bool) error {
+func (r *Router) reserveBudget(isLocal bool) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.opts.MaxRequestsPerRun > 0 && r.reqCount >= r.opts.MaxRequestsPerRun && !isLocal {
+	r.resetExpiredLocked(r.now())
+	if isLocal {
+		return nil
+	}
+	if r.opts.MaxRequestsPerRun > 0 && r.reqCount >= r.opts.MaxRequestsPerRun {
 		return domain.NewError(domain.ErrKindRateLimited, "router.Budget", "max_ai_requests_per_run reached", domain.ErrRateLimited)
 	}
-	if r.opts.DailyCloudTokenBudget > 0 && r.cloudTok >= r.opts.DailyCloudTokenBudget && !isLocal {
+	if r.opts.DailyCloudTokenBudget > 0 && r.cloudTok >= r.opts.DailyCloudTokenBudget {
 		return domain.NewError(domain.ErrKindRateLimited, "router.Budget", "daily_cloud_token_budget reached", domain.ErrRateLimited)
 	}
+	r.reqCount++
 	return nil
+}
+
+func (r *Router) refundBudget(isLocal bool) {
+	if isLocal {
+		return
+	}
+	r.mu.Lock()
+	if r.reqCount > 0 {
+		r.reqCount--
+	}
+	r.mu.Unlock()
 }
 
 func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, promptHash string, tier domain.TaskTier, err error) {
@@ -521,6 +623,7 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 	errKind := string(domain.ErrKindTransport)
 
 	r.mu.Lock()
+	r.resetExpiredLocked(now)
 	st, ok := r.states[p.Name()]
 	if !ok || st == nil {
 		r.mu.Unlock()
@@ -571,12 +674,13 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 			r.reportStoreErr(err)
 		}
 		if err := r.opts.AIStore.RecordAICall(ctx, r.opts.UserID, ports.AICallRecord{
-			ID:         fmt.Sprintf("call-%d-%d", now.UnixNano(), r.callSeq.Add(1)),
+			ID:         fmt.Sprintf("call-%d-%d", now.UnixNano(), globalCallSeq.Add(1)),
 			RunID:      r.opts.RunID,
 			PromptHash: promptHash,
 			Tier:       string(tier),
 			Provider:   p.Name(),
 			Model:      mKey,
+			IsLocal:    p.IsLocal(),
 			Outcome:    outcome,
 			ErrorKind:  errKind,
 			CreatedAt:  now,
@@ -590,9 +694,9 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 	now := r.now()
 	mKey := modelOrDefault(resp.Model)
 	r.mu.Lock()
+	r.resetExpiredLocked(now)
 	if !p.IsLocal() {
-		// Track cloud-only requests so free local calls never exhaust cloud run caps.
-		r.reqCount++
+		// Request slot was reserved prior to dispatch; add actual cloud token usage here.
 		r.cloudTok += int64(resp.TokensIn + resp.TokensOut)
 	}
 	st, ok := r.states[p.Name()]
@@ -605,6 +709,9 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 	}
 	if st.modelTokens == nil {
 		st.modelTokens = make(map[string]int64)
+	}
+	if st.resetAt.IsZero() {
+		st.resetAt = *NextResetClock(p.Name(), now)
 	}
 	tok := int64(resp.TokensIn + resp.TokensOut)
 	st.rpdUsed++
@@ -625,26 +732,36 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 		v := *st.rpmRemaining
 		rpmRem = &v
 	}
+	var cdPtr *time.Time
+	if !st.cooldownUntil.IsZero() && now.Before(st.cooldownUntil) {
+		cd := st.cooldownUntil
+		cdPtr = &cd
+	}
+	disabled := st.disabledReason
+	resetAt := st.resetAt
 	r.mu.Unlock()
 
 	if r.opts.AIStore != nil {
 		if err := r.opts.AIStore.UpsertQuotaLedger(ctx, r.opts.UserID, ports.QuotaLedgerEntry{
-			Provider:      p.Name(),
-			Model:         mKey,
-			RPDUsedToday:  rpdUsed,
-			TokensUsedDay: tokUsed,
-			RPMRemaining:  rpmRem,
-			ResetAt:       NextResetClock(p.Name(), now),
+			Provider:       p.Name(),
+			Model:          mKey,
+			RPDUsedToday:   rpdUsed,
+			TokensUsedDay:  tokUsed,
+			RPMRemaining:   rpmRem,
+			CooldownUntil:  cdPtr,
+			DisabledReason: disabled,
+			ResetAt:        &resetAt,
 		}); err != nil {
 			r.reportStoreErr(err)
 		}
 		if err := r.opts.AIStore.RecordAICall(ctx, r.opts.UserID, ports.AICallRecord{
-			ID:         fmt.Sprintf("call-%d-%d", now.UnixNano(), r.callSeq.Add(1)),
+			ID:         fmt.Sprintf("call-%d-%d", now.UnixNano(), globalCallSeq.Add(1)),
 			RunID:      r.opts.RunID,
 			PromptHash: promptHash,
 			Tier:       string(tier),
 			Provider:   p.Name(),
 			Model:      mKey,
+			IsLocal:    p.IsLocal(),
 			TokensIn:   resp.TokensIn,
 			TokensOut:  resp.TokensOut,
 			LatencyMs:  int(resp.LatencyMs),
@@ -687,7 +804,12 @@ func (r *Router) lookupCache(ctx context.Context, hash string) (provider.Generat
 }
 
 func (r *Router) storeCache(ctx context.Context, hash string, resp provider.GenerateResponse) {
+	now := r.now()
+	exp := now.Add(promptCacheTTL)
 	r.mu.Lock()
+	if len(r.memCache) >= maxMemCacheEntries {
+		clear(r.memCache)
+	}
 	r.memCache[hash] = resp
 	r.mu.Unlock()
 	if r.opts.AIStore != nil {
@@ -698,6 +820,7 @@ func (r *Router) storeCache(ctx context.Context, hash string, resp provider.Gene
 			Response:   resp.Text,
 			TokensIn:   resp.TokensIn,
 			TokensOut:  resp.TokensOut,
+			ExpiresAt:  &exp,
 		}); err != nil {
 			r.reportStoreErr(err)
 		}

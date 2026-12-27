@@ -119,9 +119,12 @@ func Run(ctx context.Context, spec Spec, req provider.GenerateRequest) (Result, 
 	}
 
 	judgeResp, err := spec.Judge.Generate(ctx, provider.GenerateRequest{
-		Tier:   domain.TierDeep,
-		System: req.System,
-		Prompt: sb.String(),
+		Tier:        domain.TierDeep,
+		System:      req.System,
+		Prompt:      sb.String(),
+		JSONSchema:  req.JSONSchema,
+		MaxTokens:   req.MaxTokens,
+		Temperature: req.Temperature,
 	})
 	if err != nil {
 		return Result{Proposals: proposals}, fmt.Errorf("council judge failed: %w", err)
@@ -149,23 +152,29 @@ func unanimousWithOverlap(valid []Proposal) (bool, string) {
 	}
 	evSet := make(map[string]bool, len(valid[0].Evidence))
 	for _, ev := range valid[0].Evidence {
-		evSet[strings.ToLower(strings.TrimSpace(ev))] = true
+		norm := strings.ToLower(strings.TrimSpace(ev))
+		if norm != "" {
+			evSet[norm] = true
+		}
+	}
+	// Require at least one non-empty shared citation before skipping the Judge.
+	if len(evSet) == 0 {
+		return false, ""
 	}
 	for _, p := range valid[1:] {
 		if strings.ToUpper(strings.TrimSpace(p.Verdict)) != firstVerdict {
 			return false, ""
 		}
-		if len(evSet) > 0 || len(p.Evidence) > 0 {
-			overlap := false
-			for _, ev := range p.Evidence {
-				if evSet[strings.ToLower(strings.TrimSpace(ev))] {
-					overlap = true
-					break
-				}
+		overlap := false
+		for _, ev := range p.Evidence {
+			norm := strings.ToLower(strings.TrimSpace(ev))
+			if norm != "" && evSet[norm] {
+				overlap = true
+				break
 			}
-			if !overlap {
-				return false, ""
-			}
+		}
+		if !overlap {
+			return false, ""
 		}
 	}
 	return true, firstVerdict

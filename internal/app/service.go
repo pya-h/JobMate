@@ -48,6 +48,7 @@ type StatusResult struct {
 	AwaitingApprovalCount int           `json:"awaiting_approval_count"`
 	PendingQuestionsCount int           `json:"pending_questions_count"`
 	ActiveProvidersCount  int           `json:"active_providers_count"`
+	Warnings              []string      `json:"warnings,omitempty"`
 }
 
 type ComputeSeams struct {
@@ -250,6 +251,8 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 		}
 		if qs, qErr := readPendingQuestionsJSON(ws.StateDir, true); qErr == nil {
 			res.PendingQuestionsCount = len(qs)
+		} else {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("read pending questions: %v", qErr))
 		}
 		ledger := loadApplicationsLedger(ws.StateDir)
 		for _, rec := range ledger {
@@ -259,6 +262,8 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 		}
 		if jobs, jErr := s.loadStoredJobs(ctx, ws, nil, 0, 10000); jErr == nil {
 			res.DiscoveredJobsCount = len(jobs)
+		} else {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("read stored jobs: %v", jErr))
 		}
 	}
 
@@ -298,15 +303,21 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 	if found {
 		if qs, qErr := st.ListPendingQuestions(ctx, user.ID, true); qErr == nil {
 			res.PendingQuestionsCount = len(qs)
+		} else {
+			res.Warnings = append(res.Warnings, fmt.Sprintf("query pending questions: %v", qErr))
 		}
 		if apps, ok := st.(ports.JobApplicationStore); ok {
 			if recs, aErr := apps.ListApplications(ctx, user.ID, domain.StateAwaitingApproval); aErr == nil {
 				res.AwaitingApprovalCount = len(recs)
+			} else {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("query awaiting applications: %v", aErr))
 			}
 		}
 		if ss, ok := st.(ports.SourceStore); ok {
 			if jobs, jErr := ss.ListJobs(ctx, user.ID, 10000); jErr == nil {
 				res.DiscoveredJobsCount = len(jobs)
+			} else {
+				res.Warnings = append(res.Warnings, fmt.Sprintf("query discovered jobs: %v", jErr))
 			}
 		}
 	}

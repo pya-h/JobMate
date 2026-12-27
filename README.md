@@ -25,7 +25,9 @@
 
 | Section | Packages | What It Does |
 | --- | --- | --- |
-| **Core Domain & Ports** | `internal/domain`, `internal/ports`, `internal/workspace`, `internal/config` | Typed domain structs, exhaustive enums and errors, path-confined multi-user workspace resolver, strict `config.toml` loader (rejects unknown keys and accidental inline secrets), and coarse value-only compute seams. |
+| **Core Domain & Ports** | `internal/domain`, `internal/ports`, `internal/workspace`, `internal/config`, `internal/netguard` | Typed domain structs, exhaustive enums and errors, path-confined multi-user workspace resolver, strict `config.toml` loader (rejects unknown keys and accidental inline secrets), SSRF-safe outbound HTTP client/redirect guards, and coarse value-only compute seams. |
+| **Application Orchestration** | `internal/app` | Headless service layer coordinating KB collection, portfolio mining, source registry, job evaluation, company OSINT, form capture, tailoring, QA audits, apply batches, reports, and prep generation across CLI and HTTP/SSE. |
+| **Single-Job Fetcher** | `internal/fetch` | Direct ATS JSON API and HTML/JSON-LD single-posting fetcher feeding the single-URL pipeline and `why` inspection. |
 | **PostgreSQL Store & Backups** | `internal/store`, `internal/store/migrations`, `internal/store/backup` | `pgxpool` connection setup, versioned SQL migrations, `users` + `workspace_locks` leases, and streaming `.tar.zst` (Zstandard JSONL) or `.json` export/import with `merge` or `replace` modes. |
 | **Knowledge Base & Ingestion** | `internal/kb` | Incremental `.md`/`.html` compiler using BLAKE3 chunk hashing (`<100 ms` warm load), LinkedIn CSV / JSON Resume importer, `kb lint`, dual-mode Q&A (`pending_questions`), and 3-path ingestion (`collect`, file-by-file staging, and hardened `.zip` upload with zip-slip/symlink/size guards). |
 | **Facts & Portfolio Mining** | `internal/kb/addfact`, `internal/kb/miner` | `add-fact` router for preferences, answer-bank items, learned facts, proud projects, and complex problems. Incremental miner scans linked GitHub/GitLab repos (ETag-cached) and high-signal commit histories (`fix:`, `fix(...)`, `[FIX]`, `perf:`, `race`, `deadlock`, etc.) while skipping typo/lockfile commits. |
@@ -111,12 +113,14 @@ workspaces/default/
 | --- | --- |
 | `JOBMATE_DATABASE_URL` | PostgreSQL connection string |
 | `JOBMATE_SERVER_TOKEN` | Bearer token for `jobmate serve` (mandatory for non-loopback binds) |
+| `JOBMATE_ALLOWED_ORIGINS` | Comma-separated extra CORS/Origin allowlist entries for `jobmate serve` |
 | `OPENROUTER_API_KEY` | OpenRouter cloud provider (free & paid models) |
 | `GROQ_API_KEY` | Groq API |
 | `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` | Cloudflare Workers AI |
 | `GEMINI_API_KEY` | Google Gemini API (note: free tier trains by default; blocked unless `privacy.allow_training_providers = true`) |
-| `GITHUB_TOKEN` | Higher GitHub API limits for portfolio mining and GitHub Models |
-| `NVIDIA_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY` | Additional AI providers |
+| `GITHUB_TOKEN`, `GITLAB_TOKEN` | Higher GitHub/GitLab API limits for portfolio mining (and GitHub Models) |
+| `JOBMATE_GITHUB_API_BASE`, `JOBMATE_GITLAB_API_BASE` | Optional self-hosted or test API base URLs for portfolio mining |
+| `NVIDIA_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_SERVER_PASSWORD` | Additional AI providers and optional OpenCode serve auth |
 | `SERPER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY` | Optional search APIs (SearXNG URL is set in `config.toml`; HN Algolia and Jina work without keys) |
 | `JOBMATE_ALLOW_EXEC_PLUGINS=1` | Explicit opt-in for external `exec_jsonl` source plugins |
 
@@ -141,10 +145,14 @@ Local APIs (`strata` at `http://127.0.0.1:8080/v1`, `ollama` at `http://127.0.0.
 # Upload a zipped KB folder (hardened against zip-slip & symlinks)
 ./bin/jobmate kb upload ./my-kb.zip
 
-# Stage individual files then commit + collect
+# Stage individual files, inspect/remove, then commit + collect
 ./bin/jobmate kb stage ./notes.md
 ./bin/jobmate kb staged
+./bin/jobmate kb unstage notes.md
 ./bin/jobmate kb commit
+
+# Reset compiled cache (add --wipe-kb --yes to clear kb/ and synced DB rows)
+./bin/jobmate kb reset
 
 # Add a free-form fact, preference, reusable answer, project, or problem
 ./bin/jobmate add-fact "I prefer fully remote backend Go roles."
@@ -197,11 +205,12 @@ Local APIs (`strata` at `http://127.0.0.1:8080/v1`, `ollama` at `http://127.0.0.
 
 # Build full tailored bundle (resume, cover letter, answers, QA, ATS scorecard)
 ./bin/jobmate job https://boards.greenhouse.io/company/jobs/123456
-# Skip outbound HTTP link checks or AI refinement:
+# Skip outbound HTTP link checks, remote OSINT research, and non-loopback form captures:
 ./bin/jobmate job <url> --offline-links --deterministic
 
 # Audit an existing bundle including line-by-line data-kb-ref provenance
 ./bin/jobmate audit <slug>
+./bin/jobmate audit <slug> --offline-links
 ```
 
 ### Batch Runs, Approvals, Reports & Offline Prep
@@ -210,6 +219,7 @@ Local APIs (`strata` at `http://127.0.0.1:8080/v1`, `ollama` at `http://127.0.0.
 # Non-blocking batch run (defaults to apply_mode from config.toml: prepare_only)
 ./bin/jobmate run
 ./bin/jobmate run --unattended --apply-mode prepare_only
+./bin/jobmate run --urls https://boards.greenhouse.io/company/jobs/123456
 
 # Review/approve confirm_each bundles
 ./bin/jobmate approve <slug>
@@ -258,7 +268,7 @@ Global flags work on every command:
 ./bin/jobmate --workspaces-root /path/to/workspaces --user bob collect
 ```
 
-The HTTP API accepts `?user=<slug>` or the `X-JobMate-User: <slug>` header (including on `/api/v1/events` SSE streams so events stay isolated per user).
+The HTTP API accepts `?user=<slug>` or the `X-JobMate-User: <slug>` header (including on `/api/v1/events` SSE streams so events stay isolated per user). Deliverable HTML previews are served with sandboxed Content Security Policy headers (`sandbox allow-scripts` without `allow-same-origin` for `prep-app/index.html`, and strict `sandbox` with scripts disabled for `resume.html` / `cover-letter.html`), while unauthenticated loopback binds enforce a loopback `Host` header check against DNS rebinding.
 
 ### Database Backup & Restore
 

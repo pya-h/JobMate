@@ -181,9 +181,9 @@ func (a leverAdapter) Fetch(ctx context.Context, src registry.Source, httpc *reg
 		var sb strings.Builder
 		sb.WriteString(firstNonEmpty(j.DescriptionPlain, j.Description))
 		for _, l := range j.Lists {
-			sb.WriteByte(' ')
+			sb.WriteByte('\n')
 			sb.WriteString(l.Text)
-			sb.WriteByte(' ')
+			sb.WriteByte('\n')
 			sb.WriteString(l.Content)
 		}
 		applyURL := firstNonEmpty(j.HostedURL, j.ApplyURL)
@@ -363,7 +363,7 @@ func (a recruiteeAdapter) Fetch(ctx context.Context, src registry.Source, httpc 
 		if j.Remote && !strings.Contains(strings.ToLower(loc), "remote") {
 			loc = strings.TrimSpace(loc + " Remote")
 		}
-		desc := strings.TrimSpace(j.Description + " " + j.Requirements)
+		desc := strings.TrimSpace(j.Description + "\n" + j.Requirements)
 		job, ok := buildNormalizedJob(src, "recruitee", asStr(j.ID), j.Title, firstNonEmpty(j.CompanyName, src.Name), j.CareersURL, loc, desc, parseDateValue(j.PublishedAt), nil, j.Tags, now)
 		if !ok {
 			continue
@@ -409,15 +409,23 @@ func (a personioAdapter) Fetch(ctx context.Context, src registry.Source, httpc *
 	if err := xml.Unmarshal(resp.Body, &doc); err != nil {
 		return res, domain.NewError(domain.ErrKindValidationFailed, "personio", "invalid xml", err)
 	}
-	base := strings.TrimSuffix(src.EndpointURL, "/xml")
+	base := src.EndpointURL
+	if pu, err := url.Parse(src.EndpointURL); err == nil {
+		pu.RawQuery = ""
+		pu.Fragment = ""
+		pu.Path = strings.TrimSuffix(pu.Path, "/xml")
+		base = pu.String()
+	} else {
+		base = strings.TrimSuffix(src.EndpointURL, "/xml")
+	}
 	now := a.now()
 	for _, p := range doc.Positions {
 		var sb strings.Builder
 		for _, jd := range p.JobDescriptions.Items {
 			sb.WriteString(jd.Name)
-			sb.WriteByte(' ')
+			sb.WriteByte('\n')
 			sb.WriteString(jd.Value)
-			sb.WriteByte(' ')
+			sb.WriteByte('\n')
 		}
 		applyURL := fmt.Sprintf("%s/job/%s", strings.TrimRight(base, "/"), url.PathEscape(p.ID))
 		job, ok := buildNormalizedJob(src, "personio", p.ID, p.Name, firstNonEmpty(p.Subcompany, src.Name), applyURL, p.Office, sb.String(), parseDateValue(p.CreatedAt), nil, nil, now)

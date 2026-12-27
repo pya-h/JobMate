@@ -21,8 +21,11 @@ func SeedFromCommonCrawl(ctx context.Context, httpc *registry.Client, cdxEndpoin
 	if cdxEndpoint == "" {
 		cdxEndpoint = DefaultCommonCrawlCDX
 	}
-	if limit <= 0 || limit > 500 {
+	if limit <= 0 {
 		limit = 100
+	}
+	if limit > 500 {
+		limit = 500
 	}
 	q := url.Values{}
 	q.Set("url", pattern)
@@ -35,11 +38,20 @@ func SeedFromCommonCrawl(ctx context.Context, httpc *registry.Client, cdxEndpoin
 	if err != nil {
 		return nil, fmt.Errorf("common crawl cdx query: %w", err)
 	}
-	return ParseCommonCrawlNDJSON(resp.Body, "commoncrawl"), nil
+	sources, err := parseCommonCrawlNDJSON(resp.Body, "commoncrawl")
+	if err != nil {
+		return sources, err
+	}
+	return sources, nil
 }
 
 // ParseCommonCrawlNDJSON parses CDX NDJSON lines and snowballs ATS sources.
 func ParseCommonCrawlNDJSON(body []byte, via string) []registry.Source {
+	sources, _ := parseCommonCrawlNDJSON(body, via)
+	return sources
+}
+
+func parseCommonCrawlNDJSON(body []byte, via string) ([]registry.Source, error) {
 	var urls []string
 	sc := bufio.NewScanner(bytes.NewReader(body))
 	sc.Buffer(make([]byte, 32*1024), 512*1024)
@@ -58,5 +70,8 @@ func ParseCommonCrawlNDJSON(body []byte, via string) []registry.Source {
 			urls = append(urls, rec.URL)
 		}
 	}
-	return ExtractBatch(urls, via)
+	if err := sc.Err(); err != nil {
+		return ExtractBatch(urls, via), fmt.Errorf("scan common crawl ndjson: %w", err)
+	}
+	return ExtractBatch(urls, via), nil
 }

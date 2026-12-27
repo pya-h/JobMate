@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/netguard"
 	"github.com/pya-h/JobMate/internal/sources/adapters"
 	"github.com/pya-h/JobMate/internal/sources/registry"
 	"github.com/pya-h/JobMate/internal/sources/snowball"
@@ -197,6 +198,9 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 				continue
 			}
 			res, err := opts.Runner.Fetch(ctx, src, opts.HTTPClient)
+			if res.SelectorCache != nil {
+				src.Selectors = *res.SelectorCache
+			}
 			pruned := registry.ApplyPollOutcome(&src, registry.PollOutcome{
 				NotModified:  res.NotModified,
 				TotalJobs:    len(res.Jobs),
@@ -337,7 +341,7 @@ func (c SearXNGClient) Search(ctx context.Context, query string, maxResults int)
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, domain.NewError(domain.ErrKindTransport, "searxng", fmt.Sprintf("http %d", resp.StatusCode), nil)
+		return nil, netguard.StatusError("searxng", "searxng", resp, time.Now().UTC())
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
@@ -402,7 +406,7 @@ func (c SerperClient) Search(ctx context.Context, query string, maxResults int) 
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, domain.NewError(domain.ErrKindTransport, "serper", fmt.Sprintf("http %d", resp.StatusCode), nil)
+		return nil, netguard.StatusError("serper", "serper", resp, time.Now().UTC())
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
@@ -463,7 +467,7 @@ func (c TavilyClient) Search(ctx context.Context, query string, maxResults int) 
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, domain.NewError(domain.ErrKindTransport, "tavily", fmt.Sprintf("http %d", resp.StatusCode), nil)
+		return nil, netguard.StatusError("tavily", "tavily", resp, time.Now().UTC())
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
@@ -522,7 +526,7 @@ func (c BraveClient) Search(ctx context.Context, query string, maxResults int) (
 		}
 	}()
 	if resp.StatusCode != http.StatusOK {
-		return nil, domain.NewError(domain.ErrKindTransport, "brave", fmt.Sprintf("http %d", resp.StatusCode), nil)
+		return nil, netguard.StatusError("brave", "brave", resp, time.Now().UTC())
 	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {

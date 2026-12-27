@@ -205,18 +205,21 @@ func (s *PostgresStore) AcquireLock(ctx context.Context, userID int64, lockName,
 		return ports.LockLease{}, false, domain.NewError(domain.ErrKindValidationFailed, "store.AcquireLock", "ttl must be positive", domain.ErrValidationFailed)
 	}
 	var lease ports.LockLease
-	expiresAt := time.Now().UTC().Add(ttl)
+	ttlMicros := ttl.Microseconds()
+	if ttlMicros <= 0 {
+		ttlMicros = 1
+	}
 	err := s.pool.QueryRow(ctx, `
 		INSERT INTO workspace_locks (user_id, lock_name, holder_id, acquired_at, expires_at)
-		VALUES ($1, $2, $3, now(), $4)
+		VALUES ($1, $2, $3, now(), now() + ($4::bigint * interval '1 microsecond'))
 		ON CONFLICT (user_id, lock_name) DO UPDATE
 			SET holder_id = EXCLUDED.holder_id,
 			    acquired_at = now(),
 			    expires_at = EXCLUDED.expires_at
-			WHERE workspace_locks.expires_at < now()
+			WHERE workspace_locks.expires_at <= now()
 			   OR workspace_locks.holder_id = EXCLUDED.holder_id
 		RETURNING user_id, lock_name, holder_id, acquired_at, expires_at
-	`, userID, lockName, holderID, expiresAt).Scan(
+	`, userID, lockName, holderID, ttlMicros).Scan(
 		&lease.UserID, &lease.LockName, &lease.HolderID, &lease.AcquiredAt, &lease.ExpiresAt,
 	)
 	if err != nil {

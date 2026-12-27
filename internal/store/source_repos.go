@@ -26,6 +26,9 @@ func (s *PostgresStore) UpsertSource(ctx context.Context, userID int64, src port
 	if src.Origin == "" {
 		src.Origin = "seed"
 	}
+	if src.HealthScore == 0 && src.FailureCount == 0 && src.LastPolledAt == nil {
+		src.HealthScore = 1.0
+	}
 	_, err := s.pool.Exec(ctx, `
 		INSERT INTO sources (
 			id, user_id, name, origin, discovered_via, adapter, endpoint_url,

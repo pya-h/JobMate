@@ -11,8 +11,11 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/rivo/uniseg"
+
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/ai/router"
+	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
 )
@@ -864,13 +867,18 @@ func RecommendCompensation(compCfg config.CompensationConfig, ansCfg config.Answ
 
 	var marketMin, marketMax float64
 	if jobComp != nil && (jobComp.Min > 0 || jobComp.Max > 0) {
-		jp := normalizeCompPeriod(jobComp.Period)
-		marketMin = convertCompAmount(jobComp.Min, jp, targetPeriod)
-		marketMax = convertCompAmount(jobComp.Max, jp, targetPeriod)
-		if strings.EqualFold(compCfg.TaxBasis, "b2b_contractor") && ask == 0 {
-			// Apply a 25% contractor buffer when triangulating from gross employee bands.
-			marketMin *= 1.25
-			marketMax *= 1.25
+		jobCur := strings.ToUpper(strings.TrimSpace(jobComp.Currency))
+		cfgCur := strings.ToUpper(strings.TrimSpace(cur))
+		// Only triangulate against posting compensation when currencies match.
+		if jobCur == "" || jobCur == cfgCur {
+			jp := normalizeCompPeriod(jobComp.Period)
+			marketMin = convertCompAmount(jobComp.Min, jp, targetPeriod)
+			marketMax = convertCompAmount(jobComp.Max, jp, targetPeriod)
+			if strings.EqualFold(compCfg.TaxBasis, "b2b_contractor") && ask == 0 {
+				// Apply a 25% contractor buffer when triangulating from gross employee bands.
+				marketMin *= 1.25
+				marketMax *= 1.25
+			}
 		}
 	}
 
@@ -889,16 +897,13 @@ func RecommendCompensation(compCfg config.CompensationConfig, ansCfg config.Answ
 	if style == "single_ask" {
 		return fmt.Sprintf("%.0f %s/%s", ask, cur, periodShort(targetPeriod))
 	}
-	lo := floor
-	hi := ask
+	// Never expose private MinFloor as a public "Market range".
 	if marketMin > 0 && marketMax > 0 {
-		lo = marketMin
-		hi = marketMax
-	} else if lo == 0 || lo >= hi {
-		lo = ask * 0.90
-		hi = ask * 1.10
+		return fmt.Sprintf("Market range %.0f-%.0f %s/%s; target ask %.0f %s/%s (%s).", marketMin, marketMax, cur, periodShort(targetPeriod), ask, cur, periodShort(targetPeriod), firstNonEmptyPlan(compCfg.TaxBasis, "gross"))
 	}
-	return fmt.Sprintf("Market range %.0f-%.0f %s/%s; target ask %.0f %s/%s (%s).", lo, hi, cur, periodShort(targetPeriod), ask, cur, periodShort(targetPeriod), firstNonEmptyPlan(compCfg.TaxBasis, "gross"))
+	lo := ask * 0.90
+	hi := ask * 1.10
+	return fmt.Sprintf("Target range %.0f-%.0f %s/%s; target ask %.0f %s/%s (%s).", lo, hi, cur, periodShort(targetPeriod), ask, cur, periodShort(targetPeriod), firstNonEmptyPlan(compCfg.TaxBasis, "gross"))
 }
 
 func detectCompPeriod(question, fallback string) string {
@@ -974,23 +979,34 @@ func fitAnswerLimits(text string, maxChars, maxWords int) string {
 		}
 	}
 	if maxChars > 0 {
-		runes := []rune(out)
-		if len(runes) > maxChars {
-			cut := maxChars
-			for i := maxChars - 1; i > maxChars/2; i-- {
-				if runes[i] == '.' || runes[i] == ' ' {
-					cut = i
-					if runes[i] == '.' {
-						cut = i + 1
-					}
+		if uniseg.GraphemeClusterCount(out) > maxChars {
+			var gr uniseg.Graphemes
+			gr.Init(out)
+			lastSafe := 0
+			count := 0
+			var builder strings.Builder
+			for gr.Next() {
+				if count >= maxChars {
 					break
 				}
+				cl := gr.Str()
+				builder.WriteString(cl)
+				count++
+				if count > maxChars/2 && (cl == "." || cl == " ") {
+					lastSafe = builder.Len()
+				}
 			}
-			out = strings.TrimSpace(string(runes[:cut]))
+			if lastSafe > 0 {
+				out = strings.TrimSpace(builder.String()[:lastSafe])
+			} else {
+				out = strings.TrimSpace(builder.String())
+			}
 		}
 	}
 	return out
 }
+
+var planEEORaceRE = regexp.MustCompile(`(?i)\brace(?:\s*/\s*ethnicity)?\b`)
 
 func resolveAnswerFromKB(kb domain.CompiledKB, job domain.NormalizedJob, question string, cfg config.Config) (answer, ref string, ok bool) {
 	ql := strings.ToLower(question)
@@ -1004,11 +1020,12 @@ func resolveAnswerFromKB(kb domain.CompiledKB, job domain.NormalizedJob, questio
 		if lastName != "" {
 			return lastName, "identity:last_name", true
 		}
-	case strings.Contains(ql, "full name") && !strings.Contains(ql, "employer") && !strings.Contains(ql, "company"):
+	case strings.Contains(ql, "full name") && !strings.Contains(ql, "employer") && !strings.Contains(ql, "company") && !strings.Contains(ql, "reference"):
 		if kb.Identity.FullName != "" {
 			return kb.Identity.FullName, "identity:full_name", true
 		}
-	case strings.Contains(ql, "email") || strings.Contains(ql, "e-mail"):
+	case (strings.Contains(ql, "email") || strings.Contains(ql, "e-mail")) &&
+		!strings.Contains(ql, "reference") && !strings.Contains(ql, "manager") && !strings.Contains(ql, "supervisor") && !strings.Contains(ql, "emergency"):
 		if kb.Identity.Email != "" {
 			return kb.Identity.Email, "identity:email", true
 		}
@@ -1016,7 +1033,18 @@ func resolveAnswerFromKB(kb domain.CompiledKB, job domain.NormalizedJob, questio
 		if kb.Identity.Phone != "" {
 			return kb.Identity.Phone, "identity:phone", true
 		}
-	case strings.Contains(ql, "country") || strings.Contains(ql, "where are you located"):
+	case strings.Contains(ql, "work authorization") || strings.Contains(ql, "sponsorship") || strings.Contains(ql, "legally authorized"):
+		if len(kb.Identity.WorkAuthorizationFacts) > 0 {
+			return kb.Identity.WorkAuthorizationFacts[0], "identity:work_authorization", true
+		}
+	case (strings.Contains(ql, "country") &&
+		!strings.Contains(ql, "country code") &&
+		!strings.Contains(ql, "dial code") &&
+		!strings.Contains(ql, "phone code") &&
+		!strings.Contains(ql, "calling code") &&
+		!strings.Contains(ql, "citizenship") &&
+		!strings.Contains(ql, "tax") &&
+		!strings.Contains(ql, "applying to")) || strings.Contains(ql, "where are you located"):
 		if kb.Identity.ResidenceCountry != "" {
 			return kb.Identity.ResidenceCountry, "identity:residence_country", true
 		}
@@ -1028,13 +1056,9 @@ func resolveAnswerFromKB(kb domain.CompiledKB, job domain.NormalizedJob, questio
 		if cfg.Answers.HowDidYouHear != "" {
 			return cfg.Answers.HowDidYouHear, "config:answers.how_did_you_hear", true
 		}
-	case strings.Contains(ql, "gender") || strings.Contains(ql, "race") || strings.Contains(ql, "ethnicity") || strings.Contains(ql, "veteran") || strings.Contains(ql, "disability"):
+	case strings.Contains(ql, "gender") || (planEEORaceRE.MatchString(ql) && !strings.Contains(ql, "race condition")) || strings.Contains(ql, "ethnicity") || strings.Contains(ql, "veteran") || strings.Contains(ql, "disability"):
 		if strings.EqualFold(cfg.Answers.EEOPolicy, "decline") {
 			return "Decline to self-identify", "config:answers.eeo_policy", true
-		}
-	case strings.Contains(ql, "work authorization") || strings.Contains(ql, "sponsorship") || strings.Contains(ql, "legally authorized"):
-		if len(kb.Identity.WorkAuthorizationFacts) > 0 {
-			return kb.Identity.WorkAuthorizationFacts[0], "identity:work_authorization", true
 		}
 	}
 	if strings.Contains(ql, "proud") && len(kb.ProudProjects) > 0 {
@@ -1054,7 +1078,7 @@ func resolveAnswerFromKB(kb domain.CompiledKB, job domain.NormalizedJob, questio
 		}
 		return "", "", false
 	}
-	if strings.Contains(ql, "notice") && kb.Identity.NoticePeriod != "" {
+	if strings.Contains(ql, "notice") && !strings.Contains(ql, "privacy notice") && !strings.Contains(ql, "legal notice") && kb.Identity.NoticePeriod != "" {
 		return kb.Identity.NoticePeriod, "identity:notice_period", true
 	}
 	if strings.Contains(ql, "relocat") && kb.Identity.RelocationWillingness != "" {
@@ -1106,17 +1130,30 @@ func splitPlanName(full string) (first, last string) {
 }
 
 func containsNeverClaim(text string, claims []domain.NeverClaim) bool {
-	lower := strings.ToLower(text)
-	for _, nc := range claims {
+	if strings.TrimSpace(text) == "" || len(claims) == 0 {
+		return false
+	}
+	var pats []compute.Pattern
+	for i, nc := range claims {
 		if strings.EqualFold(nc.Severity, "warn") {
 			continue
 		}
-		pat := strings.ToLower(strings.TrimSpace(nc.PatternOrConcept))
-		if pat != "" && strings.Contains(lower, pat) {
-			return true
+		pat := strings.TrimSpace(nc.PatternOrConcept)
+		if pat == "" {
+			continue
 		}
+		pats = append(pats, compute.Pattern{
+			ID:           fmt.Sprintf("nc-%d", i),
+			Phrase:       pat,
+			Kind:         "never_claim",
+			Weight:       1.0,
+			WordBoundary: true,
+		})
 	}
-	return false
+	if len(pats) == 0 {
+		return false
+	}
+	return len(compute.NewAutomaton(pats).FindAll(text)) > 0
 }
 
 func tokenizeSet(s string) map[string]struct{} {

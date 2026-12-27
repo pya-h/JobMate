@@ -87,7 +87,11 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 				continue
 			}
 			sel := resolveSelector(f)
-			el, elErr := page.Element(sel)
+			elPage := page
+			if !f.Required {
+				elPage = page.Timeout(1 * time.Second)
+			}
+			el, elErr := elPage.Element(sel)
 			if elErr != nil {
 				if f.Required {
 					return SubmitResult{AssertionError: fmt.Sprintf("required file input %q not found", f.Label)}, nil
@@ -179,7 +183,7 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		}
 		if firstFormSelector == "" {
 			if f.InputType == "radio" && f.Name != "" {
-				firstFormSelector = fmt.Sprintf(`[name="%s"]`, strings.ReplaceAll(f.Name, `"`, `\"`))
+				firstFormSelector = fmt.Sprintf(`[name="%s"]`, escapeCSSString(f.Name))
 			} else {
 				firstFormSelector = sel
 			}
@@ -207,16 +211,22 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 					if (!radios.some(r => r.checked)) return 'unchecked required radio group: ' + (c.label || c.name);
 					continue;
 				}
-				const sel = c.selector || (c.name ? '[name="' + c.name.replace(/"/g, '\\"') + '"]' : '');
+				const sel = c.selector || (c.name ? '[name="' + CSS.escape(c.name) + '"]' : '');
 				if (!sel) continue;
 				const el = findControl(sel);
 				if (!el) return 'missing required element: ' + (c.label || sel);
-				if (el.getAttribute('aria-invalid') === 'true') return 'invalid element: ' + (c.label || sel);
+				if (el.getAttribute('aria-invalid') === 'true' || (typeof el.checkValidity === 'function' && !el.checkValidity())) return 'invalid element: ' + (c.label || sel);
 				if (c.input_type === 'file') {
 					if (!el.files || el.files.length === 0) return 'missing required file: ' + (c.label || sel);
 				} else if (c.input_type === 'checkbox') {
 					const want = c.value === 'true' || c.value === '1';
 					if (el.checked !== want) return 'checkbox mismatch: ' + (c.label || sel);
+				} else if (el.tagName === 'SELECT') {
+					const want = c.value.trim().toLowerCase();
+					const opt = el.selectedOptions && el.selectedOptions[0];
+					const curVal = (el.value || '').trim().toLowerCase();
+					const curTxt = opt ? opt.text.trim().toLowerCase() : '';
+					if (!curVal || (curVal !== want && curTxt !== want)) return 'select value mismatch: ' + (c.label || sel);
 				} else if (!el.value || el.value.trim() === '') {
 					return 'empty required value: ' + (c.label || sel);
 				}
@@ -243,8 +253,8 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		const firstEl = findControl(firstSel);
 		const targetForm = firstEl ? firstEl.closest('form') : null;
 		const scope = targetForm || document;
-		const btn = scope.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"])') ||
-			document.querySelector('button[type="submit"], input[type="submit"], form button:not([type="button"])');
+		const btn = scope.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"]):not([type="reset"])') ||
+			document.querySelector('button[type="submit"], input[type="submit"], form button:not([type="button"]):not([type="reset"])');
 		if (!btn) return false;
 		btn.click();
 		return true;
@@ -289,13 +299,21 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 	}
 
 	lowerURL := strings.ToLower(finalURL)
-	confirmed := strings.Contains(lowerURL, "confirm") ||
+	negativeState := strings.Contains(lowerURL, "error") ||
+		strings.Contains(lowerURL, "not-submitted") ||
+		strings.Contains(lower, "please complete the captcha") ||
+		strings.Contains(lower, "verify you are human") ||
+		strings.Contains(lower, "submission failed") ||
+		strings.Contains(lower, "not submitted")
+	confirmed := !negativeState && (strings.Contains(lowerURL, "confirm") ||
 		strings.Contains(lowerURL, "thank") ||
 		strings.Contains(lowerURL, "submitted") ||
+		strings.Contains(lower, "thank you for applying") ||
+		strings.Contains(lower, "thank you for your application") ||
 		strings.Contains(lower, "thank you") ||
 		strings.Contains(lower, "application received") ||
 		strings.Contains(lower, "application submitted") ||
-		strings.Contains(lower, "successfully submitted")
+		strings.Contains(lower, "successfully submitted"))
 
 	msg := strings.TrimSpace(bodyText)
 	if len([]rune(msg)) > 200 {
@@ -323,9 +341,14 @@ func resolveSelector(f SubmitField) string {
 		return f.Selector
 	}
 	if strings.TrimSpace(f.Name) != "" {
-		return fmt.Sprintf(`[name="%s"]`, strings.ReplaceAll(f.Name, `"`, `\"`))
+		return fmt.Sprintf(`[name="%s"]`, escapeCSSString(f.Name))
 	}
 	return ""
+}
+
+func escapeCSSString(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\a `, "\r", `\d `, "\f", `\c `)
+	return r.Replace(s)
 }
 
 var _ FormSubmitter = (*CDPEngine)(nil)

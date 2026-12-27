@@ -88,6 +88,9 @@ func Resolve(workspacesRoot, userSlug string) (Paths, error) {
 		ArchiveDir:   filepath.Join(userDir, "output", "archive"),
 		ReportsDir:   filepath.Join(userDir, "output", "reports"),
 	}
+	if err := ensureRealContainedIfExists(absRoot, p.UserDir); err != nil {
+		return Paths{}, err
+	}
 	return p, nil
 }
 
@@ -109,8 +112,14 @@ func (p Paths) EnsureDirs() error {
 		p.ReportsDir,
 	}
 	for _, dir := range dirs {
+		if err := ensureRealContainedIfExists(p.Root, dir); err != nil {
+			return err
+		}
 		if err := os.MkdirAll(dir, 0o700); err != nil {
 			return fmt.Errorf("create workspace dir %s: %w", dir, err)
+		}
+		if err := ensureRealContainedIfExists(p.Root, dir); err != nil {
+			return err
 		}
 	}
 	return nil
@@ -135,14 +144,35 @@ func Confine(baseDir, relPath string) (string, error) {
 
 	// Resolve symlinks on existing ancestors so a symlink inside kb/ cannot escape.
 	realBase, baseErr := filepath.EvalSymlinks(absBase)
-	if baseErr == nil {
-		if realTarget, targetErr := evalExistingPrefix(target); targetErr == nil {
-			if err := ensureContained(realBase, realTarget); err != nil {
-				return "", err
-			}
+	if baseErr != nil {
+		if os.IsNotExist(baseErr) {
+			return target, nil
 		}
+		return "", domain.NewError(domain.ErrKindValidationFailed, "workspace.Confine", "resolve workspace base symlinks", baseErr)
+	}
+	realTarget, targetErr := evalExistingPrefix(target)
+	if targetErr != nil {
+		return "", domain.NewError(domain.ErrKindValidationFailed, "workspace.Confine", "resolve target symlinks", targetErr)
+	}
+	if err := ensureContained(realBase, realTarget); err != nil {
+		return "", err
 	}
 	return target, nil
+}
+
+func ensureRealContainedIfExists(baseDir, target string) error {
+	realBase, err := filepath.EvalSymlinks(baseDir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return domain.NewError(domain.ErrKindValidationFailed, "workspace.Confine", "resolve workspace root symlinks", err)
+	}
+	realTarget, err := evalExistingPrefix(target)
+	if err != nil {
+		return domain.NewError(domain.ErrKindValidationFailed, "workspace.Confine", "resolve workspace path symlinks", err)
+	}
+	return ensureContained(realBase, realTarget)
 }
 
 func evalExistingPrefix(path string) (string, error) {
@@ -155,6 +185,9 @@ func evalExistingPrefix(path string) (string, error) {
 				resolved = filepath.Join(resolved, suffix[i])
 			}
 			return resolved, nil
+		}
+		if !os.IsNotExist(err) {
+			return "", fmt.Errorf("eval symlinks for %s: %w", path, err)
 		}
 		parent := filepath.Dir(curr)
 		if parent == curr {

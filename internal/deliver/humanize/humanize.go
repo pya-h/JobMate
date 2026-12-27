@@ -51,7 +51,10 @@ func Inspect(text string, opts Options) Report {
 	if opts.Disabled {
 		return Report{CleanedText: text}
 	}
-	_, l1Findings := SanitizeLayer1(text)
+	var l1Findings []Finding
+	if opts.SanitizeUnicode {
+		_, l1Findings = SanitizeLayer1(text)
+	}
 	l2Findings, burst := AnalyzeLayer2(text, opts)
 	all := make([]Finding, 0, len(l1Findings)+len(l2Findings))
 	all = append(all, l1Findings...)

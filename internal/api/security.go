@@ -69,8 +69,11 @@ func (s *Server) securityHeaders(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
-		// SAMEORIGIN permits embedding resume.pdf/resume.html previews inside the UI.
+		// SAMEORIGIN permits embedding resume.pdf previews inside the UI.
 		w.Header().Set("X-Frame-Options", "SAMEORIGIN")
+		if !(strings.HasPrefix(r.URL.Path, "/api/v1/applications/") && strings.Contains(r.URL.Path, "/files/")) {
+			w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; frame-src 'self' blob:; img-src 'self' blob:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'self'")
+		}
 		if hasDotDotSegment(r.URL.Path) || hasDotDotSegment(r.URL.RawPath) {
 			writeError(w, http.StatusBadRequest, "invalid_path", "path traversal segment rejected")
 			return
@@ -103,6 +106,10 @@ func (s *Server) requireAuthAndCSRF(next http.Handler) http.Handler {
 				writeError(w, http.StatusUnauthorized, "auth_required", "valid Bearer token required")
 				return
 			}
+		} else if IsLoopbackHost(s.cfg.Host) && !isLoopbackRequestHost(r.Host) {
+			// Defeat DNS-rebinding attacks against unauthenticated loopback servers.
+			writeError(w, http.StatusForbidden, "invalid_host", "loopback Host header required")
+			return
 		}
 		if isMutatingMethod(r.Method) {
 			if !s.isOriginAllowed(r) {
@@ -136,6 +143,17 @@ func isMutatingMethod(method string) bool {
 	default:
 		return false
 	}
+}
+
+func isLoopbackRequestHost(hostHeader string) bool {
+	h := strings.TrimSpace(hostHeader)
+	if h == "" {
+		return false
+	}
+	if host, _, err := net.SplitHostPort(h); err == nil {
+		return IsLoopbackHost(host)
+	}
+	return IsLoopbackHost(h)
 }
 
 func (s *Server) isOriginAllowed(r *http.Request) bool {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -50,7 +51,16 @@ func (a execJSONLAdapter) Fetch(ctx context.Context, src registry.Source, _ *reg
 	runCtx, cancel := context.WithTimeout(ctx, execPluginTimeout)
 	defer cancel()
 
+	sandboxDir, err := os.MkdirTemp("", "jobmate-plugin-*")
+	if err != nil {
+		return FetchResult{}, fmt.Errorf("exec_jsonl create sandbox: %w", err)
+	}
+	defer func() { _ = os.RemoveAll(sandboxDir) }()
+
 	cmd := exec.CommandContext(runCtx, cmdPath) //nolint:gosec // explicitly opt-in local plugin runner
+	cmd.Dir = sandboxDir
+	// Pass a minimal allowlist so parent secrets (DB URL, API keys, tokens) never leak to plugins.
+	cmd.Env = minimalPluginEnv(sandboxDir)
 	cmd.Stdin = bytes.NewReader(reqBytes)
 	var outBuf, errBuf bytes.Buffer
 	cmd.Stdout = &limitedWriter{w: &outBuf, limit: execPluginMaxOutBytes}
@@ -89,7 +99,20 @@ func (a execJSONLAdapter) Fetch(ctx context.Context, src registry.Source, _ *reg
 		res.Jobs = append(res.Jobs, job)
 		res.DiscoveredURLs = append(res.DiscoveredURLs, job.ApplyURL)
 	}
+	if err := sc.Err(); err != nil {
+		return res, domain.NewError(domain.ErrKindValidationFailed, "exec_jsonl", "plugin stdout scan failed", err)
+	}
 	return res, nil
+}
+
+func minimalPluginEnv(home string) []string {
+	out := []string{"HOME=" + home, "TMPDIR=" + home}
+	for _, k := range []string{"PATH", "LANG", "LC_ALL", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"} {
+		if v, ok := os.LookupEnv(k); ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
 }
 
 type limitedWriter struct {

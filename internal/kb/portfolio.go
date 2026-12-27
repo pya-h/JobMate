@@ -24,6 +24,16 @@ func ProjectID(title string) string {
 	return "pp-" + compute.HashBLAKE3Hex([]byte(strings.TrimSpace(title)))[:8]
 }
 
+// ProjectIDForRepo derives a collision-resistant ID from owner/repo identity
+// when a repository URL is available, avoiding collisions on shared repo names.
+func ProjectIDForRepo(repoURL, title string) string {
+	key := strings.TrimSpace(repoURL)
+	if key == "" {
+		key = strings.TrimSpace(title)
+	}
+	return "pp-" + compute.HashBLAKE3Hex([]byte(strings.ToLower(key)))[:8]
+}
+
 func ProblemID(title string) string {
 	return "sp-" + compute.HashBLAKE3Hex([]byte(strings.TrimSpace(title)))[:8]
 }
@@ -49,33 +59,33 @@ func WriteProudProjectsFile(kbDir string, items []domain.ProudProject) error {
 	sb.WriteString("## Proud projects\n")
 	for _, p := range items {
 		sb.WriteString("\n### ")
-		sb.WriteString(strings.TrimSpace(p.Title))
+		sb.WriteString(singleLine(p.Title))
 		sb.WriteString("\n")
 		if p.ID != "" {
-			fmt.Fprintf(&sb, "- ID: %s\n", p.ID)
+			fmt.Fprintf(&sb, "- ID: %s\n", singleLine(p.ID))
 		}
 		if p.RepoURL != "" {
-			fmt.Fprintf(&sb, "- Repo: %s\n", p.RepoURL)
+			fmt.Fprintf(&sb, "- Repo: %s\n", singleLine(p.RepoURL))
 		}
 		if p.LiveURL != "" {
-			fmt.Fprintf(&sb, "- Live: %s\n", p.LiveURL)
+			fmt.Fprintf(&sb, "- Live: %s\n", singleLine(p.LiveURL))
 		}
 		if p.Summary != "" {
 			fmt.Fprintf(&sb, "- Summary: %s\n", singleLine(p.Summary))
 		}
 		if len(p.Stack) > 0 {
-			fmt.Fprintf(&sb, "- Stack: %s\n", strings.Join(p.Stack, ", "))
+			fmt.Fprintf(&sb, "- Stack: %s\n", joinListField(p.Stack))
 		}
 		if len(p.ArchitectureHighlights) > 0 {
-			fmt.Fprintf(&sb, "- Architecture: %s\n", strings.Join(p.ArchitectureHighlights, ", "))
+			fmt.Fprintf(&sb, "- Architecture: %s\n", joinListField(p.ArchitectureHighlights))
 		}
 		if len(p.ImpactMetrics) > 0 {
-			fmt.Fprintf(&sb, "- Impact: %s\n", strings.Join(p.ImpactMetrics, ", "))
+			fmt.Fprintf(&sb, "- Impact: %s\n", joinListField(p.ImpactMetrics))
 		}
 		if p.Status == domain.ItemAutoMined {
 			fmt.Fprintf(&sb, "- Status: %s\n", AutoMinedTag)
 		} else if p.Status != "" {
-			fmt.Fprintf(&sb, "- Status: %s\n", p.Status)
+			fmt.Fprintf(&sb, "- Status: %s\n", singleLine(string(p.Status)))
 		}
 	}
 	return writeKBFileAtomic(kbDir, ProudProjectsFile, []byte(sb.String()))
@@ -167,19 +177,19 @@ func WriteSolvedProblemsFile(kbDir string, items []domain.SolvedProblem) error {
 	sb.WriteString("## Complex problems\n")
 	for _, p := range items {
 		sb.WriteString("\n### ")
-		sb.WriteString(strings.TrimSpace(p.Title))
+		sb.WriteString(singleLine(p.Title))
 		sb.WriteString("\n")
 		if p.ID != "" {
-			fmt.Fprintf(&sb, "- ID: %s\n", p.ID)
+			fmt.Fprintf(&sb, "- ID: %s\n", singleLine(p.ID))
 		}
 		if p.ProjectRef != "" {
-			fmt.Fprintf(&sb, "- Project: %s\n", p.ProjectRef)
+			fmt.Fprintf(&sb, "- Project: %s\n", singleLine(p.ProjectRef))
 		}
 		if p.CommitSHA != "" {
-			fmt.Fprintf(&sb, "- Commit: %s\n", p.CommitSHA)
+			fmt.Fprintf(&sb, "- Commit: %s\n", singleLine(p.CommitSHA))
 		}
 		if p.CommitURL != "" {
-			fmt.Fprintf(&sb, "- Commit URL: %s\n", p.CommitURL)
+			fmt.Fprintf(&sb, "- Commit URL: %s\n", singleLine(p.CommitURL))
 		}
 		if p.Symptom != "" {
 			fmt.Fprintf(&sb, "- Symptom: %s\n", singleLine(p.Symptom))
@@ -194,12 +204,12 @@ func WriteSolvedProblemsFile(kbDir string, items []domain.SolvedProblem) error {
 			fmt.Fprintf(&sb, "- Impact: %s\n", singleLine(p.Impact))
 		}
 		if len(p.Tags) > 0 {
-			fmt.Fprintf(&sb, "- Tags: %s\n", strings.Join(p.Tags, ", "))
+			fmt.Fprintf(&sb, "- Tags: %s\n", joinListField(p.Tags))
 		}
 		if p.Status == domain.ItemAutoMined {
 			fmt.Fprintf(&sb, "- Status: %s\n", AutoMinedTag)
 		} else if p.Status != "" {
-			fmt.Fprintf(&sb, "- Status: %s\n", p.Status)
+			fmt.Fprintf(&sb, "- Status: %s\n", singleLine(string(p.Status)))
 		}
 	}
 	return writeKBFileAtomic(kbDir, ComplexProblemsFile, []byte(sb.String()))
@@ -342,6 +352,20 @@ func stripTopHeading(raw, expected string) string {
 
 func singleLine(s string) string {
 	return strings.Join(strings.Fields(strings.TrimSpace(s)), " ")
+}
+
+func joinListField(items []string) string {
+	clean := make([]string, 0, len(items))
+	for _, it := range items {
+		s := singleLine(it)
+		if s == "" {
+			continue
+		}
+		s = strings.ReplaceAll(s, "\\", "\\\\")
+		s = strings.ReplaceAll(s, ";", "\\;")
+		clean = append(clean, s)
+	}
+	return strings.Join(clean, "; ")
 }
 
 func writeKBFileAtomic(kbDir, name string, data []byte) error {

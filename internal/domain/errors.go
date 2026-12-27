@@ -55,7 +55,7 @@ func sentinelForKind(kind ErrorKind) error {
 	case ErrKindNotImplemented:
 		return ErrNotImplemented
 	}
-	return ErrTransport
+	return nil
 }
 
 // Error carries a typed ErrorKind alongside safe diagnostic context.

@@ -432,19 +432,53 @@ func collapseWhitespace(s string) string {
 }
 
 func checkHeadingOrder(extractedText, fullName string) (bool, []string) {
-	// Evaluate all positions strictly within a single whitespace-collapsed
-	// coordinate space so kerning splits never distort ordering checks.
-	compact := collapseWhitespace(extractedText)
-	lastPos := -1
-	var found []string
+	// Prefer line-anchored heading matches so words like "education" inside the
+	// summary paragraph do not produce false out-of-order errors.
+	lines := strings.Split(extractedText, "\n")
+	compactLines := make([]string, len(lines))
+	for i, ln := range lines {
+		compactLines[i] = collapseWhitespace(ln)
+	}
+	findHeadingLine := func(needle string) int {
+		for idx, cl := range compactLines {
+			if cl == needle {
+				return idx
+			}
+		}
+		return -1
+	}
 
+	compact := collapseWhitespace(extractedText)
+	lastLine := -1
+	usedLines := true
+	var found []string
+	for _, h := range canonicalOrder {
+		idx := findHeadingLine(collapseWhitespace(h))
+		if idx >= 0 {
+			if idx < lastLine {
+				found = append(found, h+"(out-of-order)")
+				return false, found
+			}
+			lastLine = idx
+			found = append(found, h)
+		}
+	}
+	if len(found) >= 2 && usedLines {
+		if name := collapseWhitespace(fullName); name != "" {
+			found = append([]string{"name"}, found...)
+		}
+		return true, found
+	}
+
+	// Fallback when pdfcpu collapsed line breaks into one stream.
+	found = nil
+	lastPos := -1
 	if name := collapseWhitespace(fullName); name != "" {
 		if pos := strings.Index(compact, name); pos >= 0 {
 			lastPos = pos
 			found = append(found, "name")
 		}
 	}
-
 	requiredSeen := 0
 	for _, h := range canonicalOrder {
 		needle := collapseWhitespace(h)

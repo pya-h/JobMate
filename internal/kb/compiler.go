@@ -132,13 +132,17 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 			pp := parseProudProjects(body, prov)
 			compiled.ProudProjects = append(compiled.ProudProjects, pp...)
 			for _, item := range pp {
-				voiceSamples = append(voiceSamples, item.Summary)
+				if item.Status != domain.ItemAutoMined {
+					voiceSamples = append(voiceSamples, item.Summary)
+				}
 			}
 		case "complex problems":
 			sp := parseSolvedProblems(body, prov)
 			compiled.SolvedProblems = append(compiled.SolvedProblems, sp...)
 			for _, item := range sp {
-				voiceSamples = append(voiceSamples, item.SolutionAndTradeoffs)
+				if item.Status != domain.ItemAutoMined {
+					voiceSamples = append(voiceSamples, item.SolutionAndTradeoffs)
+				}
 			}
 		case "education":
 			compiled.Education = append(compiled.Education, parseEducation(body)...)
@@ -156,6 +160,8 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 			}
 		case "stories", "star stories":
 			compiled.STARStories = append(compiled.STARStories, parseSTARStories(body, prov)...)
+		case "connections", "learned facts":
+			// Imported contact lists and append-only factual logs are not user prose samples.
 		default:
 			if stories := parseSTARStories(body, prov); len(stories) > 0 {
 				compiled.STARStories = append(compiled.STARStories, stories...)
@@ -212,6 +218,9 @@ func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 			if rel == "imports" || rel == "templates" || (strings.HasPrefix(d.Name(), ".") && rel != ".") {
 				return filepath.SkipDir
 			}
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
 			return nil
 		}
 		if strings.HasPrefix(d.Name(), ".") {
@@ -341,37 +350,82 @@ func parseBulletLines(body string) []string {
 }
 
 var (
-	htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
-	skillYearsRe  = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(?:y|yr|yrs|year|years)$`)
+	htmlCommentRe  = regexp.MustCompile(`(?s)<!--.*?-->`)
+	skillYearsRe   = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(?:y|yr|yrs|year|years)$`)
+	mdLinkRe       = regexp.MustCompile(`^\[([^\]]+)\]\((https?://[^)\s]+)\)$`)
+	contractionRe  = regexp.MustCompile(`(?i)\b(?:n't|'re|'ve|'ll|'d|'m|it's|that's|there's|here's|what's|who's|let's)\b`)
 )
 
 func discoverBaseTemplates(kbDir string) []domain.BaseTemplate {
 	tplDir := filepath.Join(kbDir, "templates")
-	entries, err := os.ReadDir(tplDir)
-	if err != nil {
+	if _, err := os.Stat(tplDir); err != nil {
 		return nil
 	}
 	var out []domain.BaseTemplate
-	for _, e := range entries {
-		if e.IsDir() {
-			continue
+	_ = filepath.WalkDir(tplDir, func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || d.Type()&os.ModeSymlink != 0 {
+			return nil
 		}
-		lower := strings.ToLower(e.Name())
+		lower := strings.ToLower(d.Name())
 		if !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") {
-			continue
+			return nil
+		}
+		rel, err := filepath.Rel(kbDir, path)
+		if err != nil {
+			return nil
 		}
 		kind := "resume"
 		if strings.Contains(lower, "cover") {
 			kind = "cover_letter"
 		}
-		stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		stem := strings.TrimSuffix(d.Name(), filepath.Ext(d.Name()))
 		out = append(out, domain.BaseTemplate{
 			ID:       "tpl-" + stem,
 			Kind:     kind,
-			HTMLPath: filepath.ToSlash(filepath.Join("templates", e.Name())),
+			HTMLPath: filepath.ToSlash(rel),
 		})
-	}
+		return nil
+	})
 	sort.Slice(out, func(i, j int) bool { return out[i].HTMLPath < out[j].HTMLPath })
+	return out
+}
+
+func splitListField(v string) []string {
+	if strings.TrimSpace(v) == "" {
+		return nil
+	}
+	if !strings.Contains(v, ";") {
+		return splitCSVField(v)
+	}
+	var out []string
+	var cur strings.Builder
+	escaped := false
+	flush := func() {
+		if s := strings.TrimSpace(cur.String()); s != "" {
+			out = append(out, s)
+		}
+		cur.Reset()
+	}
+	for _, r := range v {
+		if escaped {
+			cur.WriteRune(r)
+			escaped = false
+			continue
+		}
+		if r == '\\' {
+			escaped = true
+			continue
+		}
+		if r == ';' {
+			flush()
+			continue
+		}
+		cur.WriteRune(r)
+	}
+	if escaped {
+		cur.WriteRune('\\')
+	}
+	flush()
 	return out
 }
 
@@ -494,6 +548,25 @@ func parseLinks(links *domain.IdentityLinks, body string) {
 		line := strings.TrimSpace(rawLine)
 		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "- "), "* "))
 		if line == "" {
+			continue
+		}
+		if m := mdLinkRe.FindStringSubmatch(line); len(m) == 3 {
+			label := strings.ToLower(strings.TrimSpace(m[1]))
+			urlVal := strings.TrimSpace(m[2])
+			switch label {
+			case "github":
+				links.GitHub = urlVal
+			case "linkedin":
+				links.LinkedIn = urlVal
+			case "portfolio":
+				links.Portfolio = urlVal
+			case "website":
+				links.Website = urlVal
+			case "x", "twitter":
+				links.X = urlVal
+			default:
+				appendCustom(urlVal)
+			}
 			continue
 		}
 		lowerLine := strings.ToLower(line)
@@ -742,9 +815,9 @@ func parseProudProjects(body string, prov domain.Provenance) []domain.ProudProje
 			RepoURL:                kv["repo"],
 			LiveURL:                kv["live"],
 			Summary:                summary,
-			Stack:                  splitCSVField(kv["stack"]),
-			ArchitectureHighlights: splitCSVField(kv["architecture"]),
-			ImpactMetrics:          splitCSVField(kv["impact"]),
+			Stack:                  splitListField(kv["stack"]),
+			ArchitectureHighlights: splitListField(kv["architecture"]),
+			ImpactMetrics:          splitListField(kv["impact"]),
 			Status:                 status,
 			Provenance:             prov,
 		})
@@ -827,7 +900,7 @@ func parseSolvedProblems(body string, prov domain.Provenance) []domain.SolvedPro
 			RootCause:            kv["root cause"],
 			SolutionAndTradeoffs: kv["solution"],
 			Impact:               kv["impact"],
-			Tags:                 splitCSVField(kv["tags"]),
+			Tags:                 splitListField(kv["tags"]),
 			Status:               status,
 			Provenance:           prov,
 		})
@@ -880,7 +953,7 @@ func parseEducation(body string) []domain.Education {
 			}
 			continue
 		}
-		if len(out) == 0 || strings.Contains(line, "@") {
+		if strings.Contains(line, "@") {
 			deg, rest, _ := strings.Cut(line, "@")
 			inst := strings.TrimSpace(rest)
 			dates := ""
@@ -910,10 +983,18 @@ func parseNeverClaims(body string) []domain.NeverClaim {
 		}
 		reason := ""
 		sev := "hard"
-		if len(parts) > 1 {
+		if len(parts) == 2 {
+			p1 := strings.TrimSpace(parts[1])
+			switch strings.ToLower(p1) {
+			case "warn", "warning":
+				sev = "warn"
+			case "hard", "error":
+				sev = "hard"
+			default:
+				reason = p1
+			}
+		} else if len(parts) > 2 {
 			reason = strings.TrimSpace(parts[1])
-		}
-		if len(parts) > 2 {
 			switch strings.ToLower(strings.TrimSpace(parts[2])) {
 			case "warn", "warning":
 				sev = "warn"
@@ -945,12 +1026,23 @@ func parseWritingRules(rules *domain.WritingRules, body string) {
 	if v, ok := kv["formatting"]; ok {
 		rules.FormattingOverrides = v
 	}
+	// Free-form bullets under ## Writing rules are prose guidance, not banned phrases;
+	// explicit bans use "banned: ..." lines.
+	var extraNotes []string
 	for _, line := range parseBulletLines(body) {
 		lower := strings.ToLower(line)
 		if strings.HasPrefix(lower, "banned:") || strings.HasPrefix(lower, "voice:") || strings.HasPrefix(lower, "formatting:") {
 			continue
 		}
-		rules.BannedPhrases = append(rules.BannedPhrases, line)
+		extraNotes = append(extraNotes, line)
+	}
+	if len(extraNotes) > 0 {
+		joined := strings.Join(extraNotes, " ")
+		if rules.VoiceNotes == "" {
+			rules.VoiceNotes = joined
+		} else {
+			rules.VoiceNotes = rules.VoiceNotes + " " + joined
+		}
 	}
 }
 
@@ -1020,7 +1112,7 @@ func extractVoiceProfile(samples []string) domain.VoiceProfile {
 				openers[opener]++
 			}
 			for _, w := range words {
-				if strings.Contains(w, "'") {
+				if contractionRe.MatchString(w) {
 					contractions++
 				}
 			}

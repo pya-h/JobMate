@@ -208,6 +208,10 @@
             </div>
           </div>
           <div class="inline-row">
+            <input id="pull-packs-url" class="input input-sm" type="url" placeholder="Pack URL (optional)">
+            <input id="pull-packs-file" class="input input-sm" type="text" placeholder="Pack file in state/packs/ (optional)">
+          </div>
+          <div class="inline-row">
             <input id="single-job-url" class="input" type="url" placeholder="https://boards.greenhouse.io/company/jobs/123456">
             <label class="checkbox-label"><input type="checkbox" id="single-job-deterministic"> Deterministic only</label>
             <label class="checkbox-label"><input type="checkbox" id="single-job-offline" checked> Offline links</label>
@@ -359,11 +363,11 @@
   </div>
 
   <!-- Auth token modal (shown only when non-loopback server requires Bearer token) -->
-  <div id="auth-modal" class="modal hidden">
+  <div id="auth-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="auth-modal-title">
     <div class="modal-card">
-      <h2>Server Token Required</h2>
+      <h2 id="auth-modal-title">Server Token Required</h2>
       <p class="muted small">This JobMate server requires a <code>JOBMATE_SERVER_TOKEN</code> Bearer token. It is kept only in browser session memory.</p>
-      <input id="auth-token-input" class="input" type="password" placeholder="Paste Bearer token...">
+      <input id="auth-token-input" class="input" type="password" aria-label="Bearer token" placeholder="Paste Bearer token...">
       <div class="inline-row right">
         <button id="auth-token-submit" class="btn btn-primary">Connect</button>
       </div>

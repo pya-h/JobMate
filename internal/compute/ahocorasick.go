@@ -48,11 +48,16 @@ func NewAutomaton(patterns []Pattern) *Automaton {
 		patRunes: make([]int, 0, len(patterns)),
 	}
 	for _, p := range patterns {
-		phrase := strings.TrimSpace(strings.ToLower(p.Phrase))
+		phrase := strings.TrimSpace(p.Phrase)
 		if phrase == "" {
 			continue
 		}
-		runes := []rune(phrase)
+		// Fold per rune to match FindAll identically even on multi-rune Unicode folds.
+		rawRunes := []rune(phrase)
+		runes := make([]rune, len(rawRunes))
+		for i, r := range rawRunes {
+			runes[i] = unicode.ToLower(r)
+		}
 		idx := len(a.patterns)
 		a.patterns = append(a.patterns, p)
 		a.patRunes = append(a.patRunes, len(runes))

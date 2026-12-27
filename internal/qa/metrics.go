@@ -15,7 +15,7 @@ const maxResumeMetricCap = 6
 // Match measurable numeric claims while ignoring plain standalone years (2024)
 // and common technical tokens like p99, HTTP/2, v2, or Go 1.26.
 var (
-	quantMetricRE = regexp.MustCompile(`(?i)(?:^|[\s(])(\d+(?:[.,]\d+)?\s*(?:%|x\b|ms\b|s\b|k\b|m\b|b\b|\+))`)
+	quantMetricRE = regexp.MustCompile(`(?i)(?:^|[\s(])([$€£]?\d+(?:[.,]\d+)?\s*(?:%|x\b|ms\b|s\b|k\b|m\b|b\b|\+))`)
 	skipTechNumRE = regexp.MustCompile(`(?i)\b(?:p\d{2}|v\d+|http/\d|go\s+1\.\d+|es\d+)\b`)
 )
 
@@ -146,6 +146,18 @@ func allowedMetricsForEntity(entityID, fullRef string, kb domain.CompiledKB) map
 			addText(b.Text)
 		}
 	}
+	for _, p := range kb.Projects {
+		if p.ID == currentEntity {
+			continue
+		}
+		for _, b := range p.Bullets {
+			for _, m := range extractMetrics(b.Text) {
+				if normalizeMetric(m) == normMetric {
+					return p.ID
+				}
+			}
+		}
+	}
 	for _, pp := range kb.ProudProjects {
 		if pp.ID != entityID {
 			continue
@@ -175,6 +187,18 @@ func findOtherMetricOwner(normMetric, currentEntity string, kb domain.CompiledKB
 			for _, m := range extractMetrics(b.Text) {
 				if normalizeMetric(m) == normMetric {
 					return e.ID
+				}
+			}
+		}
+	}
+	for _, p := range kb.Projects {
+		if p.ID == currentEntity {
+			continue
+		}
+		for _, b := range p.Bullets {
+			for _, m := range extractMetrics(b.Text) {
+				if normalizeMetric(m) == normMetric {
+					return p.ID
 				}
 			}
 		}

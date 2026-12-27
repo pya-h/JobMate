@@ -53,16 +53,19 @@ func BalanceAndRenderPDF(
 
 	minScale := minPt / baseFontRefPt
 	maxScale := maxPt / baseFontRefPt
-	if minScale > 1.0 {
-		minScale = 1.0
-	}
-	if maxScale < 1.0 {
-		maxScale = 1.0
+	if maxScale < minScale {
+		maxScale = minScale
 	}
 
 	var res BalanceResult
 	for trimTry := 0; trimTry <= maxTrimIterations; trimTry++ {
 		scale := 1.0
+		if scale < minScale {
+			scale = minScale
+		}
+		if scale > maxScale {
+			scale = maxScale
+		}
 		htmlStr, err := renderHTML(scale)
 		if err != nil {
 			return BalanceResult{}, fmt.Errorf("render html for balance: %w", err)
@@ -82,7 +85,7 @@ func BalanceAndRenderPDF(
 				mid := (lo + hi) / 2.0
 				h, _, mErr := engine.MeasurePrintHeight(ctx, htmlStr, mid)
 				if mErr != nil {
-					break
+					return BalanceResult{}, fmt.Errorf("measure print height during scale-down: %w", mErr)
 				}
 				res.Passes++
 				if h <= targetMax {
@@ -100,7 +103,7 @@ func BalanceAndRenderPDF(
 				mid := (lo + hi) / 2.0
 				h, _, mErr := engine.MeasurePrintHeight(ctx, htmlStr, mid)
 				if mErr != nil {
-					break
+					return BalanceResult{}, fmt.Errorf("measure print height during scale-up: %w", mErr)
 				}
 				res.Passes++
 				if h <= targetMax {
@@ -122,6 +125,10 @@ func BalanceAndRenderPDF(
 			return BalanceResult{}, fmt.Errorf("render pdf: %w", err)
 		}
 		ver := VerifyPDF(ctx, pdfBytes, maxPages, fullName)
+		if !ver.Valid {
+			return BalanceResult{PDFBytes: pdfBytes, ScaleUsed: scale, Passes: res.Passes, Trimmed: res.Trimmed, VerifyInfo: ver},
+				fmt.Errorf("rendered PDF failed validation: %v", ver.Issues)
+		}
 		res.PDFBytes = pdfBytes
 		res.ScaleUsed = scale
 		res.VerifyInfo = ver

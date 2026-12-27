@@ -48,10 +48,14 @@ func (s *PostgresStore) PromptCachePut(ctx context.Context, userID int64, entry 
 }
 
 func (s *PostgresStore) RecordAICall(ctx context.Context, userID int64, rec ports.AICallRecord) error {
+	createdAt := rec.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
 	_, err := s.pool.Exec(ctx, `
-		INSERT INTO ai_calls (id, user_id, run_id, prompt_hash, tier, provider, model, tokens_in, tokens_out, latency_ms, outcome, error_kind)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
-	`, rec.ID, userID, rec.RunID, rec.PromptHash, rec.Tier, rec.Provider, rec.Model, rec.TokensIn, rec.TokensOut, rec.LatencyMs, rec.Outcome, rec.ErrorKind)
+		INSERT INTO ai_calls (id, user_id, run_id, prompt_hash, tier, provider, model, is_local, tokens_in, tokens_out, latency_ms, outcome, error_kind, created_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+	`, rec.ID, userID, rec.RunID, rec.PromptHash, rec.Tier, rec.Provider, rec.Model, rec.IsLocal, rec.TokensIn, rec.TokensOut, rec.LatencyMs, rec.Outcome, rec.ErrorKind, createdAt)
 	if err != nil {
 		return domain.NewError(domain.ErrKindTransport, "store.RecordAICall", "insert ai_calls", err)
 	}
@@ -63,8 +67,8 @@ func (s *PostgresStore) SummarizeAICallsSince(ctx context.Context, userID int64,
 	err := s.pool.QueryRow(ctx, `
 		SELECT
 			COUNT(*)::int,
-			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') OR lower(provider) LIKE 'llama%' OR lower(provider) LIKE 'lmstudio%' OR lower(provider) LIKE 'vllm%' OR lower(provider) LIKE 'local%' THEN 0 ELSE (tokens_in + tokens_out) END), 0)::bigint,
-			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') OR lower(provider) LIKE 'llama%' OR lower(provider) LIKE 'lmstudio%' OR lower(provider) LIKE 'vllm%' OR lower(provider) LIKE 'local%' THEN (tokens_in + tokens_out) ELSE 0 END), 0)::bigint
+			COALESCE(SUM(CASE WHEN is_local THEN 0 ELSE (tokens_in + tokens_out) END), 0)::bigint,
+			COALESCE(SUM(CASE WHEN is_local THEN (tokens_in + tokens_out) ELSE 0 END), 0)::bigint
 		FROM ai_calls
 		WHERE user_id = $1 AND created_at >= $2
 	`, userID, since).Scan(&sum.Calls, &sum.CloudTokens, &sum.LocalTokens)

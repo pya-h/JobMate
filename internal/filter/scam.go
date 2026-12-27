@@ -20,6 +20,7 @@ const (
 	rdapMinAgeDays  = 90
 	rdapCacheTTL    = 30 * 24 * time.Hour
 	rdapNotFoundTTL = 24 * time.Hour
+	maxRDAPCache    = 2048
 )
 
 var (
@@ -105,6 +106,9 @@ func (c *RDAPChecker) DomainAgeDays(ctx context.Context, rawDomain string) (int,
 	ent, shouldCache := c.fetchRDAPEntry(ctx, endpoint, now)
 	if shouldCache {
 		c.mu.Lock()
+		if len(c.cache) >= maxRDAPCache {
+			clear(c.cache)
+		}
 		c.cache[dom] = ent
 		c.mu.Unlock()
 	}
@@ -194,12 +198,24 @@ func DetectScamFlags(ctx context.Context, job domain.NormalizedJob, rdap *RDAPCh
 	// Unrealistic high pay band combined with short vague boilerplate.
 	if job.CompensationParsed != nil {
 		maxPay := job.CompensationParsed.Max
-		if strings.EqualFold(job.CompensationParsed.Period, "hour") || strings.EqualFold(job.CompensationParsed.Period, "hr") {
-			if maxPay >= 250 && len(job.RawDescription) < 250 {
-				add("unrealistic_pay_vague_jd")
+		period := strings.ToLower(strings.TrimSpace(job.CompensationParsed.Period))
+		cur := strings.ToUpper(strings.TrimSpace(job.CompensationParsed.Currency))
+		highUnitCurrency := cur == "" || cur == "USD" || cur == "EUR" || cur == "GBP" || cur == "CAD" || cur == "AUD" || cur == "CHF"
+		if highUnitCurrency {
+			switch period {
+			case "hour", "hr", "hourly":
+				if maxPay >= 250 && len(job.RawDescription) < 250 {
+					add("unrealistic_pay_vague_jd")
+				}
+			case "month", "monthly":
+				if maxPay >= 40_000 && len(job.RawDescription) < 300 {
+					add("unrealistic_pay_vague_jd")
+				}
+			case "", "year", "annual", "yearly":
+				if maxPay >= 450_000 && len(job.RawDescription) < 300 {
+					add("unrealistic_pay_vague_jd")
+				}
 			}
-		} else if maxPay >= 450_000 && len(job.RawDescription) < 300 {
-			add("unrealistic_pay_vague_jd")
 		}
 	}
 	if rdap != nil && dom != "" {

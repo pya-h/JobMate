@@ -87,7 +87,7 @@ func (s *PostgresStore) SearchMemory(ctx context.Context, userID int64, kind, qu
 func (s *PostgresStore) DeleteMemoryBySourcePrefix(ctx context.Context, userID int64, kind, prefix string) error {
 	_, err := s.pool.Exec(ctx, `
 		DELETE FROM memory_entries
-		WHERE user_id = $1 AND kind = $2 AND source_ref LIKE $3 || '%'
+		WHERE user_id = $1 AND kind = $2 AND starts_with(source_ref, $3)
 	`, userID, kind, prefix)
 	if err != nil {
 		return domain.NewError(domain.ErrKindTransport, "store.DeleteMemoryBySourcePrefix", "delete stale memory entries", err)
@@ -107,9 +107,13 @@ func (s *PostgresStore) UpsertPendingQuestion(ctx context.Context, userID int64,
 	if status == "" {
 		status = "pending"
 	}
+	createdAt := q.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = time.Now().UTC()
+	}
 	_, err = s.pool.Exec(ctx, `
-		INSERT INTO pending_questions (id, user_id, question_key, question, context, job_id, options, answer, status, persist_to_kb)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+		INSERT INTO pending_questions (id, user_id, question_key, question, context, job_id, options, answer, status, persist_to_kb, created_at, answered_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)
 		ON CONFLICT (user_id, id) DO UPDATE SET
 			question_key = EXCLUDED.question_key,
 			question = EXCLUDED.question,
@@ -117,8 +121,9 @@ func (s *PostgresStore) UpsertPendingQuestion(ctx context.Context, userID int64,
 			job_id = EXCLUDED.job_id,
 			options = EXCLUDED.options,
 			status = CASE WHEN pending_questions.status = 'answered' THEN pending_questions.status ELSE EXCLUDED.status END,
-			persist_to_kb = EXCLUDED.persist_to_kb
-	`, q.ID, userID, q.QuestionKey, q.Question, q.Context, q.JobID, optsJSON, q.Answer, status, q.PersistToKB)
+			persist_to_kb = EXCLUDED.persist_to_kb,
+			answered_at = COALESCE(pending_questions.answered_at, EXCLUDED.answered_at)
+	`, q.ID, userID, q.QuestionKey, q.Question, q.Context, q.JobID, optsJSON, q.Answer, status, q.PersistToKB, createdAt, q.AnsweredAt)
 	if err != nil {
 		return domain.NewError(domain.ErrKindTransport, "store.UpsertPendingQuestion", "upsert pending question", err)
 	}

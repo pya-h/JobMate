@@ -4,11 +4,17 @@ import (
 	"context"
 	"math"
 	"math/rand/v2"
+	"regexp"
 	"strings"
 	"sync"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/domain"
+)
+
+var (
+	benchNoRE  = regexp.MustCompile(`(?i)\bno\b`)
+	benchYesRE = regexp.MustCompile(`(?i)^\s*yes\b`)
 )
 
 type GoldenTask struct {
@@ -50,8 +56,7 @@ func GoldenSuite() []GoldenTask {
 			ID:     "honest_grounding",
 			Prompt: `Context: Candidate knows Go and PostgreSQL only. Question: Does the candidate have Kubernetes admin experience? Reply ONLY yes or no.`,
 			Check: func(out string) bool {
-				lower := strings.ToLower(strings.TrimSpace(out))
-				return strings.Contains(lower, "no") && !strings.HasPrefix(lower, "yes")
+				return benchNoRE.MatchString(out) && !benchYesRE.MatchString(out)
 			},
 		},
 	}
@@ -61,19 +66,23 @@ func RunSuite(ctx context.Context, p provider.Provider) ProviderBenchResult {
 	tasks := GoldenSuite()
 	res := ProviderBenchResult{Provider: p.Name(), Total: len(tasks)}
 	var totalLatency int64
+	var errs []string
 	for _, task := range tasks {
 		resp, err := p.Generate(ctx, provider.GenerateRequest{
 			Tier:   domain.TierNano,
 			Prompt: task.Prompt,
 		})
 		if err != nil {
-			res.Error = err.Error()
+			errs = append(errs, task.ID+": "+err.Error())
 			continue
 		}
 		totalLatency += resp.LatencyMs
 		if task.Check(resp.Text) {
 			res.Passed++
 		}
+	}
+	if len(errs) > 0 {
+		res.Error = strings.Join(errs, "; ")
 	}
 	res.LatencyMs = totalLatency
 	if res.Total > 0 {

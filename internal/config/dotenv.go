@@ -30,10 +30,27 @@ func LoadDotEnv(path string) error {
 	if err != nil {
 		return fmt.Errorf("parse %s: %w", path, err)
 	}
+	// Snapshot keys already set in the process environment so duplicate lines
+	// within the same .env file resolve last-wins without overriding caller env.
+	existing := make(map[string]bool, len(vars))
+	deduped := make([]EnvVar, 0, len(vars))
+	pos := make(map[string]int, len(vars))
 	for _, kv := range vars {
-		if _, exists := os.LookupEnv(kv.Key); exists {
+		if _, seen := existing[kv.Key]; !seen {
+			_, present := os.LookupEnv(kv.Key)
+			existing[kv.Key] = present
+		}
+		if existing[kv.Key] {
 			continue
 		}
+		if idx, ok := pos[kv.Key]; ok {
+			deduped[idx] = kv
+			continue
+		}
+		pos[kv.Key] = len(deduped)
+		deduped = append(deduped, kv)
+	}
+	for _, kv := range deduped {
 		if err := os.Setenv(kv.Key, kv.Value); err != nil {
 			return fmt.Errorf("set env %s from %s: %w", kv.Key, path, err)
 		}
