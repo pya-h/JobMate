@@ -1,0 +1,1006 @@
+(() => {
+  "use strict";
+
+  const state = {
+    view: "workspace",
+    user: "default",
+    token: sessionStorage.getItem("jobmate_token") || "",
+    authRequired: false,
+    bucket: "pending",
+    previewTab: "resume",
+    selectedSlug: null,
+    selectedBundle: null,
+    catalog: { version: "", commands: [] },
+    sseAbort: null,
+    objectURLs: [],
+  };
+
+  const VIEW_META = {
+    workspace: ["Workspace, KB & Memory", "Knowledge base ingestion, portfolio mining, facts, providers, and backups."],
+    discover: ["Discover & Jobs", "Run discovery, refresh sources, pull registry packs, inspect scores and eligibility."],
+    deliverables: ["Run & Deliverables", "Monitor SSE runs, preview resumes/PDFs, ATS scorecards, Humanizer feedback, and reports."],
+    help: ["Help & CLI Catalog", "Live command metadata exported directly from the running JobMate binary."],
+  };
+
+  const RECIPES = [
+    ["Daily discovery & eval", "jobmate discover && jobmate evaluate && jobmate digest"],
+    ["Single URL pipeline", "jobmate job https://boards.greenhouse.io/company/jobs/12345"],
+    ["Benchmark AI providers", "jobmate providers bench --json"],
+    ["Add custom feed source", "jobmate sources add https://example.com/jobs.xml --adapter rss_atom"],
+    ["Import LinkedIn CSV export", "jobmate kb import && jobmate collect"],
+    ["Audit & inspect provenance", "jobmate audit <slug>"],
+    ["Generate offline prep guide", "jobmate prep <slug>"],
+    ["Streaming backup round-trip", "jobmate db export --out backup.tar.zst && jobmate db import --in backup.tar.zst"],
+    ["Multi-user scripting", "jobmate --user alice --json status"],
+    ["Run server on LAN/Tailscale", "JOBMATE_SERVER_TOKEN=<secret> jobmate serve --host 0.0.0.0 --port 7420"],
+  ];
+
+  const $ = (id) => document.getElementById(id);
+
+  function el(tag, attrs = {}, children = []) {
+    const node = document.createElement(tag);
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "class") node.className = v;
+      else if (k === "text") node.textContent = v;
+      else if (k.startsWith("on") && typeof v === "function") node.addEventListener(k.slice(2), v);
+      else if (v !== null && v !== undefined && v !== false) node.setAttribute(k, String(v));
+    }
+    for (const child of children) {
+      if (child === null || child === undefined) continue;
+      node.appendChild(typeof child === "string" ? document.createTextNode(child) : child);
+    }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function revokeObjectURLs() {
+    for (const u of state.objectURLs) URL.revokeObjectURL(u);
+    state.objectURLs = [];
+  }
+
+  function toast(msg, isErr = false) {
+    const area = $("toast-area");
+    area.textContent = msg;
+    area.className = isErr ? "toast err" : "toast";
+    setTimeout(() => area.classList.add("hidden"), 4500);
+  }
+
+  function apiURL(path, params = {}) {
+    const u = new URL(path, window.location.origin);
+    if (!params.user) u.searchParams.set("user", state.user);
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== "") u.searchParams.set(k, String(v));
+    }
+    return u.pathname + u.search;
+  }
+
+  function authHeaders(extra = {}) {
+    const h = { ...extra };
+    if (state.token) h["Authorization"] = `Bearer ${state.token}`;
+    return h;
+  }
+
+  async function apiFetch(path, opts = {}) {
+    const { params, json, headers, ...rest } = opts;
+    const h = authHeaders(headers || {});
+    let body = rest.body;
+    if (json !== undefined) {
+      h["Content-Type"] = "application/json";
+      body = JSON.stringify(json);
+    }
+    const res = await fetch(apiURL(path, params), { ...rest, headers: h, body });
+    if (res.status === 401) {
+      state.authRequired = true;
+      showAuthModal("Valid Bearer token required.");
+      throw new Error("Unauthorized");
+    }
+    const ct = res.headers.get("Content-Type") || "";
+    const isJSON = ct.includes("application/json");
+    if (!res.ok) {
+      let msg = `${res.status} ${res.statusText}`;
+      if (isJSON) {
+        try {
+          const data = await res.json();
+          if (data.error) msg = data.error;
+        } catch {}
+      }
+      throw new Error(msg);
+    }
+    if (isJSON) return res.json();
+    return res;
+  }
+
+  function showAuthModal(errMsg = "") {
+    $("auth-modal").classList.remove("hidden");
+    const e = $("auth-modal-err");
+    if (errMsg) {
+      e.textContent = errMsg;
+      e.classList.remove("hidden");
+    } else {
+      e.classList.add("hidden");
+    }
+    $("logout-token-btn").classList.toggle("hidden", !state.token);
+  }
+
+  function hideAuthModal() {
+    $("auth-modal").classList.add("hidden");
+    $("logout-token-btn").classList.toggle("hidden", !state.token);
+  }
+
+  function badgeClass(val) {
+    const s = String(val || "").toUpperCase();
+    if (s === "OK" || s === "ELIGIBLE" || s === "APPLIED" || s === "HEALTHY" || s === "ACTIVE" || s === "TRUE") return "badge ok";
+    if (s.includes("WARN") || s.includes("NEED") || s.includes("PENDING") || s.includes("DEGRADED") || s.includes("AWAITING") || s.includes("UNCONF")) return "badge warn";
+    if (s.includes("ERR") || s.includes("INELIG") || s.includes("BLOCK") || s.includes("FAIL") || s.includes("PRUN") || s.includes("DEAD") || s.includes("UNREACH")) return "badge err";
+    return "badge info";
+  }
+
+  function switchView(name) {
+    state.view = name;
+    document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
+    document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
+    const [title, sub] = VIEW_META[name] || VIEW_META.workspace;
+    $("view-title").textContent = title;
+    $("view-subtitle").textContent = sub;
+    refreshCurrentView();
+  }
+
+  async function refreshCurrentView() {
+    try {
+      if (state.view === "workspace") await loadWorkspaceView();
+      else if (state.view === "discover") await loadDiscoverView();
+      else if (state.view === "deliverables") await loadDeliverablesView();
+      else if (state.view === "help") await loadHelpView();
+    } catch (err) {
+      if (err.message !== "Unauthorized") toast(err.message, true);
+    }
+  }
+
+  // --- SSE STREAM ---
+  async function connectSSE() {
+    if (state.sseAbort) state.sseAbort.abort();
+    const ctrl = new AbortController();
+    state.sseAbort = ctrl;
+    try {
+      const res = await fetch(apiURL("/api/v1/events", { replay: "1" }), {
+        headers: authHeaders(),
+        signal: ctrl.signal,
+      });
+      if (!res.ok || !res.body) throw new Error("SSE HTTP " + res.status);
+      $("sse-dot").className = "status-dot on";
+      $("sse-label").textContent = "Stream connected";
+
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = "";
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const parts = buf.split("\n\n");
+        buf = parts.pop() || "";
+        for (const block of parts) {
+          const dataLine = block.split("\n").find((l) => l.startsWith("data: "));
+          if (!dataLine) continue;
+          try {
+            const ev = JSON.parse(dataLine.slice(6));
+            appendSSELog(ev);
+          } catch {}
+        }
+      }
+    } catch (err) {
+      if (err.name === "AbortError") return;
+      $("sse-dot").className = "status-dot off";
+      $("sse-label").textContent = "Stream reconnecting...";
+      setTimeout(() => {
+        if (state.sseAbort === ctrl) connectSSE();
+      }, 3000);
+    }
+  }
+
+  function appendSSELog(ev) {
+    const box = $("sse-log");
+    const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : "";
+    const line = `[${ts}] [${ev.kind || "event"}${ev.stage ? ":" + ev.stage : ""}] ${ev.message || ""}\n`;
+    if (box.textContent === "Waiting for pipeline events...") box.textContent = "";
+    box.textContent += line;
+    box.scrollTop = box.scrollHeight;
+  }
+
+  // --- VIEW 1: WORKSPACE, KB & MEMORY ---
+  async function loadWorkspaceView() {
+    const [status, staged, questions, projects, problems, providers] = await Promise.all([
+      apiFetch("/api/v1/status"),
+      apiFetch("/api/v1/kb/staged"),
+      apiFetch("/api/v1/questions"),
+      apiFetch("/api/v1/projects"),
+      apiFetch("/api/v1/problems"),
+      apiFetch("/api/v1/providers"),
+    ]);
+
+    const kpis = $("status-kpis");
+    clear(kpis);
+    const items = [
+      ["Workspace", status.workspace_exists ? "Ready" : "Missing", status.user_slug],
+      ["Database", status.db_state, status.schema_version ? `v${status.schema_version}` : (status.db_error || "offline mode")],
+      ["Jobs Discovered", String(status.discovered_jobs_count || 0), "stored candidates"],
+      ["Pending Bundles", String(status.pending_count || 0), `${status.awaiting_approval_count || 0} awaiting approval`],
+      ["Applied", String(status.applied_count || 0), "output/applied"],
+      ["Active Providers", String(status.active_providers_count || 0), `${status.pending_questions_count || 0} open questions`],
+    ];
+    for (const [label, val, sub] of items) {
+      kpis.appendChild(el("div", { class: "kpi-card" }, [
+        el("div", { class: "kpi-label", text: label }),
+        el("div", { class: "kpi-value", text: val }),
+        el("div", { class: "kpi-sub", text: sub }),
+      ]));
+    }
+
+    const sl = $("staged-kb-list");
+    clear(sl);
+    const sfiles = staged.files || [];
+    if (!sfiles.length) {
+      sl.appendChild(el("li", { class: "muted", text: "No files staged yet." }));
+    } else {
+      for (const f of sfiles) {
+        sl.appendChild(el("li", {}, [
+          el("span", { text: f }),
+          el("button", {
+            class: "btn btn-sm btn-danger",
+            text: "Remove",
+            onclick: async () => {
+              await apiFetch(`/api/v1/kb/staged/${f.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" });
+              toast("Removed staged file");
+              loadWorkspaceView();
+            },
+          }),
+        ]));
+      }
+    }
+
+    const ql = $("pending-questions-list");
+    clear(ql);
+    const qs = questions.questions || [];
+    if (!qs.length) {
+      ql.appendChild(el("div", { class: "muted small", text: "No open questions." }));
+    } else {
+      for (const q of qs) {
+        const inp = el("input", { class: "input input-sm", type: "text", placeholder: "Your answer..." });
+        ql.appendChild(el("div", { class: "list-card" }, [
+          el("strong", { text: q.question }),
+          q.context ? el("div", { class: "muted small", text: q.context }) : null,
+          el("div", { class: "inline-row" }, [
+            inp,
+            el("button", {
+              class: "btn btn-sm btn-primary",
+              text: "Save",
+              onclick: async () => {
+                if (!inp.value.trim()) return;
+                await apiFetch(`/api/v1/questions/${encodeURIComponent(q.id)}/answer`, {
+                  method: "POST",
+                  json: { answer: inp.value.trim(), confirmed: true },
+                });
+                toast("Question answered");
+                loadWorkspaceView();
+              },
+            }),
+          ]),
+        ]));
+      }
+    }
+
+    renderProjects(projects.projects || []);
+    renderProblems(problems.problems || []);
+    renderProviders(providers.providers || []);
+  }
+
+  function renderProjects(list) {
+    const box = $("projects-list");
+    clear(box);
+    if (!list.length) {
+      box.appendChild(el("div", { class: "muted small", text: "No proud projects yet." }));
+      return;
+    }
+    for (const p of list) {
+      box.appendChild(el("div", { class: "list-card" }, [
+        el("div", { class: "inline-row space-between" }, [
+          el("strong", { text: p.title || p.id }),
+          el("button", {
+            class: "btn btn-sm btn-danger",
+            text: "Delete",
+            onclick: async () => {
+              await apiFetch(`/api/v1/projects/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+              toast("Project removed");
+              loadWorkspaceView();
+            },
+          }),
+        ]),
+        p.summary ? el("div", { class: "small", text: p.summary }) : null,
+        el("div", { class: "muted small", text: [(p.stack || []).join(", "), p.repo_url || ""].filter(Boolean).join(" • ") }),
+      ]));
+    }
+  }
+
+  function renderProblems(list) {
+    const box = $("problems-list");
+    clear(box);
+    if (!list.length) {
+      box.appendChild(el("div", { class: "muted small", text: "No solved problems yet." }));
+      return;
+    }
+    for (const p of list) {
+      box.appendChild(el("div", { class: "list-card" }, [
+        el("div", { class: "inline-row space-between" }, [
+          el("strong", { text: p.title || p.id }),
+          el("button", {
+            class: "btn btn-sm btn-danger",
+            text: "Delete",
+            onclick: async () => {
+              await apiFetch(`/api/v1/problems/${encodeURIComponent(p.id)}`, { method: "DELETE" });
+              toast("Problem removed");
+              loadWorkspaceView();
+            },
+          }),
+        ]),
+        p.root_cause ? el("div", { class: "small", text: `Root cause: ${p.root_cause}` }) : null,
+        p.solution_and_tradeoffs ? el("div", { class: "small", text: `Fix: ${p.solution_and_tradeoffs}` }) : null,
+        p.impact ? el("div", { class: "muted small", text: `Impact: ${p.impact}` }) : null,
+      ]));
+    }
+  }
+
+  function renderProviders(list) {
+    const tbody = $("providers-tbody");
+    clear(tbody);
+    if (!list.length) {
+      tbody.appendChild(el("tr", {}, [el("td", { colspan: "4", class: "muted", text: "No providers configured." })]));
+      return;
+    }
+    for (const p of list) {
+      tbody.appendChild(el("tr", {}, [
+        el("td", { text: p.name || "" }),
+        el("td", { text: p.kind || "" }),
+        el("td", {}, [el("span", { class: badgeClass(p.active ? "active" : "off"), text: p.active ? "active" : "inactive" })]),
+        el("td", { class: "muted", text: p.reason || p.base_url || "" }),
+      ]));
+    }
+  }
+
+  // --- VIEW 2: DISCOVER & JOBS ---
+  async function loadDiscoverView() {
+    const [sources, jobs] = await Promise.all([
+      apiFetch("/api/v1/sources"),
+      apiFetch("/api/v1/jobs", {
+        params: {
+          q: $("job-filter-query").value.trim(),
+          eligibility: $("job-filter-elig").value,
+          min_score: $("job-filter-minscore").value.trim(),
+          scam: $("job-filter-scam").checked ? "1" : "",
+          agency: $("job-filter-agency").checked ? "1" : "",
+          limit: 150,
+        },
+      }),
+    ]);
+    const slist = sources.sources || [];
+    $("sources-summary").textContent = `${slist.length} registered source(s)`;
+    const stbody = $("sources-tbody");
+    clear(stbody);
+    for (const s of slist.slice(0, 60)) {
+      stbody.appendChild(el("tr", {}, [
+        el("td", { text: s.id || s.endpoint_url }),
+        el("td", { text: s.adapter || "" }),
+        el("td", {}, [el("span", { class: badgeClass(s.status), text: s.status || "active" })]),
+        el("td", { text: typeof s.health_score === "number" ? s.health_score.toFixed(2) : "-" }),
+        el("td", {}, [
+          el("button", {
+            class: "btn btn-sm",
+            text: "Test",
+            onclick: async () => {
+              const res = await apiFetch("/api/v1/sources/test", { method: "POST", json: { id_or_url: s.id || s.endpoint_url } });
+              const out = $("discover-output");
+              out.classList.remove("hidden");
+              out.textContent = JSON.stringify(res, null, 2);
+            },
+          }),
+        ]),
+      ]));
+    }
+
+    const jtbody = $("jobs-tbody");
+    clear(jtbody);
+    const jlist = jobs.jobs || [];
+    if (!jlist.length) {
+      jtbody.appendChild(el("tr", {}, [el("td", { colspan: "5", class: "muted", text: "No matching jobs. Run Discover or add a single URL." })]));
+      return;
+    }
+    for (const item of jlist) {
+      const j = item.job || {};
+      const ev = item.evaluation || null;
+      const flags = [];
+      if (ev && ev.agency_flag) flags.push(el("span", { class: "badge warn", text: "agency" }));
+      if (ev && ev.scam_flags && ev.scam_flags.length) flags.push(el("span", { class: "badge err", text: `scam:${ev.scam_flags.length}` }));
+
+      jtbody.appendChild(el("tr", {}, [
+        el("td", {}, [
+          el("strong", { text: j.title || "(untitled)" }),
+          el("div", { class: "muted small", text: `${j.company || "Unknown"} • ${j.location_raw || j.work_mode || ""}` }),
+        ]),
+        el("td", { text: ev ? ev.score_total.toFixed(3) : "-" }),
+        el("td", {}, [ev ? el("span", { class: badgeClass(ev.eligibility_status), text: ev.eligibility_status }) : el("span", { class: "badge", text: "UNSCORED" })]),
+        el("td", {}, flags.length ? flags : [el("span", { class: "muted", text: "-" })]),
+        el("td", {}, [
+          el("button", {
+            class: "btn btn-sm",
+            text: "Why",
+            onclick: () => loadWhy(j.canonical_id || j.apply_url),
+          }),
+        ]),
+      ]));
+    }
+  }
+
+  async function loadWhy(idOrURL) {
+    const panel = $("why-panel");
+    panel.textContent = "Loading explanation...";
+    try {
+      const res = await apiFetch("/api/v1/jobs/why", { params: { id: idOrURL } });
+      panel.textContent = JSON.stringify(res, null, 2);
+    } catch (err) {
+      panel.textContent = "Error: " + err.message;
+    }
+  }
+
+  // --- VIEW 3: RUN & DELIVERABLES ---
+  async function loadDeliverablesView() {
+    const listBox = $("bundles-list");
+    clear(listBox);
+    if (state.bucket === "reports") {
+      const res = await apiFetch("/api/v1/reports");
+      const reps = res.reports || [];
+      if (!reps.length) {
+        listBox.appendChild(el("div", { class: "muted small", text: "No run reports generated yet." }));
+        return;
+      }
+      for (const r of reps) {
+        const name = (r.report_path || "").split("/").pop() || "report.md";
+        listBox.appendChild(el("div", {
+          class: "list-card clickable",
+          onclick: () => inspectReport(name, r),
+        }, [
+          el("strong", { text: name }),
+          el("div", { class: "muted small", text: `Applied: ${r.applied_count || 0} • Pending: ${r.pending_count || 0} • Rejected: ${r.rejected_count || 0}` }),
+        ]));
+      }
+      return;
+    }
+
+    const res = await apiFetch("/api/v1/applications", { params: { bucket: state.bucket } });
+    const apps = res.applications || [];
+    if (!apps.length) {
+      listBox.appendChild(el("div", { class: "muted small", text: `No bundles in ${state.bucket}/.` }));
+      return;
+    }
+    for (const a of apps) {
+      listBox.appendChild(el("div", {
+        class: "list-card clickable" + (state.selectedSlug === a.slug ? " selected" : ""),
+        onclick: () => inspectBundle(a.slug),
+      }, [
+        el("div", { class: "inline-row space-between" }, [
+          el("strong", { text: a.role || a.slug }),
+          el("span", { class: badgeClass(a.state), text: a.state }),
+        ]),
+        el("div", { class: "muted small", text: [a.company || "", a.ats_score ? `ATS ${a.ats_score}/100` : "", a.blocker || ""].filter(Boolean).join(" • ") }),
+      ]));
+    }
+    if (state.selectedSlug && apps.some((a) => a.slug === state.selectedSlug)) {
+      await inspectBundle(state.selectedSlug);
+    }
+  }
+
+  async function inspectReport(fileName, rep) {
+    state.selectedSlug = null;
+    state.selectedBundle = null;
+    $("inspector-title").textContent = fileName;
+    $("inspector-meta").textContent = `Run ID: ${rep.run_id || "-"} • Applied ${rep.applied_count || 0} • Pending ${rep.pending_count || 0}`;
+    clear($("bundle-score-strip"));
+    document.querySelectorAll("#bundle-actions button").forEach((b) => b.classList.add("hidden"));
+    const pane = $("preview-pane");
+    clear(pane);
+    try {
+      const resp = await apiFetch(`/api/v1/reports/files/${encodeURIComponent(fileName)}`);
+      const text = await resp.text();
+      pane.appendChild(el("div", { class: "output-box", text }));
+    } catch {
+      pane.appendChild(el("div", { class: "output-box", text: JSON.stringify(rep, null, 2) }));
+    }
+  }
+
+  async function inspectBundle(slug) {
+    state.selectedSlug = slug;
+    const details = await apiFetch(`/api/v1/applications/${encodeURIComponent(slug)}`);
+    state.selectedBundle = details;
+    const s = details.summary || {};
+    $("inspector-title").textContent = s.role || slug;
+    $("inspector-meta").textContent = `${s.company || "Company"} • ${s.bucket}/ • ${s.state}${s.blocker ? " • " + s.blocker : ""}`;
+
+    const isPending = s.bucket === "pending";
+    const isApplied = s.bucket === "applied";
+    $("btn-bundle-approve").classList.toggle("hidden", !isPending);
+    $("btn-bundle-decline").classList.toggle("hidden", !isPending);
+    $("btn-bundle-mark-applied").classList.toggle("hidden", isApplied);
+    $("btn-bundle-archive").classList.toggle("hidden", s.bucket === "archive");
+    $("btn-bundle-prep").classList.remove("hidden");
+    $("btn-bundle-audit").classList.remove("hidden");
+
+    const strip = $("bundle-score-strip");
+    clear(strip);
+    const atsTotal = details.audit?.ats_score?.total ?? s.ats_score ?? 0;
+    const qaPassed = details.audit?.passed ?? s.qa_passed;
+    const pdfPages = details.audit?.pdf?.page_count;
+    const humFixes = details.audit?.humanizer?.fixes ?? 0;
+    strip.appendChild(el("span", { class: badgeClass(atsTotal >= 75 ? "ok" : "warn"), text: `ATS ${atsTotal}/100` }));
+    strip.appendChild(el("span", { class: badgeClass(qaPassed ? "ok" : "err"), text: qaPassed ? "QA PASS" : "QA ISSUES" }));
+    if (pdfPages) strip.appendChild(el("span", { class: badgeClass(pdfPages === 1 ? "ok" : "warn"), text: `PDF ${pdfPages} page` }));
+    strip.appendChild(el("span", { class: "badge info", text: `Humanizer fixes: ${humFixes}` }));
+    if (s.has_prep_app) {
+      strip.appendChild(el("button", {
+        class: "btn btn-sm",
+        text: "Open Prep App",
+        onclick: () => openFileBlob(`/api/v1/applications/${encodeURIComponent(slug)}/files/prep-app/index.html`),
+      }));
+    }
+
+    renderPreviewTab();
+  }
+
+  async function fetchPreviewBlobURL(filePath) {
+    const res = await fetch(apiURL(filePath), { headers: authHeaders() });
+    if (!res.ok) throw new Error("Preview unavailable (" + res.status + ")");
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    state.objectURLs.push(url);
+    return url;
+  }
+
+  async function openFileBlob(filePath) {
+    if (!state.token) {
+      window.open(apiURL(filePath), "_blank", "noopener");
+      return;
+    }
+    const url = await fetchPreviewBlobURL(filePath);
+    window.open(url, "_blank", "noopener");
+  }
+
+  async function renderPreviewTab() {
+    revokeObjectURLs();
+    document.querySelectorAll("#preview-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === state.previewTab));
+    const pane = $("preview-pane");
+    clear(pane);
+    const d = state.selectedBundle;
+    if (!d) return;
+    const s = d.summary || {};
+    const slug = s.slug;
+
+    try {
+      if (state.previewTab === "resume") {
+        const file = s.has_resume_pdf ? "resume.pdf" : (s.files || []).includes("resume.html") ? "resume.html" : null;
+        if (!file) {
+          pane.appendChild(el("div", { class: "muted", text: "No resume file found in bundle." }));
+          return;
+        }
+        const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/${file}`;
+        const src = state.token ? await fetchPreviewBlobURL(path) : apiURL(path);
+        pane.appendChild(el("iframe", { class: "preview-frame", src, title: "Resume Preview" }));
+      } else if (state.previewTab === "cover") {
+        const file = s.has_cover_pdf ? "cover-letter.pdf" : (s.files || []).includes("cover-letter.html") ? "cover-letter.html" : null;
+        if (!file) {
+          pane.appendChild(el("div", { class: "muted", text: "No cover letter generated for this role." }));
+          return;
+        }
+        const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/${file}`;
+        const src = state.token ? await fetchPreviewBlobURL(path) : apiURL(path);
+        pane.appendChild(el("iframe", { class: "preview-frame", src, title: "Cover Letter Preview" }));
+      } else if (state.previewTab === "answers") {
+        const ta = el("textarea", { class: "textarea", rows: 16 });
+        ta.value = d.answers_md || "";
+        const learnOut = el("div", { class: "output-box muted small", text: "Edit answers above and click Save & Learn to feed your edits back into the self-improving Humanizer." });
+        pane.appendChild(ta);
+        pane.appendChild(el("div", { class: "inline-row right" }, [
+          el("button", {
+            class: "btn btn-primary",
+            text: "Save & Learn",
+            onclick: async () => {
+              const res = await apiFetch(`/api/v1/applications/${encodeURIComponent(slug)}/answers`, {
+                method: "POST",
+                json: { text: ta.value, model: "" },
+              });
+              d.answers_md = ta.value;
+              learnOut.textContent = "Saved. Learned patterns: " + JSON.stringify(res.learned_patterns || []);
+              toast("Answers saved & fed to Humanizer");
+            },
+          }),
+        ]));
+        pane.appendChild(learnOut);
+      } else if (state.previewTab === "notes") {
+        pane.appendChild(el("div", { class: "output-box", text: d.notes_md || "No notes.md present." }));
+      } else if (state.previewTab === "qa") {
+        const a = d.audit;
+        if (!a) {
+          pane.appendChild(el("div", { class: "muted", text: "Click Audit to compute ATS Scorecard & Humanizer findings." }));
+          return;
+        }
+        pane.appendChild(el("div", { class: "output-box", text: JSON.stringify({ ats_score: a.ats_score, pdf: a.pdf, humanizer: a.humanizer, issues: a.issues, provenance_count: (a.provenance || []).length }, null, 2) }));
+      } else if (state.previewTab === "handoff") {
+        if (s.has_receipt) {
+          const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/submission-receipt.png`;
+          const src = state.token ? await fetchPreviewBlobURL(path) : apiURL(path);
+          pane.appendChild(el("img", { class: "preview-image", src, alt: "Submission Receipt" }));
+        }
+        pane.appendChild(el("div", { class: "output-box", text: d.handoff ? JSON.stringify(d.handoff, null, 2) : "No handoff.json present." }));
+      }
+    } catch (err) {
+      pane.appendChild(el("div", { class: "error-text", text: err.message }));
+    }
+  }
+
+  // --- VIEW 4: HELP & CLI CATALOG ---
+  async function loadHelpView() {
+    if (!state.catalog.commands.length) {
+      state.catalog = await apiFetch("/api/v1/catalog");
+    }
+    $("catalog-version").textContent = `Binary version: ${state.catalog.version || "dev"} • ${(state.catalog.commands || []).length} commands exported live.`;
+    renderCatalog();
+    const rg = $("recipes-grid");
+    clear(rg);
+    for (const [title, cmd] of RECIPES) {
+      rg.appendChild(el("div", { class: "cmd-card" }, [
+        el("strong", { text: title }),
+        el("code", { text: cmd }),
+        el("button", {
+          class: "btn btn-sm",
+          text: "Copy",
+          onclick: async () => {
+            try { await navigator.clipboard.writeText(cmd); toast("Copied command"); } catch {}
+          },
+        }),
+      ]));
+    }
+  }
+
+  function renderCatalog() {
+    const q = $("catalog-search").value.trim().toLowerCase();
+    const grid = $("catalog-grid");
+    clear(grid);
+    const cmds = (state.catalog.commands || []).filter((c) => {
+      if (!q) return true;
+      const hay = `${c.path} ${c.short} ${(c.aliases || []).join(" ")} ${(c.flags || []).map((f) => f.name).join(" ")}`.toLowerCase();
+      return hay.includes(q);
+    });
+    for (const c of cmds) {
+      const card = el("div", { class: "cmd-card" }, [
+        el("div", { class: "inline-row space-between" }, [
+          el("span", { class: "cmd-name", text: c.path }),
+          el("button", {
+            class: "btn btn-sm",
+            text: "Copy",
+            onclick: async () => {
+              try { await navigator.clipboard.writeText(c.path); toast("Copied " + c.path); } catch {}
+            },
+          }),
+        ]),
+        el("div", { class: "small", text: c.short || "" }),
+        c.aliases && c.aliases.length ? el("div", { class: "muted small", text: "Aliases: " + c.aliases.join(", ") }) : null,
+      ]);
+      if (c.flags && c.flags.length) {
+        const flagBox = el("div", {}, c.flags.map((f) => el("div", {
+          class: "flag-row",
+          text: `--${f.name}${f.shorthand ? " (-" + f.shorthand + ")" : ""} [${f.type}${f.default ? "=" + f.default : ""}] ${f.description}`,
+        })));
+        card.appendChild(flagBox);
+      }
+      grid.appendChild(card);
+    }
+  }
+
+  // --- EVENT BINDINGS ---
+  function bindEvents() {
+    document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
+    $("refresh-all-btn").addEventListener("click", refreshCurrentView);
+    $("user-apply-btn").addEventListener("click", () => {
+      const val = $("user-slug-input").value.trim() || "default";
+      state.user = val;
+      toast(`Switched workspace to ${val}`);
+      connectSSE();
+      refreshCurrentView();
+    });
+    $("logout-token-btn").addEventListener("click", () => {
+      state.token = "";
+      sessionStorage.removeItem("jobmate_token");
+      showAuthModal("Token cleared.");
+    });
+    $("auth-token-submit").addEventListener("click", async () => {
+      state.token = $("auth-token-input").value.trim();
+      sessionStorage.setItem("jobmate_token", state.token);
+      try {
+        await apiFetch("/api/v1/status");
+        hideAuthModal();
+        connectSSE();
+        refreshCurrentView();
+      } catch (err) {
+        showAuthModal(err.message);
+      }
+    });
+
+    // Workspace actions
+    $("btn-init-ws").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/init", { method: "POST" });
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("Workspace initialized");
+      loadWorkspaceView();
+    });
+    $("btn-init-kb").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/kb/init", { method: "POST" });
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("KB starter templates created");
+    });
+    $("btn-collect-kb").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/kb/collect", { method: "POST" });
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("KB collected");
+      loadWorkspaceView();
+    });
+    $("btn-lint-kb").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/kb/lint");
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("KB lint complete");
+    });
+    $("btn-stage-upload").addEventListener("click", async () => {
+      const files = $("kb-stage-file").files;
+      if (!files.length) return toast("Select file(s) first", true);
+      for (const f of files) {
+        const fd = new FormData();
+        fd.append("file", f);
+        fd.append("name", f.name);
+        await apiFetch("/api/v1/kb/staged", { method: "POST", body: fd });
+      }
+      toast(`Staged ${files.length} file(s)`);
+      loadWorkspaceView();
+    });
+    $("btn-stage-commit").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/kb/staged/commit", { method: "POST" });
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("Committed staged KB & collected");
+      loadWorkspaceView();
+    });
+    $("btn-zip-upload").addEventListener("click", async () => {
+      const file = $("kb-zip-file").files[0];
+      if (!file) return toast("Select a .zip file first", true);
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await apiFetch("/api/v1/kb/upload-zip", { method: "POST", body: fd });
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("ZIP uploaded & collected");
+      loadWorkspaceView();
+    });
+    $("btn-add-fact").addEventListener("click", async () => {
+      const text = $("add-fact-text").value.trim();
+      if (!text) return;
+      const res = await apiFetch("/api/v1/facts", {
+        method: "POST",
+        json: { text, confirmed: $("add-fact-confirmed").checked },
+      });
+      $("add-fact-result").textContent = JSON.stringify(res, null, 2);
+      $("add-fact-text").value = "";
+      toast("Fact added");
+      loadWorkspaceView();
+    });
+    $("btn-mine-now").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: true, problems: true } });
+      const out = $("mine-result");
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(res, null, 2);
+      toast("Portfolio mining finished");
+      loadWorkspaceView();
+    });
+    $("project-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      const stack = String(fd.get("stack") || "").split(",").map((x) => x.trim()).filter(Boolean);
+      await apiFetch("/api/v1/projects", {
+        method: "POST",
+        json: { title: fd.get("title"), repo_url: fd.get("repo_url"), summary: fd.get("summary"), stack },
+      });
+      e.target.reset();
+      toast("Project added");
+      loadWorkspaceView();
+    });
+    $("problem-form").addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fd = new FormData(e.target);
+      await apiFetch("/api/v1/problems", {
+        method: "POST",
+        json: {
+          title: fd.get("title"),
+          symptom: fd.get("symptom"),
+          root_cause: fd.get("root_cause"),
+          solution_and_tradeoffs: fd.get("solution"),
+          impact: fd.get("impact"),
+        },
+      });
+      e.target.reset();
+      toast("Problem added");
+      loadWorkspaceView();
+    });
+    $("btn-test-providers").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/providers/test", { method: "POST" });
+      const out = $("providers-output");
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(res, null, 2);
+    });
+    $("btn-bench-providers").addEventListener("click", async () => {
+      const res = await apiFetch("/api/v1/providers/bench", { method: "POST" });
+      const out = $("providers-output");
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(res, null, 2);
+    });
+    async function downloadExport(format) {
+      try {
+        const res = await apiFetch("/api/v1/db/export", { params: { format } });
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const a = el("a", { href: url, download: `jobmate-${state.user}.${format}` });
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+        URL.revokeObjectURL(url);
+        toast("DB export downloaded");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    }
+    $("btn-export-zst").addEventListener("click", () => downloadExport("tar.zst"));
+    $("btn-export-json").addEventListener("click", () => downloadExport("json"));
+    $("btn-db-import").addEventListener("click", async () => {
+      const file = $("db-import-file").files[0];
+      if (!file) return toast("Select a backup archive first", true);
+      const fd = new FormData();
+      fd.append("file", file);
+      const res = await apiFetch("/api/v1/db/import", {
+        method: "POST",
+        params: { format: $("db-import-format").value, mode: $("db-import-mode").value },
+        body: fd,
+      });
+      const out = $("db-backup-output");
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(res, null, 2);
+      toast("DB import complete");
+    });
+
+    // Discover actions
+    const runDiscoverAction = async (path, json, msg) => {
+      try {
+        const res = await apiFetch(path, { method: "POST", json });
+        const out = $("discover-output");
+        out.classList.remove("hidden");
+        out.textContent = JSON.stringify(res, null, 2);
+        toast(msg);
+        loadDiscoverView();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+    $("btn-run-discover").addEventListener("click", () => runDiscoverAction("/api/v1/discover", {}, "Discover finished"));
+    $("btn-run-discover-web").addEventListener("click", () => runDiscoverAction("/api/v1/sources/discover-web", { force: true }, "Web source refresh finished"));
+    $("btn-pull-packs").addEventListener("click", () => runDiscoverAction("/api/v1/sources/pull-packs", {}, "Registry packs pulled"));
+    $("btn-run-evaluate").addEventListener("click", () => runDiscoverAction("/api/v1/evaluate", {}, "Evaluation complete"));
+    $("btn-process-single-job").addEventListener("click", () => {
+      const url = $("single-job-url").value.trim();
+      if (!url) return toast("Enter a job URL", true);
+      runDiscoverAction("/api/v1/job", {
+        url,
+        deterministic: $("single-job-deterministic").checked,
+        offline_links: $("single-job-offline").checked,
+      }, "Single job bundle ready");
+    });
+    $("btn-add-source").addEventListener("click", async () => {
+      const url = $("add-source-url").value.trim();
+      if (!url) return;
+      await apiFetch("/api/v1/sources", { method: "POST", json: { url, adapter: $("add-source-adapter").value.trim() } });
+      $("add-source-url").value = "";
+      toast("Source added");
+      loadDiscoverView();
+    });
+    $("btn-filter-jobs").addEventListener("click", loadDiscoverView);
+
+    // Run & deliverables actions
+    $("btn-start-run").addEventListener("click", async () => {
+      try {
+        const res = await apiFetch("/api/v1/run", {
+          method: "POST",
+          json: { apply_mode: $("run-apply-mode").value, unattended: true, async: true },
+        });
+        toast("Run started (" + res.apply_mode + ")");
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    document.querySelectorAll("#bucket-tabs button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.bucket = b.dataset.bucket;
+        document.querySelectorAll("#bucket-tabs button").forEach((x) => x.classList.toggle("active", x === b));
+        loadDeliverablesView();
+      });
+    });
+    document.querySelectorAll("#preview-tabs button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.previewTab = b.dataset.tab;
+        renderPreviewTab();
+      });
+    });
+    $("btn-bundle-approve").addEventListener("click", async () => {
+      if (!state.selectedSlug) return;
+      await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/approve`, { method: "POST", json: { approve: true } });
+      toast("Approved bundle");
+      loadDeliverablesView();
+    });
+    $("btn-bundle-decline").addEventListener("click", async () => {
+      if (!state.selectedSlug) return;
+      await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/approve`, { method: "POST", json: { approve: false } });
+      toast("Declined bundle");
+      loadDeliverablesView();
+    });
+    $("btn-bundle-mark-applied").addEventListener("click", async () => {
+      if (!state.selectedSlug) return;
+      await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/mark`, { method: "POST", json: { state: "applied" } });
+      toast("Marked applied");
+      loadDeliverablesView();
+    });
+    $("btn-bundle-archive").addEventListener("click", async () => {
+      if (!state.selectedSlug) return;
+      await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/mark`, { method: "POST", json: { state: "archived" } });
+      toast("Archived bundle");
+      loadDeliverablesView();
+    });
+    $("btn-bundle-prep").addEventListener("click", async () => {
+      if (!state.selectedSlug) return;
+      await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/prep`, { method: "POST" });
+      toast("Offline prep app generated");
+      inspectBundle(state.selectedSlug);
+    });
+    $("btn-bundle-audit").addEventListener("click", async () => {
+      if (!state.selectedSlug) return;
+      await inspectBundle(state.selectedSlug);
+      state.previewTab = "qa";
+      renderPreviewTab();
+    });
+
+    // Help search
+    $("catalog-search").addEventListener("input", renderCatalog);
+  }
+
+  async function boot() {
+    bindEvents();
+    try {
+      const h = await fetch("/api/v1/health").then((r) => r.json());
+      if (h.default_user) {
+        state.user = h.default_user;
+        $("user-slug-input").value = h.default_user;
+      }
+      state.authRequired = Boolean(h.auth_required);
+      if (state.authRequired && !state.token) {
+        showAuthModal();
+        return;
+      }
+      $("logout-token-btn").classList.toggle("hidden", !state.token);
+      connectSSE();
+      refreshCurrentView();
+    } catch (err) {
+      toast("Failed to connect to server: " + err.message, true);
+    }
+  }
+
+  document.addEventListener("DOMContentLoaded", boot);
+})();

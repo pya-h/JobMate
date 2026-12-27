@@ -629,15 +629,13 @@ func (s *Service) ExportDB(ctx context.Context, userSlug, format string, w io.Wr
 	if err != nil {
 		return backup.Manifest{}, err
 	}
-	dsn, ok := cfg.ResolveDatabaseURL(s.getenv)
-	if !ok {
-		return backup.Manifest{}, domain.NewError(domain.ErrKindValidationFailed, "app.ExportDB", "JOBMATE_DATABASE_URL not set", domain.ErrValidationFailed)
-	}
-	pg, err := store.OpenPostgres(ctx, dsn, cfg.Database.MaxConns)
+	pg, owned, err := s.openPostgresForBackup(ctx, cfg, "app.ExportDB")
 	if err != nil {
-		return backup.Manifest{}, fmt.Errorf("open postgres for export: %w", err)
+		return backup.Manifest{}, err
 	}
-	defer pg.Close()
+	if owned {
+		defer pg.Close()
+	}
 
 	ver, err := pg.SchemaVersion(ctx)
 	if err != nil {
@@ -659,15 +657,13 @@ func (s *Service) ImportDB(ctx context.Context, userSlug, format, mode string, r
 	if err != nil {
 		return backup.ImportSummary{}, err
 	}
-	dsn, ok := cfg.ResolveDatabaseURL(s.getenv)
-	if !ok {
-		return backup.ImportSummary{}, domain.NewError(domain.ErrKindValidationFailed, "app.ImportDB", "JOBMATE_DATABASE_URL not set", domain.ErrValidationFailed)
-	}
-	pg, err := store.OpenPostgres(ctx, dsn, cfg.Database.MaxConns)
+	pg, owned, err := s.openPostgresForBackup(ctx, cfg, "app.ImportDB")
 	if err != nil {
-		return backup.ImportSummary{}, fmt.Errorf("open postgres for import: %w", err)
+		return backup.ImportSummary{}, err
 	}
-	defer pg.Close()
+	if owned {
+		defer pg.Close()
+	}
 
 	if _, err := pg.Migrate(ctx); err != nil {
 		return backup.ImportSummary{}, fmt.Errorf("migrate before import: %w", err)
@@ -681,4 +677,19 @@ func (s *Service) ImportDB(ctx context.Context, userSlug, format, mode string, r
 		return backup.ImportSummary{}, fmt.Errorf("import db: %w", err)
 	}
 	return summary, nil
+}
+
+func (s *Service) openPostgresForBackup(ctx context.Context, cfg config.Config, op string) (*store.PostgresStore, bool, error) {
+	if pg, ok := s.store.(*store.PostgresStore); ok && pg != nil {
+		return pg, false, nil
+	}
+	dsn, ok := cfg.ResolveDatabaseURL(s.getenv)
+	if !ok {
+		return nil, false, domain.NewError(domain.ErrKindValidationFailed, op, "JOBMATE_DATABASE_URL not set", domain.ErrValidationFailed)
+	}
+	pg, err := store.OpenPostgres(ctx, dsn, cfg.Database.MaxConns)
+	if err != nil {
+		return nil, false, fmt.Errorf("open postgres: %w", err)
+	}
+	return pg, true, nil
 }

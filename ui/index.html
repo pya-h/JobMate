@@ -1,0 +1,376 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>JobMate</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <div class="shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">JM</div>
+        <div>
+          <div class="brand-name">JobMate</div>
+          <div class="brand-sub">Local-first engine</div>
+        </div>
+      </div>
+
+      <nav class="nav" id="main-nav">
+        <button class="nav-item active" data-view="workspace">
+          <span class="nav-dot"></span>
+          <span>Workspace, KB &amp; Memory</span>
+        </button>
+        <button class="nav-item" data-view="discover">
+          <span class="nav-dot"></span>
+          <span>Discover &amp; Jobs</span>
+        </button>
+        <button class="nav-item" data-view="deliverables">
+          <span class="nav-dot"></span>
+          <span>Run &amp; Deliverables</span>
+        </button>
+        <button class="nav-item" data-view="help">
+          <span class="nav-dot"></span>
+          <span>Help &amp; CLI Catalog</span>
+        </button>
+      </nav>
+
+      <div class="sidebar-footer">
+        <label class="field-label" for="user-slug-input">Workspace User</label>
+        <div class="inline-row">
+          <input id="user-slug-input" class="input input-sm" type="text" value="default" placeholder="default">
+          <button id="user-apply-btn" class="btn btn-sm">Switch</button>
+        </div>
+        <div class="sse-status" id="sse-status">
+          <span class="status-dot off" id="sse-dot"></span>
+          <span id="sse-label">Stream offline</span>
+        </div>
+        <button id="logout-token-btn" class="btn btn-sm btn-ghost hidden">Clear Token</button>
+      </div>
+    </aside>
+
+    <main class="main">
+      <header class="topbar">
+        <div>
+          <h1 id="view-title">Workspace, KB &amp; Memory</h1>
+          <p id="view-subtitle" class="muted">Knowledge base ingestion, portfolio mining, facts, providers, and backups.</p>
+        </div>
+        <div class="topbar-actions">
+          <span id="toast-area" class="toast hidden"></span>
+          <button id="refresh-all-btn" class="btn">Refresh</button>
+        </div>
+      </header>
+
+      <!-- VIEW 1: WORKSPACE, KB & MEMORY -->
+      <section class="view active" id="view-workspace">
+        <div class="kpi-grid" id="status-kpis"></div>
+
+        <div class="card-grid two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>Knowledge Base &amp; Sync</h2>
+              <div class="btn-group">
+                <button class="btn btn-sm" id="btn-init-ws">Init Workspace</button>
+                <button class="btn btn-sm" id="btn-init-kb">Init KB</button>
+                <button class="btn btn-sm btn-primary" id="btn-collect-kb">Collect</button>
+                <button class="btn btn-sm" id="btn-lint-kb">Lint</button>
+              </div>
+            </div>
+            <div id="kb-lint-output" class="output-box muted">Run Collect or Lint to check KB readiness.</div>
+
+            <div class="divider"></div>
+            <h3>File-by-File Staged Upload</h3>
+            <div class="inline-row">
+              <input id="kb-stage-file" class="input" type="file" accept=".md,.html,.htm,.csv,.json" multiple>
+              <button class="btn" id="btn-stage-upload">Stage Files</button>
+              <button class="btn btn-primary" id="btn-stage-commit">Submit &amp; Collect</button>
+            </div>
+            <ul class="item-list" id="staged-kb-list"></ul>
+
+            <div class="divider"></div>
+            <h3>Zip Folder Upload</h3>
+            <div class="inline-row">
+              <input id="kb-zip-file" class="input" type="file" accept=".zip">
+              <button class="btn btn-primary" id="btn-zip-upload">Upload ZIP &amp; Collect</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Add Fact &amp; Pending Q&amp;A</h2>
+            </div>
+            <textarea id="add-fact-text" class="textarea" rows="3" placeholder="Add a fact, preference, reusable form answer, proud project, or solved problem..."></textarea>
+            <div class="inline-row space-between">
+              <label class="checkbox-label"><input type="checkbox" id="add-fact-confirmed" checked> Confirmed</label>
+              <button class="btn btn-primary" id="btn-add-fact">Add Fact</button>
+            </div>
+            <div id="add-fact-result" class="output-box muted">Routed target will appear here.</div>
+
+            <div class="divider"></div>
+            <h3>Pending Questions</h3>
+            <div id="pending-questions-list" class="stack-list"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Proud Projects &amp; Complex Problems</h2>
+            <button class="btn btn-primary" id="btn-mine-now">Mine Now</button>
+          </div>
+          <div id="mine-result" class="output-box muted hidden"></div>
+
+          <div class="card-grid two-col">
+            <div>
+              <h3>Proud Projects</h3>
+              <form id="project-form" class="mini-form">
+                <input class="input input-sm" name="title" placeholder="Project title" required>
+                <input class="input input-sm" name="repo_url" placeholder="Repo URL (optional)">
+                <input class="input input-sm" name="stack" placeholder="Stack comma-separated">
+                <textarea class="textarea textarea-sm" name="summary" rows="2" placeholder="Concise summary"></textarea>
+                <button class="btn btn-sm btn-primary" type="submit">Add Project</button>
+              </form>
+              <div id="projects-list" class="stack-list"></div>
+            </div>
+
+            <div>
+              <h3>Complex Problems</h3>
+              <form id="problem-form" class="mini-form">
+                <input class="input input-sm" name="title" placeholder="Problem title" required>
+                <input class="input input-sm" name="symptom" placeholder="Symptom">
+                <input class="input input-sm" name="root_cause" placeholder="Root cause">
+                <textarea class="textarea textarea-sm" name="solution" rows="2" placeholder="Solution &amp; tradeoffs"></textarea>
+                <input class="input input-sm" name="impact" placeholder="Impact">
+                <button class="btn btn-sm btn-primary" type="submit">Add Problem</button>
+              </form>
+              <div id="problems-list" class="stack-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="card-grid two-col">
+          <div class="card">
+            <div class="card-head">
+              <h2>AI Providers &amp; Quota Status</h2>
+              <div class="btn-group">
+                <button class="btn btn-sm" id="btn-test-providers">Test</button>
+                <button class="btn btn-sm" id="btn-bench-providers">Bench</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Provider</th><th>Kind</th><th>Status</th><th>Detail</th></tr>
+                </thead>
+                <tbody id="providers-tbody"></tbody>
+              </table>
+            </div>
+            <div id="providers-output" class="output-box muted hidden"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Database Export &amp; Import</h2>
+            </div>
+            <p class="muted small">Export scoped user data as streaming Zstandard JSONL (<code>.tar.zst</code>) or readable JSON.</p>
+            <div class="btn-group">
+              <button class="btn btn-primary" id="btn-export-zst">Export .tar.zst</button>
+              <button class="btn" id="btn-export-json">Export .json</button>
+            </div>
+            <div class="divider"></div>
+            <div class="inline-row">
+              <input id="db-import-file" class="input" type="file" accept=".zst,.tar.zst,.json">
+              <select id="db-import-format" class="select">
+                <option value="tar.zst">tar.zst</option>
+                <option value="json">json</option>
+              </select>
+              <select id="db-import-mode" class="select">
+                <option value="merge">merge</option>
+                <option value="replace">replace</option>
+              </select>
+              <button class="btn btn-primary" id="btn-db-import">Import DB</button>
+            </div>
+            <div id="db-backup-output" class="output-box muted hidden"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: DISCOVER & JOBS -->
+      <section class="view" id="view-discover">
+        <div class="card">
+          <div class="card-head">
+            <h2>Discovery Actions &amp; Single URL</h2>
+            <div class="btn-group">
+              <button class="btn btn-primary" id="btn-run-discover">Discover</button>
+              <button class="btn" id="btn-run-discover-web">Discover Web Sources</button>
+              <button class="btn" id="btn-pull-packs">Pull Packs</button>
+              <button class="btn" id="btn-run-evaluate">Evaluate</button>
+            </div>
+          </div>
+          <div class="inline-row">
+            <input id="single-job-url" class="input" type="url" placeholder="https://boards.greenhouse.io/company/jobs/123456">
+            <label class="checkbox-label"><input type="checkbox" id="single-job-deterministic"> Deterministic only</label>
+            <label class="checkbox-label"><input type="checkbox" id="single-job-offline" checked> Offline links</label>
+            <button class="btn btn-primary" id="btn-process-single-job">Process URL</button>
+          </div>
+          <div id="discover-output" class="output-box muted hidden"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head">
+            <h2>Sources Registry</h2>
+            <div class="inline-row">
+              <input id="add-source-url" class="input input-sm" type="url" placeholder="Add source URL...">
+              <input id="add-source-adapter" class="input input-sm" type="text" placeholder="Adapter (optional)">
+              <button class="btn btn-sm btn-primary" id="btn-add-source">Add Source</button>
+            </div>
+          </div>
+          <div id="sources-summary" class="muted small">Loading sources...</div>
+          <div class="table-wrap compact">
+            <table class="data-table">
+              <thead>
+                <tr><th>ID</th><th>Adapter</th><th>Status</th><th>Health</th><th>Action</th></tr>
+              </thead>
+              <tbody id="sources-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="card-grid discover-split">
+          <div class="card">
+            <div class="card-head">
+              <h2>Candidates</h2>
+              <div class="inline-row wrap">
+                <input id="job-filter-query" class="input input-sm" type="search" placeholder="Search title, company...">
+                <select id="job-filter-elig" class="select select-sm">
+                  <option value="">All Eligibility</option>
+                  <option value="ELIGIBLE">ELIGIBLE</option>
+                  <option value="NEEDS_DEEP_RESEARCH">NEEDS_DEEP_RESEARCH</option>
+                  <option value="INELIGIBLE">INELIGIBLE</option>
+                </select>
+                <input id="job-filter-minscore" class="input input-sm narrow" type="number" step="0.05" min="0" max="1" placeholder="Min score">
+                <label class="checkbox-label small"><input type="checkbox" id="job-filter-scam"> Scam only</label>
+                <label class="checkbox-label small"><input type="checkbox" id="job-filter-agency"> Agency only</label>
+                <button class="btn btn-sm" id="btn-filter-jobs">Filter</button>
+              </div>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Role &amp; Company</th><th>Score</th><th>Eligibility</th><th>Flags</th><th>Why</th></tr>
+                </thead>
+                <tbody id="jobs-tbody"></tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Why Breakdown</h2>
+            </div>
+            <div id="why-panel" class="output-box muted">Select a job to inspect score components, matched skills, disqualifiers, and flags.</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: RUN & DELIVERABLES -->
+      <section class="view" id="view-deliverables">
+        <div class="card">
+          <div class="card-head">
+            <h2>Batch Pipeline Runner</h2>
+            <div class="inline-row">
+              <select id="run-apply-mode" class="select select-sm">
+                <option value="prepare_only">prepare_only</option>
+                <option value="confirm_each">confirm_each</option>
+              </select>
+              <button class="btn btn-primary" id="btn-start-run">Start Run</button>
+            </div>
+          </div>
+          <div id="sse-log" class="log-box">Waiting for pipeline events...</div>
+        </div>
+
+        <div class="card-grid bundle-split">
+          <div class="card">
+            <div class="card-head">
+              <h2>Bundles &amp; Reports</h2>
+              <div class="btn-group" id="bucket-tabs">
+                <button class="btn btn-sm active" data-bucket="pending">pending</button>
+                <button class="btn btn-sm" data-bucket="applied">applied</button>
+                <button class="btn btn-sm" data-bucket="archive">archive</button>
+                <button class="btn btn-sm" data-bucket="reports">reports</button>
+              </div>
+            </div>
+            <div id="bundles-list" class="stack-list"></div>
+          </div>
+
+          <div class="card" id="bundle-inspector">
+            <div class="card-head">
+              <div>
+                <h2 id="inspector-title">Select a Bundle or Report</h2>
+                <p id="inspector-meta" class="muted small"></p>
+              </div>
+              <div class="btn-group" id="bundle-actions">
+                <button class="btn btn-sm btn-primary hidden" id="btn-bundle-approve">Approve</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-decline">Decline</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-mark-applied">Mark Applied</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-archive">Archive</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-prep">Generate Prep</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-audit">Audit</button>
+              </div>
+            </div>
+
+            <div class="score-strip" id="bundle-score-strip"></div>
+
+            <div class="tab-bar" id="preview-tabs">
+              <button class="btn btn-sm active" data-tab="resume">Resume</button>
+              <button class="btn btn-sm" data-tab="cover">Cover Letter</button>
+              <button class="btn btn-sm" data-tab="answers">Answers (Humanizer Edit)</button>
+              <button class="btn btn-sm" data-tab="notes">Notes</button>
+              <button class="btn btn-sm" data-tab="qa">ATS &amp; Humanizer</button>
+              <button class="btn btn-sm" data-tab="handoff">Handoff / Receipt</button>
+            </div>
+
+            <div id="preview-pane" class="preview-pane">
+              <p class="muted">Choose a deliverable from the left column to inspect PDF previews, ATS Scorecard, Humanizer report, and inline answers.</p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 4: HELP & CLI CATALOG -->
+      <section class="view" id="view-help">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Auto-Synced CLI Command Catalog</h2>
+              <p class="muted small" id="catalog-version">Loaded dynamically from the running binary.</p>
+            </div>
+            <input id="catalog-search" class="input input-sm" type="search" placeholder="Filter commands or flags...">
+          </div>
+          <div id="catalog-grid" class="catalog-grid"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Workflow Recipes</h2></div>
+          <div id="recipes-grid" class="card-grid two-col"></div>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Auth token modal (shown only when non-loopback server requires Bearer token) -->
+  <div id="auth-modal" class="modal hidden">
+    <div class="modal-card">
+      <h2>Server Token Required</h2>
+      <p class="muted small">This JobMate server requires a <code>JOBMATE_SERVER_TOKEN</code> Bearer token. It is kept only in browser session memory.</p>
+      <input id="auth-token-input" class="input" type="password" placeholder="Paste Bearer token...">
+      <div class="inline-row right">
+        <button id="auth-token-submit" class="btn btn-primary">Connect</button>
+      </div>
+      <div id="auth-modal-err" class="error-text hidden"></div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

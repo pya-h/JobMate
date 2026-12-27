@@ -1,0 +1,229 @@
+package api
+
+import (
+	"context"
+	"fmt"
+	"io/fs"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/pya-h/JobMate/internal/app"
+	"github.com/pya-h/JobMate/internal/workspace"
+)
+
+// Server exposes JobMate's headless app.Service over single-owner HTTP JSON,
+// streaming upload/backup routes, SSE telemetry, and an embedded static UI.
+type Server struct {
+	svc     *app.Service
+	cfg     ServerConfig
+	hub     *EventHub
+	uiFS    fs.FS
+	handler http.Handler
+
+	runMu     sync.Mutex
+	activeRun bool
+	runCancel context.CancelFunc
+	runWG     sync.WaitGroup
+}
+
+func NewServer(svc *app.Service, cfg ServerConfig, uiFS fs.FS) (*Server, error) {
+	if cfg.Host == "" {
+		cfg.Host = DefaultHost
+	}
+	if cfg.Port == 0 && !IsLoopbackHost(cfg.Host) {
+		cfg.Port = DefaultPort
+	}
+	if cfg.DefaultUserSlug == "" {
+		cfg.DefaultUserSlug = workspace.DefaultUserSlug
+	}
+	if err := ValidateServerConfig(cfg); err != nil {
+		return nil, err
+	}
+	hub := NewEventHub()
+	if svc != nil {
+		svc.SetEventSink(hub)
+	}
+	s := &Server{
+		svc:  svc,
+		cfg:  cfg,
+		hub:  hub,
+		uiFS: uiFS,
+	}
+	s.handler = s.buildHandler()
+	return s, nil
+}
+
+func (s *Server) Handler() http.Handler {
+	return s.handler
+}
+
+func (s *Server) Hub() *EventHub {
+	return s.hub
+}
+
+func (s *Server) Close() {
+	s.runMu.Lock()
+	cancel := s.runCancel
+	s.runMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	s.runWG.Wait()
+	s.hub.Close()
+}
+
+func (s *Server) NewHTTPServer(addr string) *http.Server {
+	return &http.Server{
+		Addr:              addr,
+		Handler:           s.handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
+}
+
+func (s *Server) buildHandler() http.Handler {
+	apiMux := http.NewServeMux()
+
+	// Health, meta, events & providers.
+	apiMux.HandleFunc("GET /api/v1/health", s.handleHealth)
+	apiMux.HandleFunc("GET /api/v1/status", s.handleStatus)
+	apiMux.HandleFunc("GET /api/v1/catalog", s.handleCatalog)
+	apiMux.Handle("GET /api/v1/events", s.hub)
+	apiMux.HandleFunc("GET /api/v1/providers", s.handleListProviders)
+	apiMux.HandleFunc("POST /api/v1/providers/test", s.handleTestProviders)
+	apiMux.HandleFunc("POST /api/v1/providers/bench", s.handleBenchProviders)
+
+	// Workspace, KB & memory.
+	apiMux.HandleFunc("POST /api/v1/init", s.handleInit)
+	apiMux.HandleFunc("POST /api/v1/kb/init", s.handleKBInit)
+	apiMux.HandleFunc("POST /api/v1/kb/collect", s.handleKBCollect)
+	apiMux.HandleFunc("GET /api/v1/kb/lint", s.handleKBLint)
+	apiMux.HandleFunc("POST /api/v1/kb/import", s.handleKBImport)
+	apiMux.HandleFunc("POST /api/v1/kb/reset", s.handleKBReset)
+	apiMux.HandleFunc("GET /api/v1/kb/staged", s.handleKBListStaged)
+	apiMux.HandleFunc("POST /api/v1/kb/staged", s.handleKBStageFile)
+	apiMux.HandleFunc("DELETE /api/v1/kb/staged/{name...}", s.handleKBRemoveStaged)
+	apiMux.HandleFunc("POST /api/v1/kb/staged/commit", s.handleKBCommitStaged)
+	apiMux.HandleFunc("POST /api/v1/kb/upload-zip", s.handleKBUploadZip)
+	apiMux.HandleFunc("POST /api/v1/facts", s.handleAddFact)
+	apiMux.HandleFunc("GET /api/v1/questions", s.handleListQuestions)
+	apiMux.HandleFunc("POST /api/v1/questions/{id}/answer", s.handleAnswerQuestion)
+
+	// Projects & complex problems CRUD + mining.
+	apiMux.HandleFunc("POST /api/v1/portfolio/mine", s.handleMinePortfolio)
+	apiMux.HandleFunc("GET /api/v1/projects", s.handleListProjects)
+	apiMux.HandleFunc("POST /api/v1/projects", s.handleAddProject)
+	apiMux.HandleFunc("PATCH /api/v1/projects/{id}", s.handleEditProject)
+	apiMux.HandleFunc("DELETE /api/v1/projects/{id}", s.handleRemoveProject)
+	apiMux.HandleFunc("GET /api/v1/problems", s.handleListProblems)
+	apiMux.HandleFunc("POST /api/v1/problems", s.handleAddProblem)
+	apiMux.HandleFunc("PATCH /api/v1/problems/{id}", s.handleEditProblem)
+	apiMux.HandleFunc("DELETE /api/v1/problems/{id}", s.handleRemoveProblem)
+
+	// Streaming DB export/import.
+	apiMux.HandleFunc("GET /api/v1/db/export", s.handleDBExport)
+	apiMux.HandleFunc("POST /api/v1/db/import", s.handleDBImport)
+
+	// Discovery, sources, evaluation & single-job pipeline.
+	apiMux.HandleFunc("GET /api/v1/sources", s.handleListSources)
+	apiMux.HandleFunc("POST /api/v1/sources", s.handleAddSource)
+	apiMux.HandleFunc("POST /api/v1/sources/test", s.handleTestSource)
+	apiMux.HandleFunc("POST /api/v1/sources/discover-web", s.handleDiscoverWeb)
+	apiMux.HandleFunc("POST /api/v1/sources/pull-packs", s.handlePullPacks)
+	apiMux.HandleFunc("POST /api/v1/discover", s.handleDiscover)
+	apiMux.HandleFunc("POST /api/v1/evaluate", s.handleEvaluate)
+	apiMux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
+	apiMux.HandleFunc("GET /api/v1/jobs/why", s.handleWhyJob)
+	apiMux.HandleFunc("GET /api/v1/digest", s.handleDigest)
+	apiMux.HandleFunc("POST /api/v1/job", s.handleProcessJob)
+
+	// Runs, deliverables, approvals, feedback, prep & reports.
+	apiMux.HandleFunc("POST /api/v1/run", s.handleRunBatch)
+	apiMux.HandleFunc("GET /api/v1/applications", s.handleListApplications)
+	apiMux.HandleFunc("GET /api/v1/applications/{slug}", s.handleGetBundle)
+	apiMux.HandleFunc("GET /api/v1/applications/{slug}/audit", s.handleAuditBundle)
+	apiMux.HandleFunc("POST /api/v1/applications/{slug}/approve", s.handleApproveBundle)
+	apiMux.HandleFunc("POST /api/v1/applications/{slug}/mark", s.handleMarkBundle)
+	apiMux.HandleFunc("POST /api/v1/applications/{slug}/answers", s.handleSaveBundleAnswers)
+	apiMux.HandleFunc("POST /api/v1/applications/{slug}/prep", s.handleGeneratePrep)
+	apiMux.HandleFunc("GET /api/v1/applications/{slug}/files/{path...}", s.handleServeDeliverableFile)
+	apiMux.HandleFunc("GET /api/v1/reports", s.handleListReports)
+	apiMux.HandleFunc("GET /api/v1/reports/last", s.handleLastReport)
+	apiMux.HandleFunc("GET /api/v1/reports/files/{name}", s.handleServeReportFile)
+
+	securedAPI := s.requireAuthAndCSRF(apiMux)
+
+	rootMux := http.NewServeMux()
+	rootMux.Handle("/api/", securedAPI)
+	rootMux.HandleFunc("/", s.handleUI)
+
+	return s.securityHeaders(rootMux)
+}
+
+func (s *Server) userSlug(r *http.Request) string {
+	if q := strings.TrimSpace(r.URL.Query().Get("user")); q != "" {
+		return q
+	}
+	if h := strings.TrimSpace(r.Header.Get("X-JobMate-User")); h != "" {
+		return h
+	}
+	return s.cfg.DefaultUserSlug
+}
+
+func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown endpoint %s", r.URL.Path))
+		return
+	}
+	if s.uiFS == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"name":    "jobmate-api",
+			"message": "web UI bundle not embedded",
+		})
+		return
+	}
+
+	reqPath := strings.TrimPrefix(r.URL.Path, "/")
+	if reqPath == "" {
+		reqPath = "index.html"
+	}
+	if _, err := fs.Stat(s.uiFS, reqPath); err != nil {
+		if !strings.Contains(reqPath, ".") {
+			reqPath = "index.html"
+		} else {
+			writeError(w, http.StatusNotFound, "not_found", "asset not found")
+			return
+		}
+	}
+	data, err := fs.ReadFile(s.uiFS, reqPath)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "not_found", "asset not found")
+		return
+	}
+	w.Header().Set("Content-Type", mimeForUIFile(reqPath))
+	w.WriteHeader(http.StatusOK)
+	if _, err := w.Write(data); err != nil {
+		return
+	}
+}
+
+func mimeForUIFile(name string) string {
+	switch {
+	case strings.HasSuffix(name, ".html"):
+		return "text/html; charset=utf-8"
+	case strings.HasSuffix(name, ".css"):
+		return "text/css; charset=utf-8"
+	case strings.HasSuffix(name, ".js"):
+		return "application/javascript; charset=utf-8"
+	case strings.HasSuffix(name, ".svg"):
+		return "image/svg+xml"
+	case strings.HasSuffix(name, ".json"):
+		return "application/json; charset=utf-8"
+	case strings.HasSuffix(name, ".png"):
+		return "image/png"
+	default:
+		return "application/octet-stream"
+	}
+}

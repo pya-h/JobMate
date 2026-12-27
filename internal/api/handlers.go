@@ -1,0 +1,983 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pya-h/JobMate/internal/app"
+	"github.com/pya-h/JobMate/internal/domain"
+)
+
+func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
+	var zero T
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONRequestSize)
+	defer func() {
+		if err := r.Body.Close(); err != nil {
+			return
+		}
+	}()
+	if r.ContentLength == 0 {
+		return zero, true
+	}
+	var v T
+	dec := json.NewDecoder(r.Body)
+	if err := dec.Decode(&v); err != nil && err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid_json", fmt.Sprintf("invalid JSON body: %v", err))
+		return zero, false
+	}
+	return v, true
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":            true,
+		"auth_required": s.cfg.AuthToken != "",
+		"default_user":  s.cfg.DefaultUserSlug,
+		"time":          time.Now().UTC(),
+	})
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	res, err := s.svc.GetStatus(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleCatalog(w http.ResponseWriter, _ *http.Request) {
+	writeJSON(w, http.StatusOK, s.svc.GetCommandCatalog())
+}
+
+func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
+	infos, warnings, err := s.svc.ListProviders(s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"providers": infos,
+		"warnings":  warnings,
+	})
+}
+
+func (s *Server) handleTestProviders(w http.ResponseWriter, r *http.Request) {
+	res, err := s.svc.TestProviders(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": res})
+}
+
+func (s *Server) handleBenchProviders(w http.ResponseWriter, r *http.Request) {
+	res, err := s.svc.BenchProviders(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"results": res})
+}
+
+func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
+	res, err := s.svc.InitWorkspace(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleKBInit(w http.ResponseWriter, r *http.Request) {
+	files, err := s.svc.InitKB(s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleKBCollect(w http.ResponseWriter, r *http.Request) {
+	sum, err := s.svc.CollectKB(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleKBLint(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.svc.LintKB(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleKBImport(w http.ResponseWriter, r *http.Request) {
+	res, err := s.svc.ImportKB(s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleKBReset(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		WipeKB bool `json:"wipe_kb"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if err := s.svc.ResetKB(r.Context(), s.userSlug(r), body.WipeKB); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reset": true, "wipe_kb": body.WipeKB})
+}
+
+func (s *Server) handleKBListStaged(w http.ResponseWriter, r *http.Request) {
+	files, err := s.svc.ListStagedKB(s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleKBStageFile(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxZipUploadBytes)
+	ct := r.Header.Get("Content-Type")
+	var relName string
+	var reader io.Reader
+	if strings.HasPrefix(ct, "multipart/form-data") {
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_multipart", err.Error())
+			return
+		}
+		file, hdr, err := r.FormFile("file")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "missing_file", "multipart field 'file' required")
+			return
+		}
+		defer func() {
+			if cErr := file.Close(); cErr != nil {
+				return
+			}
+		}()
+		relName = strings.TrimSpace(r.FormValue("name"))
+		if relName == "" {
+			relName = hdr.Filename
+		}
+		reader = file
+	} else {
+		relName = strings.TrimSpace(r.URL.Query().Get("name"))
+		if relName == "" {
+			writeError(w, http.StatusBadRequest, "missing_name", "query param 'name' required for raw upload")
+			return
+		}
+		reader = r.Body
+	}
+	saved, err := s.svc.StageKBFile(s.userSlug(r), relName, reader)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"staged": saved})
+}
+
+func (s *Server) handleKBRemoveStaged(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	if err := s.svc.RemoveStagedKBFile(s.userSlug(r), name); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"removed": name})
+}
+
+func (s *Server) handleKBCommitStaged(w http.ResponseWriter, r *http.Request) {
+	moved, sum, err := s.svc.CommitStagedKB(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": moved, "summary": sum})
+}
+
+func (s *Server) handleKBUploadZip(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxZipUploadBytes)
+	var src io.Reader = r.Body
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := r.ParseMultipartForm(8 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_multipart", err.Error())
+			return
+		}
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "missing_file", "multipart field 'file' required")
+			return
+		}
+		defer func() {
+			if cErr := file.Close(); cErr != nil {
+				return
+			}
+		}()
+		src = file
+	}
+
+	tmp, err := os.CreateTemp("", "jobmate-kb-upload-*.zip")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "temp_file_failed", err.Error())
+		return
+	}
+	tmpPath := tmp.Name()
+	defer func() {
+		if rmErr := os.Remove(tmpPath); rmErr != nil {
+			return
+		}
+	}()
+	if _, err := io.Copy(tmp, src); err != nil {
+		if cErr := tmp.Close(); cErr != nil {
+			return
+		}
+		writeError(w, http.StatusBadRequest, "upload_read_failed", err.Error())
+		return
+	}
+	if err := tmp.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, "temp_close_failed", err.Error())
+		return
+	}
+
+	written, sum, err := s.svc.UploadKBZip(r.Context(), s.userSlug(r), tmpPath)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": written, "summary": sum})
+}
+
+func (s *Server) handleAddFact(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Text      string `json:"text"`
+		Confirmed *bool  `json:"confirmed"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(body.Text) == "" {
+		writeError(w, http.StatusBadRequest, "missing_text", "fact text is required")
+		return
+	}
+	confirmed := true
+	if body.Confirmed != nil {
+		confirmed = *body.Confirmed
+	}
+	res, err := s.svc.AddFact(r.Context(), s.userSlug(r), body.Text, confirmed)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListQuestions(w http.ResponseWriter, r *http.Request) {
+	onlyOpen := r.URL.Query().Get("all") != "1"
+	qs, err := s.svc.ListPendingQuestions(r.Context(), s.userSlug(r), onlyOpen)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"questions": qs})
+}
+
+func (s *Server) handleAnswerQuestion(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Answer    string `json:"answer"`
+		Confirmed *bool  `json:"confirmed"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	confirmed := true
+	if body.Confirmed != nil {
+		confirmed = *body.Confirmed
+	}
+	q, err := s.svc.AnswerQuestion(r.Context(), s.userSlug(r), r.PathValue("id"), body.Answer, confirmed)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, q)
+}
+
+func (s *Server) handleMinePortfolio(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Projects *bool `json:"projects"`
+		Problems *bool `json:"problems"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	mineProj, mineProb := true, true
+	if body.Projects != nil {
+		mineProj = *body.Projects
+	}
+	if body.Problems != nil {
+		mineProb = *body.Problems
+	}
+	sum, err := s.svc.MinePortfolio(r.Context(), s.userSlug(r), mineProj, mineProb)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
+	list, err := s.svc.ListProudProjects(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"projects": list})
+}
+
+func (s *Server) handleAddProject(w http.ResponseWriter, r *http.Request) {
+	p, ok := decodeJSONBody[domain.ProudProject](w, r)
+	if !ok {
+		return
+	}
+	created, err := s.svc.AddProudProject(r.Context(), s.userSlug(r), p)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleEditProject(w http.ResponseWriter, r *http.Request) {
+	patch, ok := decodeJSONBody[app.ProjectPatch](w, r)
+	if !ok {
+		return
+	}
+	updated, err := s.svc.EditProudProject(r.Context(), s.userSlug(r), r.PathValue("id"), patch)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleRemoveProject(w http.ResponseWriter, r *http.Request) {
+	removed, err := s.svc.RemoveProudProject(r.Context(), s.userSlug(r), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, removed)
+}
+
+func (s *Server) handleListProblems(w http.ResponseWriter, r *http.Request) {
+	list, err := s.svc.ListSolvedProblems(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"problems": list})
+}
+
+func (s *Server) handleAddProblem(w http.ResponseWriter, r *http.Request) {
+	p, ok := decodeJSONBody[domain.SolvedProblem](w, r)
+	if !ok {
+		return
+	}
+	created, err := s.svc.AddSolvedProblem(r.Context(), s.userSlug(r), p)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, created)
+}
+
+func (s *Server) handleEditProblem(w http.ResponseWriter, r *http.Request) {
+	patch, ok := decodeJSONBody[app.ProblemPatch](w, r)
+	if !ok {
+		return
+	}
+	updated, err := s.svc.EditSolvedProblem(r.Context(), s.userSlug(r), r.PathValue("id"), patch)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleRemoveProblem(w http.ResponseWriter, r *http.Request) {
+	removed, err := s.svc.RemoveSolvedProblem(r.Context(), s.userSlug(r), r.PathValue("id"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, removed)
+}
+
+type lazyExportWriter struct {
+	w       http.ResponseWriter
+	ct      string
+	disp    string
+	started bool
+}
+
+func (lw *lazyExportWriter) Write(p []byte) (int, error) {
+	if !lw.started {
+		lw.w.Header().Set("Content-Type", lw.ct)
+		lw.w.Header().Set("Content-Disposition", lw.disp)
+		lw.started = true
+	}
+	n, err := lw.w.Write(p)
+	if err != nil {
+		return n, fmt.Errorf("write export stream: %w", err)
+	}
+	return n, nil
+}
+
+func (s *Server) handleDBExport(w http.ResponseWriter, r *http.Request) {
+	format := strings.TrimSpace(r.URL.Query().Get("format"))
+	if format == "" {
+		format = "tar.zst"
+	}
+	if format != "tar.zst" && format != "json" {
+		writeError(w, http.StatusBadRequest, "invalid_format", "format must be tar.zst or json")
+		return
+	}
+	user := s.userSlug(r)
+	ext := "tar.zst"
+	ct := "application/zstd"
+	if format == "json" {
+		ext = "json"
+		ct = "application/json; charset=utf-8"
+	}
+	lw := &lazyExportWriter{
+		w:    w,
+		ct:   ct,
+		disp: fmt.Sprintf(`attachment; filename="jobmate-%s.%s"`, user, ext),
+	}
+	if _, err := s.svc.ExportDB(r.Context(), user, format, lw); err != nil {
+		if !lw.started {
+			writeDomainError(w, err)
+			return
+		}
+		s.hub.Emit(app.Event{
+			Kind:      app.EventWarning,
+			Stage:     "db_export",
+			Message:   err.Error(),
+			UserSlug:  user,
+			Timestamp: time.Now().UTC(),
+		})
+	}
+}
+
+func (s *Server) handleDBImport(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxDBImportBytes)
+	format := strings.TrimSpace(r.URL.Query().Get("format"))
+	if format == "" {
+		format = "tar.zst"
+	}
+	mode := strings.TrimSpace(r.URL.Query().Get("mode"))
+	if mode == "" {
+		mode = "merge"
+	}
+	var src io.Reader = r.Body
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_multipart", err.Error())
+			return
+		}
+		file, _, err := r.FormFile("file")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "missing_file", "multipart field 'file' required")
+			return
+		}
+		defer func() {
+			if cErr := file.Close(); cErr != nil {
+				return
+			}
+		}()
+		src = file
+	}
+	sum, err := s.svc.ImportDB(r.Context(), s.userSlug(r), format, mode, src)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleListSources(w http.ResponseWriter, r *http.Request) {
+	list, err := s.svc.ListSources(r.Context(), s.userSlug(r), r.URL.Query().Get("status"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"sources": list})
+}
+
+func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		URL     string `json:"url"`
+		Name    string `json:"name"`
+		Adapter string `json:"adapter"`
+		Origin  string `json:"origin"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(body.URL) == "" {
+		writeError(w, http.StatusBadRequest, "missing_url", "source url is required")
+		return
+	}
+	src, err := s.svc.AddSource(r.Context(), s.userSlug(r), body.URL, app.SourceAddOptions{
+		Name:    body.Name,
+		Adapter: body.Adapter,
+		Origin:  body.Origin,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusCreated, src)
+}
+
+func (s *Server) handleTestSource(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		IDOrURL string `json:"id_or_url"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	res, err := s.svc.TestSource(r.Context(), s.userSlug(r), body.IDOrURL)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDiscoverWeb(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Force         bool     `json:"force"`
+		PruneOnly     bool     `json:"prune_only"`
+		Queries       []string `json:"queries"`
+		MaxCandidates int      `json:"max_candidates"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	rep, err := s.svc.DiscoverWebSources(r.Context(), s.userSlug(r), app.DiscoverWebOptions{
+		Force:         body.Force,
+		PruneOnly:     body.PruneOnly,
+		Queries:       body.Queries,
+		MaxCandidates: body.MaxCandidates,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handlePullPacks(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		URL      string `json:"url"`
+		FilePath string `json:"file_path"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	res, err := s.svc.PullRegistryPacks(r.Context(), s.userSlug(r), app.PullPacksOptions{
+		URL:      body.URL,
+		FilePath: body.FilePath,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		SourceIDs  []string `json:"source_ids"`
+		Limit      int      `json:"limit"`
+		MaxSources int      `json:"max_sources"`
+		NoSnowball bool     `json:"no_snowball"`
+		NoRefresh  bool     `json:"no_refresh"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	res, err := s.svc.DiscoverJobs(r.Context(), s.userSlug(r), app.DiscoverOptions{
+		SourceIDs:  body.SourceIDs,
+		Limit:      body.Limit,
+		MaxSources: body.MaxSources,
+		NoSnowball: body.NoSnowball,
+		NoRefresh:  body.NoRefresh,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleEvaluate(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Limit int `json:"limit"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	res, err := s.svc.EvaluateJobs(r.Context(), s.userSlug(r), app.EvaluateOptions{
+		Limit: body.Limit,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleListJobs(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	var minScore float64
+	if ms := strings.TrimSpace(q.Get("min_score")); ms != "" {
+		v, err := strconv.ParseFloat(ms, 64)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_min_score", "min_score must be numeric")
+			return
+		}
+		minScore = v
+	}
+	limit := 200
+	if lv := strings.TrimSpace(q.Get("limit")); lv != "" {
+		v, err := strconv.Atoi(lv)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be an integer")
+			return
+		}
+		limit = v
+	}
+	items, err := s.svc.ListJobs(r.Context(), s.userSlug(r), app.JobListFilter{
+		Query:       q.Get("q"),
+		Eligibility: q.Get("eligibility"),
+		MinScore:    minScore,
+		OnlyScam:    q.Get("scam") == "1" || q.Get("scam") == "true",
+		OnlyAgency:  q.Get("agency") == "1" || q.Get("agency") == "true",
+		Limit:       limit,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"jobs": items})
+}
+
+func (s *Server) handleWhyJob(w http.ResponseWriter, r *http.Request) {
+	idOrURL := strings.TrimSpace(r.URL.Query().Get("id"))
+	if idOrURL == "" {
+		writeError(w, http.StatusBadRequest, "missing_id", "query param 'id' required")
+		return
+	}
+	res, err := s.svc.ExplainJob(r.Context(), s.userSlug(r), idOrURL)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
+	topN := 10
+	if v := strings.TrimSpace(r.URL.Query().Get("top")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid_top", "top must be an integer")
+			return
+		}
+		topN = n
+	}
+	dig, err := s.svc.BuildDigest(r.Context(), s.userSlug(r), topN)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, dig)
+}
+
+func (s *Server) handleProcessJob(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		URL           string `json:"url"`
+		OfflineLinks  bool   `json:"offline_links"`
+		Deterministic bool   `json:"deterministic"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(body.URL) == "" {
+		writeError(w, http.StatusBadRequest, "missing_url", "job url is required")
+		return
+	}
+	res, err := s.svc.ProcessJobURL(r.Context(), s.userSlug(r), body.URL, app.JobOptions{
+		OfflineLinks:      body.OfflineLinks,
+		DeterministicOnly: body.Deterministic,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		ApplyMode  string `json:"apply_mode"`
+		Unattended *bool  `json:"unattended"`
+		Async      bool   `json:"async"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	mode := domain.ApplyMode(strings.TrimSpace(body.ApplyMode))
+	if mode == "" {
+		mode = domain.ApplyModePrepareOnly
+	}
+	switch mode {
+	case domain.ApplyModePrepareOnly, domain.ApplyModeConfirmEach:
+	case domain.ApplyModeFullAuto:
+		if !s.cfg.AllowFullAuto {
+			writeError(w, http.StatusForbidden, "full_auto_disabled", "full_auto mode requires explicit server opt-in")
+			return
+		}
+	default:
+		writeError(w, http.StatusBadRequest, "invalid_apply_mode", fmt.Sprintf("unknown apply_mode %q", mode))
+		return
+	}
+
+	unattended := true
+	if body.Unattended != nil {
+		unattended = *body.Unattended
+	}
+	user := s.userSlug(r)
+	opts := app.RunBatchOptions{
+		Unattended: unattended,
+		ApplyMode:  mode,
+		Events:     s.hub,
+	}
+
+	if body.Async {
+		s.runMu.Lock()
+		if s.activeRun {
+			s.runMu.Unlock()
+			writeError(w, http.StatusConflict, "run_in_progress", "a batch run is already executing")
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Minute)
+		s.activeRun = true
+		s.runCancel = cancel
+		s.runWG.Add(1)
+		s.runMu.Unlock()
+
+		go func() {
+			defer s.runWG.Done()
+			defer cancel()
+			defer func() {
+				s.runMu.Lock()
+				s.activeRun = false
+				s.runCancel = nil
+				s.runMu.Unlock()
+			}()
+			if _, err := s.svc.RunBatch(ctx, user, opts); err != nil {
+				s.hub.Emit(app.Event{
+					Kind:      app.EventWarning,
+					Stage:     "run",
+					Message:   fmt.Sprintf("batch run failed: %v", err),
+					UserSlug:  user,
+					Timestamp: time.Now().UTC(),
+				})
+			}
+		}()
+		writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "apply_mode": mode, "user_slug": user})
+		return
+	}
+
+	rep, err := s.svc.RunBatch(r.Context(), user, opts)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleListApplications(w http.ResponseWriter, r *http.Request) {
+	bucket := r.URL.Query().Get("bucket")
+	apps, err := s.svc.ListApplications(r.Context(), s.userSlug(r), bucket)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"applications": apps})
+}
+
+func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
+	details, err := s.svc.GetBundleDetails(r.Context(), s.userSlug(r), r.PathValue("slug"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, details)
+}
+
+func (s *Server) handleAuditBundle(w http.ResponseWriter, r *http.Request) {
+	offline := r.URL.Query().Get("offline_links") != "0"
+	res, err := s.svc.AuditDeliverable(r.Context(), s.userSlug(r), r.PathValue("slug"), app.AuditOptions{
+		OfflineLinks: offline,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleApproveBundle(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Approve *bool `json:"approve"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	approve := true
+	if body.Approve != nil {
+		approve = *body.Approve
+	}
+	out, err := s.svc.ApproveApplication(r.Context(), s.userSlug(r), r.PathValue("slug"), approve, nil)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleMarkBundle(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		State string `json:"state"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	rec, err := s.svc.MarkApplicationState(r.Context(), s.userSlug(r), r.PathValue("slug"), domain.ApplicationState(strings.ToLower(strings.TrimSpace(body.State))))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleSaveBundleAnswers(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Text  string `json:"text"`
+		Model string `json:"model"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	cands, err := s.svc.SaveBundleAnswers(r.Context(), s.userSlug(r), r.PathValue("slug"), body.Model, body.Text)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"saved":            true,
+		"learned_patterns": cands,
+	})
+}
+
+func (s *Server) handleGeneratePrep(w http.ResponseWriter, r *http.Request) {
+	res, err := s.svc.GeneratePrep(r.Context(), s.userSlug(r), r.PathValue("slug"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func serveConfinedFile(w http.ResponseWriter, r *http.Request, absPath, ct string) {
+	f, err := os.Open(absPath)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	defer func() {
+		if cErr := f.Close(); cErr != nil {
+			return
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	w.Header().Set("Content-Type", ct)
+	// ServeContent avoids http.ServeFile redirecting .../index.html to a directory URL.
+	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+}
+
+func (s *Server) handleServeDeliverableFile(w http.ResponseWriter, r *http.Request) {
+	absPath, ct, err := s.svc.ResolveDeliverableFile(s.userSlug(r), r.PathValue("slug"), r.PathValue("path"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	serveConfinedFile(w, r, absPath, ct)
+}
+
+func (s *Server) handleListReports(w http.ResponseWriter, r *http.Request) {
+	reps, err := s.svc.ListReports(s.userSlug(r))
+	if err != nil {
+		if strings.Contains(strings.ToLower(err.Error()), "no reports found") {
+			writeJSON(w, http.StatusOK, map[string]any{"reports": []app.RunReportPayload{}})
+			return
+		}
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"reports": reps})
+}
+
+func (s *Server) handleLastReport(w http.ResponseWriter, r *http.Request) {
+	rep, err := s.svc.GetLastReport(s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rep)
+}
+
+func (s *Server) handleServeReportFile(w http.ResponseWriter, r *http.Request) {
+	absPath, ct, err := s.svc.ResolveReportFile(s.userSlug(r), r.PathValue("name"))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	serveConfinedFile(w, r, absPath, ct)
+}
