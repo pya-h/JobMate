@@ -3,8 +3,11 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
   <title>JobMate</title>
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg">
   <link rel="stylesheet" href="/styles.css">
+  <script src="/theme.js"></script>
 </head>
 <body>
   <div id="global-progress" class="progress-bar hidden" role="progressbar" aria-label="Request in progress" aria-hidden="true">
@@ -21,20 +24,28 @@
       </div>
 
       <nav class="nav" id="main-nav">
-        <button class="nav-item active" data-view="workspace">
-          <span class="nav-dot"></span>
+        <button class="nav-item active" data-view="workspace" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><ellipse cx="12" cy="5" rx="9" ry="3"></ellipse><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"></path><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"></path></svg>
+          </span>
           <span>Workspace, KB &amp; Memory</span>
         </button>
-        <button class="nav-item" data-view="discover">
-          <span class="nav-dot"></span>
+        <button class="nav-item" data-view="discover" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"></polygon></svg>
+          </span>
           <span>Discover &amp; Jobs</span>
         </button>
-        <button class="nav-item" data-view="deliverables">
-          <span class="nav-dot"></span>
+        <button class="nav-item" data-view="deliverables" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><polygon points="10 8 16 12 10 16 10 8"></polygon></svg>
+          </span>
           <span>Run &amp; Deliverables</span>
         </button>
-        <button class="nav-item" data-view="help">
-          <span class="nav-dot"></span>
+        <button class="nav-item" data-view="help" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
+          </span>
           <span>Help &amp; CLI Catalog</span>
         </button>
       </nav>
@@ -43,13 +54,13 @@
         <label class="field-label" for="user-slug-input">Workspace User</label>
         <div class="inline-row">
           <input id="user-slug-input" class="input input-sm" type="text" value="default" placeholder="default">
-          <button id="user-apply-btn" class="btn btn-sm">Switch</button>
+          <button id="user-apply-btn" class="btn btn-sm" type="button">Switch</button>
         </div>
         <div class="sse-status" id="sse-status">
           <span class="status-dot off" id="sse-dot"></span>
           <span id="sse-label">Stream offline</span>
         </div>
-        <button id="logout-token-btn" class="btn btn-sm btn-ghost hidden">Clear Token</button>
+        <button id="logout-token-btn" class="btn btn-sm btn-ghost hidden" type="button">Clear Token</button>
       </div>
     </aside>
 
@@ -60,8 +71,14 @@
           <p id="view-subtitle" class="muted">Knowledge base ingestion, portfolio mining, facts, providers, and backups.</p>
         </div>
         <div class="topbar-actions">
-          <span id="toast-area" class="toast hidden"></span>
-          <button id="refresh-all-btn" class="btn">Refresh</button>
+          <button id="theme-toggle-btn" class="btn btn-icon" type="button" aria-label="Switch theme" title="Switch theme">
+            <svg class="icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path></svg>
+            <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="5"></circle><line x1="12" y1="1" x2="12" y2="3"></line><line x1="12" y1="21" x2="12" y2="23"></line><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"></line><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"></line><line x1="1" y1="12" x2="3" y2="12"></line><line x1="21" y1="12" x2="23" y2="12"></line><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"></line><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"></line></svg>
+          </button>
+          <button id="refresh-all-btn" class="btn" type="button">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+            Refresh
+          </button>
         </div>
       </header>
 
@@ -74,10 +91,10 @@
             <div class="card-head">
               <h2>Knowledge Base &amp; Sync</h2>
               <div class="btn-group">
-                <button class="btn btn-sm" id="btn-init-ws">Init Workspace</button>
-                <button class="btn btn-sm" id="btn-init-kb">Init KB</button>
-                <button class="btn btn-sm btn-primary" id="btn-collect-kb">Collect</button>
-                <button class="btn btn-sm" id="btn-lint-kb">Lint</button>
+                <button class="btn btn-sm" id="btn-init-ws" type="button">Init Workspace</button>
+                <button class="btn btn-sm" id="btn-init-kb" type="button">Init KB</button>
+                <button class="btn btn-sm btn-primary" id="btn-collect-kb" type="button">Collect</button>
+                <button class="btn btn-sm" id="btn-lint-kb" type="button">Lint</button>
               </div>
             </div>
             <div id="kb-lint-output" class="output-box muted">Run Collect or Lint to check KB readiness.</div>
@@ -86,8 +103,8 @@
             <h3>File-by-File Staged Upload</h3>
             <div class="inline-row">
               <input id="kb-stage-file" class="input" type="file" accept=".md,.html,.htm,.csv,.json" multiple>
-              <button class="btn" id="btn-stage-upload">Stage Files</button>
-              <button class="btn btn-primary" id="btn-stage-commit">Submit &amp; Collect</button>
+              <button class="btn" id="btn-stage-upload" type="button">Stage Files</button>
+              <button class="btn btn-primary" id="btn-stage-commit" type="button">Submit &amp; Collect</button>
             </div>
             <ul class="item-list" id="staged-kb-list"></ul>
 
@@ -95,7 +112,7 @@
             <h3>Zip Folder Upload</h3>
             <div class="inline-row">
               <input id="kb-zip-file" class="input" type="file" accept=".zip">
-              <button class="btn btn-primary" id="btn-zip-upload">Upload ZIP &amp; Collect</button>
+              <button class="btn btn-primary" id="btn-zip-upload" type="button">Upload ZIP &amp; Collect</button>
             </div>
           </div>
 
@@ -106,7 +123,7 @@
             <textarea id="add-fact-text" class="textarea" rows="3" placeholder="Add a fact, preference, reusable form answer, proud project, or solved problem..."></textarea>
             <div class="inline-row space-between">
               <label class="checkbox-label"><input type="checkbox" id="add-fact-confirmed" checked> Confirmed</label>
-              <button class="btn btn-primary" id="btn-add-fact">Add Fact</button>
+              <button class="btn btn-primary" id="btn-add-fact" type="button">Add Fact</button>
             </div>
             <div id="add-fact-result" class="output-box muted">Routed target will appear here.</div>
 
@@ -119,7 +136,7 @@
         <div class="card">
           <div class="card-head">
             <h2>Proud Projects &amp; Complex Problems</h2>
-            <button class="btn btn-primary" id="btn-mine-now">Mine Now</button>
+            <button class="btn btn-primary" id="btn-mine-now" type="button">Mine Now</button>
           </div>
           <div id="mine-result" class="output-box muted hidden"></div>
 
@@ -156,8 +173,8 @@
             <div class="card-head">
               <h2>AI Providers &amp; Quota Status</h2>
               <div class="btn-group">
-                <button class="btn btn-sm" id="btn-test-providers">Test</button>
-                <button class="btn btn-sm" id="btn-bench-providers">Bench</button>
+                <button class="btn btn-sm" id="btn-test-providers" type="button">Test</button>
+                <button class="btn btn-sm" id="btn-bench-providers" type="button">Bench</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -177,8 +194,8 @@
             </div>
             <p class="muted small">Export scoped user data as streaming Zstandard JSONL (<code>.tar.zst</code>) or readable JSON.</p>
             <div class="btn-group">
-              <button class="btn btn-primary" id="btn-export-zst">Export .tar.zst</button>
-              <button class="btn" id="btn-export-json">Export .json</button>
+              <button class="btn btn-primary" id="btn-export-zst" type="button">Export .tar.zst</button>
+              <button class="btn" id="btn-export-json" type="button">Export .json</button>
             </div>
             <div class="divider"></div>
             <div class="inline-row">
@@ -191,7 +208,7 @@
                 <option value="merge">merge</option>
                 <option value="replace">replace</option>
               </select>
-              <button class="btn btn-primary" id="btn-db-import">Import DB</button>
+              <button class="btn btn-primary" id="btn-db-import" type="button">Import DB</button>
             </div>
             <div id="db-backup-output" class="output-box muted hidden"></div>
           </div>
@@ -204,10 +221,10 @@
           <div class="card-head">
             <h2>Discovery Actions &amp; Single URL</h2>
             <div class="btn-group">
-              <button class="btn btn-primary" id="btn-run-discover">Discover</button>
-              <button class="btn" id="btn-run-discover-web">Discover Web Sources</button>
-              <button class="btn" id="btn-pull-packs">Pull Packs</button>
-              <button class="btn" id="btn-run-evaluate">Evaluate</button>
+              <button class="btn btn-primary" id="btn-run-discover" type="button">Discover</button>
+              <button class="btn" id="btn-run-discover-web" type="button">Discover Web Sources</button>
+              <button class="btn" id="btn-pull-packs" type="button">Pull Packs</button>
+              <button class="btn" id="btn-run-evaluate" type="button">Evaluate</button>
             </div>
           </div>
           <div class="inline-row">
@@ -218,7 +235,7 @@
             <input id="single-job-url" class="input" type="url" placeholder="https://boards.greenhouse.io/company/jobs/123456">
             <label class="checkbox-label"><input type="checkbox" id="single-job-deterministic"> Deterministic only</label>
             <label class="checkbox-label"><input type="checkbox" id="single-job-offline" checked> Offline links</label>
-            <button class="btn btn-primary" id="btn-process-single-job">Process URL</button>
+            <button class="btn btn-primary" id="btn-process-single-job" type="button">Process URL</button>
           </div>
           <div id="discover-output" class="output-box muted hidden"></div>
         </div>
@@ -229,7 +246,7 @@
             <div class="inline-row">
               <input id="add-source-url" class="input input-sm" type="url" placeholder="Add source URL...">
               <input id="add-source-adapter" class="input input-sm" type="text" placeholder="Adapter (optional)">
-              <button class="btn btn-sm btn-primary" id="btn-add-source">Add Source</button>
+              <button class="btn btn-sm btn-primary" id="btn-add-source" type="button">Add Source</button>
             </div>
           </div>
           <div id="sources-summary" class="muted small">Loading sources...</div>
@@ -258,7 +275,7 @@
                 <input id="job-filter-minscore" class="input input-sm narrow" type="number" step="1" min="0" max="100" placeholder="Min score">
                 <label class="checkbox-label small"><input type="checkbox" id="job-filter-scam"> Scam only</label>
                 <label class="checkbox-label small"><input type="checkbox" id="job-filter-agency"> Agency only</label>
-                <button class="btn btn-sm" id="btn-filter-jobs">Filter</button>
+                <button class="btn btn-sm" id="btn-filter-jobs" type="button">Filter</button>
               </div>
             </div>
             <div class="table-wrap">
@@ -290,7 +307,7 @@
                 <option value="prepare_only">prepare_only</option>
                 <option value="confirm_each">confirm_each</option>
               </select>
-              <button class="btn btn-primary" id="btn-start-run">Start Run</button>
+              <button class="btn btn-primary" id="btn-start-run" type="button">Start Run</button>
             </div>
           </div>
           <div id="sse-log" class="log-box">Waiting for pipeline events...</div>
@@ -301,10 +318,10 @@
             <div class="card-head">
               <h2>Bundles &amp; Reports</h2>
               <div class="btn-group" id="bucket-tabs">
-                <button class="btn btn-sm active" data-bucket="pending">pending</button>
-                <button class="btn btn-sm" data-bucket="applied">applied</button>
-                <button class="btn btn-sm" data-bucket="archive">archive</button>
-                <button class="btn btn-sm" data-bucket="reports">reports</button>
+                <button class="btn btn-sm active" data-bucket="pending" type="button">pending</button>
+                <button class="btn btn-sm" data-bucket="applied" type="button">applied</button>
+                <button class="btn btn-sm" data-bucket="archive" type="button">archive</button>
+                <button class="btn btn-sm" data-bucket="reports" type="button">reports</button>
               </div>
             </div>
             <div id="bundles-list" class="stack-list"></div>
@@ -317,24 +334,24 @@
                 <p id="inspector-meta" class="muted small"></p>
               </div>
               <div class="btn-group" id="bundle-actions">
-                <button class="btn btn-sm btn-primary hidden" id="btn-bundle-approve">Approve</button>
-                <button class="btn btn-sm hidden" id="btn-bundle-decline">Decline</button>
-                <button class="btn btn-sm hidden" id="btn-bundle-mark-applied">Mark Applied</button>
-                <button class="btn btn-sm hidden" id="btn-bundle-archive">Archive</button>
-                <button class="btn btn-sm hidden" id="btn-bundle-prep">Generate Prep</button>
-                <button class="btn btn-sm hidden" id="btn-bundle-audit">Audit</button>
+                <button class="btn btn-sm btn-primary hidden" id="btn-bundle-approve" type="button">Approve</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-decline" type="button">Decline</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-mark-applied" type="button">Mark Applied</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-archive" type="button">Archive</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-prep" type="button">Generate Prep</button>
+                <button class="btn btn-sm hidden" id="btn-bundle-audit" type="button">Audit</button>
               </div>
             </div>
 
             <div class="score-strip" id="bundle-score-strip"></div>
 
             <div class="tab-bar" id="preview-tabs">
-              <button class="btn btn-sm active" data-tab="resume">Resume</button>
-              <button class="btn btn-sm" data-tab="cover">Cover Letter</button>
-              <button class="btn btn-sm" data-tab="answers">Answers (Humanizer Edit)</button>
-              <button class="btn btn-sm" data-tab="notes">Notes</button>
-              <button class="btn btn-sm" data-tab="qa">ATS &amp; Humanizer</button>
-              <button class="btn btn-sm" data-tab="handoff">Handoff / Receipt</button>
+              <button class="btn btn-sm active" data-tab="resume" type="button">Resume</button>
+              <button class="btn btn-sm" data-tab="cover" type="button">Cover Letter</button>
+              <button class="btn btn-sm" data-tab="answers" type="button">Answers (Humanizer Edit)</button>
+              <button class="btn btn-sm" data-tab="notes" type="button">Notes</button>
+              <button class="btn btn-sm" data-tab="qa" type="button">ATS &amp; Humanizer</button>
+              <button class="btn btn-sm" data-tab="handoff" type="button">Handoff / Receipt</button>
             </div>
 
             <div id="preview-pane" class="preview-pane">
@@ -372,11 +389,13 @@
       <p class="muted small">This JobMate server requires a <code>JOBMATE_SERVER_TOKEN</code> Bearer token. It is kept only in browser session memory.</p>
       <input id="auth-token-input" class="input" type="password" aria-label="Bearer token" placeholder="Paste Bearer token...">
       <div class="inline-row right">
-        <button id="auth-token-submit" class="btn btn-primary">Connect</button>
+        <button id="auth-token-submit" class="btn btn-primary" type="button">Connect</button>
       </div>
       <div id="auth-modal-err" class="error-text hidden"></div>
     </div>
   </div>
+
+  <span id="toast-area" class="toast hidden" role="status" aria-live="polite"></span>
 
   <script src="/app.js"></script>
 </body>

@@ -62,10 +62,46 @@
     state.objectURLs = [];
   }
 
+  const THEME_KEY = "jobmate_theme";
+
+  function currentTheme() {
+    return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  }
+
+  function applyTheme(theme, persist = true) {
+    document.documentElement.setAttribute("data-theme", theme);
+    if (persist) {
+      try { localStorage.setItem(THEME_KEY, theme); } catch {}
+    }
+    const btn = $("theme-toggle-btn");
+    if (btn) {
+      const next = theme === "dark" ? "light" : "dark";
+      btn.setAttribute("aria-label", `Switch to ${next} theme`);
+      btn.title = `Switch to ${next} theme`;
+    }
+  }
+
+  function initTheme() {
+    applyTheme(currentTheme(), false);
+    const btn = $("theme-toggle-btn");
+    if (btn) btn.addEventListener("click", () => applyTheme(currentTheme() === "dark" ? "light" : "dark"));
+    if (window.matchMedia) {
+      const mq = window.matchMedia("(prefers-color-scheme: dark)");
+      const followSystem = (e) => {
+        let saved = null;
+        try { saved = localStorage.getItem(THEME_KEY); } catch {}
+        if (!saved) applyTheme(e.matches ? "dark" : "light", false);
+      };
+      if (mq.addEventListener) mq.addEventListener("change", followSystem);
+    }
+  }
+
   let toastTimer = null;
   function toast(msg, isErr = false) {
     const area = $("toast-area");
     area.textContent = msg;
+    area.className = "";
+    void area.offsetWidth; // flush layout so the entry animation restarts every time
     area.className = isErr ? "toast err" : "toast";
     if (toastTimer) clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
@@ -196,6 +232,7 @@
     const [title, sub] = VIEW_META[name] || VIEW_META.workspace;
     $("view-title").textContent = title;
     $("view-subtitle").textContent = sub;
+    window.scrollTo({ top: 0, behavior: "smooth" });
     refreshCurrentView();
   }
 
@@ -1249,6 +1286,7 @@
   }
 
   async function boot() {
+    initTheme();
     bindEvents();
     try {
       const h = await fetch("/api/v1/health").then((r) => r.json());
