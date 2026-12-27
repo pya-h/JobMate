@@ -380,6 +380,86 @@ LinkedIn: https://www.linkedin.com/in/example-sam
 	}
 }
 
+func TestSolvedProblemSourceRefsRoundTripAndMergeGroupedCommits(t *testing.T) {
+	kbDir := t.TempDir()
+	firstURL := "https://github.com/example/worker/commit/aaaaaaa"
+	secondURL := "https://github.com/example/worker/commit/bbbbbbb"
+	first := domain.SolvedProblem{
+		Title:      "Worker starvation",
+		CommitSHA:  "aaaaaaa",
+		CommitURL:  firstURL,
+		Status:     domain.ItemAutoMined,
+		Provenance: domain.Provenance{File: kb.ComplexProblemsFile},
+	}
+	if _, _, err := kb.UpsertSolvedProblemFile(kbDir, first); err != nil {
+		t.Fatalf("upsert first problem: %v", err)
+	}
+	second := domain.SolvedProblem{
+		Title:      "Lost worker wakeup",
+		CommitSHA:  "bbbbbbb",
+		CommitURL:  secondURL,
+		Status:     domain.ItemAutoMined,
+		Provenance: domain.Provenance{File: kb.ComplexProblemsFile},
+	}
+	if _, _, err := kb.UpsertSolvedProblemFile(kbDir, second); err != nil {
+		t.Fatalf("upsert second problem: %v", err)
+	}
+	grouped := domain.SolvedProblem{
+		Title:                "Resolved worker starvation and lost wakeups",
+		CommitSHA:            "aaaaaaa",
+		CommitURL:            firstURL,
+		Symptom:              "Workers could stall while work remained queued.",
+		SolutionAndTradeoffs: "Synchronized queue notifications with worker state transitions.",
+		Status:               domain.ItemAutoMined,
+		Provenance: domain.Provenance{
+			File:       kb.ComplexProblemsFile,
+			SourceRefs: []string{firstURL, secondURL},
+		},
+	}
+	if _, changed, err := kb.UpsertSolvedProblemFile(kbDir, grouped); err != nil || !changed {
+		t.Fatalf("upsert grouped problem: changed=%t err=%v", changed, err)
+	}
+
+	items, err := kb.ReadSolvedProblemsFile(kbDir)
+	if err != nil {
+		t.Fatalf("read grouped problems: %v", err)
+	}
+	if len(items) != 1 || len(items[0].Provenance.SourceRefs) != 2 || items[0].CommitSHA != "aaaaaaa" {
+		t.Fatalf("grouped source refs did not round trip or remove duplicate entries: %+v", items)
+	}
+}
+
+func TestSolvedProblemUpsertKeepsSameTitleAcrossRepositories(t *testing.T) {
+	kbDir := t.TempDir()
+	first := domain.SolvedProblem{
+		Title:      "Prevent queue starvation",
+		ProjectRef: "example/worker-a",
+		CommitSHA:  "aaaaaaa",
+		CommitURL:  "https://github.com/example/worker-a/commit/aaaaaaa",
+		Status:     domain.ItemAutoMined,
+	}
+	second := domain.SolvedProblem{
+		Title:      "Prevent queue starvation",
+		ProjectRef: "example/worker-b",
+		CommitSHA:  "bbbbbbb",
+		CommitURL:  "https://github.com/example/worker-b/commit/bbbbbbb",
+		Status:     domain.ItemAutoMined,
+	}
+	if _, _, err := kb.UpsertSolvedProblemFile(kbDir, first); err != nil {
+		t.Fatalf("upsert first problem: %v", err)
+	}
+	if _, _, err := kb.UpsertSolvedProblemFile(kbDir, second); err != nil {
+		t.Fatalf("upsert second problem: %v", err)
+	}
+	items, err := kb.ReadSolvedProblemsFile(kbDir)
+	if err != nil {
+		t.Fatalf("read problems: %v", err)
+	}
+	if len(items) != 2 || items[0].ProjectRef != first.ProjectRef || items[1].ProjectRef != second.ProjectRef {
+		t.Fatalf("same-title problems from separate repositories were merged: %+v", items)
+	}
+}
+
 func TestFlexibleParsersAndBaseTemplateExclusion(t *testing.T) {
 	root := t.TempDir()
 	kbDir := filepath.Join(root, "kb")

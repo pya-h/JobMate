@@ -202,6 +202,29 @@ func TestFetchPageTextSkipsJinaForBlockedTarget(t *testing.T) {
 	}
 }
 
+func TestFetchPageTextSkipsJinaForForbiddenPage(t *testing.T) {
+	defer goleak.VerifyNone(t)
+
+	var requests []string
+	hc := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests = append(requests, req.URL.String())
+		return &http.Response{
+			StatusCode: http.StatusForbidden,
+			Status:     http.StatusText(http.StatusForbidden),
+			Header:     make(http.Header),
+			Body:       io.NopCloser(strings.NewReader("access denied")),
+			Request:    req,
+		}, nil
+	})}
+	r := NewRouter(Options{HTTPClient: hc, AllowJinaReader: true})
+	if _, _, err := r.FetchPageText(context.Background(), "https://public.example.test/restricted"); !errors.Is(err, domain.ErrRegionRefused) {
+		t.Fatalf("expected forbidden page to remain blocked, got %v", err)
+	}
+	if len(requests) != 1 || strings.Contains(requests[0], "r.jina.ai") {
+		t.Fatalf("expected forbidden target not to reach Jina, requests=%v", requests)
+	}
+}
+
 func TestFetchPageTextUsesJinaForPublicFetchFailure(t *testing.T) {
 	defer goleak.VerifyNone(t)
 

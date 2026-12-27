@@ -231,6 +231,11 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 	glToken, _ := s.getenvNonEmpty("GITLAB_TOKEN")
 	ghBase, _ := s.getenvNonEmpty("JOBMATE_GITHUB_API_BASE")
 	glBase, _ := s.getenvNonEmpty("JOBMATE_GITLAB_API_BASE")
+	aiRouter := s.newAIRouter(ws.UserSlug, cfg, compiledRes.Compiled.Identity, st, userID, "portfolio:"+ws.UserSlug)
+	var analyzer miner.Analyzer
+	if aiRouter != nil {
+		analyzer = portfolioAnalyzer{router: aiRouter}
+	}
 
 	m := miner.New(miner.Options{
 		GitHubAPIBase: ghBase,
@@ -238,6 +243,7 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 		GitHubToken:   ghToken,
 		GitLabToken:   glToken,
 		TargetTracks:  cfg.Filters.PrimaryTitles,
+		Analyzer:      analyzer,
 	})
 
 	mRes, err := m.Mine(ctx, compiledRes.Compiled, &mst, mineProjects, mineProblems)

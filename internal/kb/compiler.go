@@ -911,7 +911,12 @@ func parseSolvedProblems(body string, prov domain.Provenance) []domain.SolvedPro
 			Impact:               kv["impact"],
 			Tags:                 splitListField(kv["tags"]),
 			Status:               status,
-			Provenance:           prov,
+			Provenance: domain.Provenance{
+				File:       prov.File,
+				LineStart:  prov.LineStart,
+				LineEnd:    prov.LineEnd,
+				SourceRefs: splitListField(kv["sources"]),
+			},
 		})
 	}
 	return out

@@ -522,9 +522,19 @@
           }),
         ]),
       ]));
+      if (p.symptom) card.appendChild(el("div", { class: "small", text: `Symptom: ${p.symptom}` }));
       if (p.root_cause) card.appendChild(el("div", { class: "small", text: `Root cause: ${p.root_cause}` }));
       if (p.solution_and_tradeoffs) card.appendChild(el("div", { class: "small", text: `Fix: ${p.solution_and_tradeoffs}` }));
       if (p.impact) card.appendChild(el("div", { class: "muted small", text: `Impact: ${p.impact}` }));
+      const sourceRefs = [...new Set([p.commit_url, ...(p.provenance?.source_refs || [])].filter((ref) => /^https?:\/\//i.test(ref || "")))];
+      if (sourceRefs.length) {
+        const evidence = el("div", { class: "muted small" }, [document.createTextNode("Commit evidence: ")]);
+        sourceRefs.forEach((ref, i) => {
+          if (i) evidence.appendChild(document.createTextNode(" · "));
+          evidence.appendChild(el("a", { href: ref, target: "_blank", rel: "noopener noreferrer", text: `commit ${i + 1}` }));
+        });
+        card.appendChild(evidence);
+      }
       card.appendChild(editBox);
       box.appendChild(card);
     }

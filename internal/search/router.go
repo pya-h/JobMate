@@ -323,7 +323,7 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 		}
 	}
 
-	if r.allowJinaReader && !isLocalTarget && !errors.Is(fetchErr, domain.ErrValidationFailed) {
+	if r.allowJinaReader && !isLocalTarget && !isJinaFallbackBlocked(fetchErr) {
 		jinaURL := "https://r.jina.ai/" + u.String()
 		body, jErr := r.httpGet(ctx, jinaURL, map[string]string{
 			"Accept": "text/plain",
@@ -346,6 +346,13 @@ func (r *Router) FetchPageText(ctx context.Context, pageURL string) (string, str
 		return "", "", fetchErr
 	}
 	return "", "empty", nil
+}
+
+func isJinaFallbackBlocked(err error) bool {
+	return errors.Is(err, domain.ErrValidationFailed) ||
+		errors.Is(err, domain.ErrRegionRefused) ||
+		errors.Is(err, domain.ErrAntiBotBlocked) ||
+		errors.Is(err, domain.ErrAuthRequired)
 }
 
 func (r *Router) httpGet(ctx context.Context, rawURL string, headers map[string]string) ([]byte, error) {

@@ -15,10 +15,12 @@ const stateFileName = "miner_state.json"
 // State tracks incremental ETag and commit SHA cursors so portfolio mining only
 // processes new or modified repositories and commits.
 type State struct {
-	LinksHash     string            `json:"links_hash"`
-	RepoETags     map[string]string `json:"repo_etags,omitempty"`
-	ReadmeCache   map[string]string `json:"readme_cache,omitempty"`
-	LastCommitSHA map[string]string `json:"last_commit_sha,omitempty"`
+	LinksHash            string                               `json:"links_hash"`
+	RepoETags            map[string]string                    `json:"repo_etags,omitempty"`
+	ReadmeCache          map[string]string                    `json:"readme_cache,omitempty"`
+	RepoCache            map[string][]ghRepo                  `json:"repo_cache,omitempty"`
+	ProjectAnalysisCache map[string]ProjectAnalysisCacheEntry `json:"project_analysis_cache,omitempty"`
+	LastCommitSHA        map[string]string                    `json:"last_commit_sha,omitempty"`
 }
 
 func LoadState(stateDir string) (State, error) {
@@ -27,9 +29,11 @@ func LoadState(stateDir string) (State, error) {
 	if err != nil {
 		if os.IsNotExist(err) {
 			return State{
-				RepoETags:     make(map[string]string),
-				ReadmeCache:   make(map[string]string),
-				LastCommitSHA: make(map[string]string),
+				RepoETags:            make(map[string]string),
+				ReadmeCache:          make(map[string]string),
+				RepoCache:            make(map[string][]ghRepo),
+				ProjectAnalysisCache: make(map[string]ProjectAnalysisCacheEntry),
+				LastCommitSHA:        make(map[string]string),
 			}, nil
 		}
 		return State{}, fmt.Errorf("read %s: %w", stateFileName, err)
@@ -43,6 +47,12 @@ func LoadState(stateDir string) (State, error) {
 	}
 	if st.ReadmeCache == nil {
 		st.ReadmeCache = make(map[string]string)
+	}
+	if st.RepoCache == nil {
+		st.RepoCache = make(map[string][]ghRepo)
+	}
+	if st.ProjectAnalysisCache == nil {
+		st.ProjectAnalysisCache = make(map[string]ProjectAnalysisCacheEntry)
 	}
 	if st.LastCommitSHA == nil {
 		st.LastCommitSHA = make(map[string]string)

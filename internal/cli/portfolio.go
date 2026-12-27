@@ -259,8 +259,17 @@ func newProblemsListCmd(r *Runner) *cobra.Command {
 				if _, err := fmt.Fprintf(r.Out, "%s  %s [%s]\n", styleOK.Render(p.ID), p.Title, p.Status); err != nil {
 					return fmt.Errorf("write problem line: %w", err)
 				}
+				seenRefs := make(map[string]struct{}, len(p.Provenance.SourceRefs)+1)
+				refs := append([]string(nil), p.Provenance.SourceRefs...)
 				if p.CommitURL != "" {
-					if _, err := fmt.Fprintf(r.Out, "    %s\n", styleDim.Render(p.CommitURL)); err != nil {
+					refs = append([]string{p.CommitURL}, refs...)
+				}
+				for _, ref := range refs {
+					if _, seen := seenRefs[ref]; seen {
+						continue
+					}
+					seenRefs[ref] = struct{}{}
+					if _, err := fmt.Fprintf(r.Out, "    %s\n", styleDim.Render(ref)); err != nil {
 						return fmt.Errorf("write problem url: %w", err)
 					}
 				}

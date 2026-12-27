@@ -3,9 +3,10 @@ package domain
 import "time"
 
 type Provenance struct {
-	File      string `json:"file"`
-	LineStart int    `json:"line_start"`
-	LineEnd   int    `json:"line_end"`
+	File       string   `json:"file"`
+	LineStart  int      `json:"line_start"`
+	LineEnd    int      `json:"line_end"`
+	SourceRefs []string `json:"source_refs,omitempty"`
 }
 
 type LanguageSkill struct {

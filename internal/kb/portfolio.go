@@ -191,6 +191,9 @@ func WriteSolvedProblemsFile(kbDir string, items []domain.SolvedProblem) error {
 		if p.CommitURL != "" {
 			fmt.Fprintf(&sb, "- Commit URL: %s\n", singleLine(p.CommitURL))
 		}
+		if len(p.Provenance.SourceRefs) > 0 {
+			fmt.Fprintf(&sb, "- Sources: %s\n", joinListField(p.Provenance.SourceRefs))
+		}
 		if p.Symptom != "" {
 			fmt.Fprintf(&sb, "- Symptom: %s\n", singleLine(p.Symptom))
 		}
@@ -221,36 +224,100 @@ func UpsertSolvedProblemFile(kbDir string, item domain.SolvedProblem) (domain.So
 		return domain.SolvedProblem{}, false, err
 	}
 	if item.ID == "" {
-		item.ID = ProblemID(item.Title)
+		identity := item.Title
+		if item.ProjectRef != "" || item.CommitSHA != "" {
+			identity = strings.Join([]string{item.ProjectRef, item.CommitSHA, item.Title}, ":")
+		}
+		item.ID = ProblemID(identity)
 	}
 	if item.Status == "" {
 		item.Status = domain.ItemConfirmed
 	}
-	item.Provenance = domain.Provenance{File: ComplexProblemsFile}
+	item.Provenance.File = ComplexProblemsFile
 
-	replaced := false
+	matched := make([]int, 0, 1)
+	itemSources := problemSourceRefs(item)
 	for i := range items {
-		if items[i].ID == item.ID || strings.EqualFold(items[i].Title, item.Title) ||
-			(item.CommitSHA != "" && strings.EqualFold(items[i].CommitSHA, item.CommitSHA)) {
+		if items[i].ID == item.ID || sameProblemCommit(items[i], item) || sameProblemTitle(items[i], item) ||
+			sharesSourceRef(itemSources, problemSourceRefs(items[i])) {
 			if items[i].Status == domain.ItemConfirmed && item.Status == domain.ItemAutoMined {
 				return items[i], false, nil
 			}
-			item.ID = items[i].ID
-			if reflect.DeepEqual(items[i], item) {
-				return items[i], false, nil
-			}
-			items[i] = item
-			replaced = true
-			break
+			matched = append(matched, i)
 		}
 	}
-	if !replaced {
+	if len(matched) == 0 {
 		items = append(items, item)
+	} else {
+		item.ID = items[matched[0]].ID
+		if len(matched) == 1 && reflect.DeepEqual(items[matched[0]], item) {
+			return items[matched[0]], false, nil
+		}
+		matchedSet := make(map[int]struct{}, len(matched))
+		for _, i := range matched {
+			matchedSet[i] = struct{}{}
+		}
+		out := make([]domain.SolvedProblem, 0, len(items)-len(matched)+1)
+		for i, existing := range items {
+			if i == matched[0] {
+				out = append(out, item)
+				continue
+			}
+			if _, ok := matchedSet[i]; !ok {
+				out = append(out, existing)
+			}
+		}
+		items = out
 	}
 	if err := WriteSolvedProblemsFile(kbDir, items); err != nil {
 		return domain.SolvedProblem{}, false, err
 	}
 	return item, true, nil
+}
+
+func problemSourceRefs(p domain.SolvedProblem) []string {
+	refs := append([]string(nil), p.Provenance.SourceRefs...)
+	if p.CommitURL != "" {
+		refs = append(refs, p.CommitURL)
+	}
+	if p.CommitSHA != "" {
+		shaRef := "sha:" + strings.ToLower(p.CommitSHA)
+		if projectRef := strings.ToLower(strings.TrimSpace(p.ProjectRef)); projectRef != "" {
+			shaRef = "sha:" + projectRef + ":" + strings.ToLower(p.CommitSHA)
+		}
+		refs = append(refs, shaRef)
+	}
+	return refs
+}
+
+func sameProblemCommit(left, right domain.SolvedProblem) bool {
+	return left.CommitSHA != "" && strings.EqualFold(left.CommitSHA, right.CommitSHA) &&
+		sameProblemProject(left.ProjectRef, right.ProjectRef)
+}
+
+func sameProblemTitle(left, right domain.SolvedProblem) bool {
+	if !strings.EqualFold(strings.TrimSpace(left.Title), strings.TrimSpace(right.Title)) ||
+		!sameProblemProject(left.ProjectRef, right.ProjectRef) {
+		return false
+	}
+	return len(problemSourceRefs(left)) == 0 && len(problemSourceRefs(right)) == 0
+}
+
+func sameProblemProject(left, right string) bool {
+	return strings.EqualFold(strings.TrimSpace(left), strings.TrimSpace(right))
+}
+
+func sharesSourceRef(left, right []string) bool {
+	seen := make(map[string]struct{}, len(left))
+	for _, ref := range left {
+		seen[strings.ToLower(strings.TrimSpace(ref))] = struct{}{}
+	}
+	for _, ref := range right {
+		if _, ok := seen[strings.ToLower(strings.TrimSpace(ref))]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 func RemoveSolvedProblemFile(kbDir, idOrTitle string) (domain.SolvedProblem, bool, error) {

@@ -179,12 +179,243 @@ func TestMineProjectsAndProblemsWithETagAndSHACursor(t *testing.T) {
 	}
 
 	// Projects-only run with unchanged repo list ETag must receive 304 Not Modified.
+	delete(st.ReadmeCache, "gh:readme:alice/jobengine")
 	res3, err := m.Mine(context.Background(), compiled, st, true, false)
 	if err != nil {
 		t.Fatalf("third Mine (projects ETag): %v", err)
 	}
-	if res3.ReposNotModified != 1 || len(res3.Projects) != 0 {
-		t.Fatalf("expected 304 skip on unchanged ETag, got %+v", res3)
+	if res3.ReposNotModified != 2 || len(res3.Projects) != 1 {
+		t.Fatalf("expected repo cache and README refresh to survive 304 responses, got %+v", res3)
+	}
+	if _, ok := st.ReadmeCache["gh:readme:alice/jobengine"]; !ok {
+		t.Fatalf("expected legacy README cache miss to be refetched and cached")
+	}
+}
+
+func TestMineMultipleGitHubProfilesAndCachedRepoLists(t *testing.T) {
+	profiles := map[string]map[string]any{
+		"alice": {"name": "alpha", "full_name": "alice/alpha", "html_url": "https://github.com/alice/alpha", "description": "Go queue engine", "language": "Go", "size": 50, "pushed_at": testkit.FixedUTC.Format(time.RFC3339)},
+		"bob":   {"name": "beta", "full_name": "bob/beta", "html_url": "https://github.com/bob/beta", "description": "Go worker service", "language": "Go", "size": 50, "pushed_at": testkit.FixedUTC.Format(time.RFC3339)},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		for user, repo := range profiles {
+			if r.URL.Path == "/users/"+user+"/repos" {
+				etag := `"` + user + `-repos"`
+				if r.Header.Get("If-None-Match") == etag {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("ETag", etag)
+				_ = json.NewEncoder(w).Encode([]map[string]any{repo})
+				return
+			}
+		}
+		for _, repo := range profiles {
+			fullName := repo["full_name"].(string)
+			if r.URL.Path == "/repos/"+fullName+"/readme" {
+				etag := `"` + strings.ReplaceAll(fullName, "/", "-") + `-readme"`
+				if r.Header.Get("If-None-Match") == etag {
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("ETag", etag)
+				_ = json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": base64.StdEncoding.EncodeToString([]byte("# Project\n\nA reliable Go service with queue architecture and tests."))})
+				return
+			}
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	compiled := domain.CompiledKB{Identity: domain.Identity{Links: domain.IdentityLinks{
+		GitHub: "https://github.com/alice",
+		Custom: []string{"https://github.com/bob"},
+	}}}
+	state := &miner.State{}
+	analyzer := &analyzerStub{}
+	m := miner.New(miner.Options{GitHubAPIBase: srv.URL, HTTPClient: srv.Client(), Now: func() time.Time { return testkit.FixedUTC }, Analyzer: analyzer})
+	first, err := m.Mine(context.Background(), compiled, state, true, false)
+	if err != nil {
+		t.Fatalf("first Mine: %v", err)
+	}
+	if len(first.Projects) != 2 {
+		t.Fatalf("expected projects from both GitHub profiles, got %+v", first.Projects)
+	}
+	if analyzer.projectCalls != 1 || len(state.ProjectAnalysisCache) != 2 {
+		t.Fatalf("expected one project analysis and two cached results, calls=%d cache=%d", analyzer.projectCalls, len(state.ProjectAnalysisCache))
+	}
+	second, err := m.Mine(context.Background(), compiled, state, true, false)
+	if err != nil {
+		t.Fatalf("second Mine: %v", err)
+	}
+	if len(second.Projects) != 2 || second.ReposNotModified != 4 {
+		t.Fatalf("expected cached repositories after both list and README 304s, got %+v", second)
+	}
+	if analyzer.projectCalls != 1 {
+		t.Fatalf("expected unchanged projects to reuse AI analyses, calls=%d", analyzer.projectCalls)
+	}
+}
+
+func TestMineExplicitGitHubRepoPersistsAcrossNotModifiedResponse(t *testing.T) {
+	var repoHits atomic.Int32
+	var readmeHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/alice/solo":
+			repoHits.Add(1)
+			if r.Header.Get("If-None-Match") == `"solo-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"solo-v1"`)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"name": "solo", "full_name": "alice/solo", "html_url": "https://github.com/alice/solo",
+				"description": "Reliable Go worker scheduler", "language": "Go", "size": 120,
+				"pushed_at": testkit.FixedUTC.Format(time.RFC3339), "owner": map[string]any{"login": "alice"},
+			})
+		case "/repos/alice/solo/readme":
+			readmeHits.Add(1)
+			if r.Header.Get("If-None-Match") == `"solo-readme-v1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("ETag", `"solo-readme-v1"`)
+			content := base64.StdEncoding.EncodeToString([]byte("# Solo\n\nA tested Go worker service with reliable queue processing."))
+			_ = json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": content})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	compiled := domain.CompiledKB{Identity: domain.Identity{Links: domain.IdentityLinks{GitHub: "https://github.com/alice/solo"}}}
+	analyzer := &analyzerStub{}
+	m := miner.New(miner.Options{GitHubAPIBase: srv.URL, HTTPClient: srv.Client(), Analyzer: analyzer})
+	state := &miner.State{}
+	first, err := m.Mine(context.Background(), compiled, state, true, false)
+	if err != nil {
+		t.Fatalf("first Mine: %v", err)
+	}
+	if len(first.Projects) != 1 {
+		t.Fatalf("expected explicit repository to be mined, got %+v", first.Projects)
+	}
+
+	stateDir := t.TempDir()
+	if err := miner.SaveState(stateDir, *state); err != nil {
+		t.Fatalf("save state: %v", err)
+	}
+	reloaded, err := miner.LoadState(stateDir)
+	if err != nil {
+		t.Fatalf("reload state: %v", err)
+	}
+	second, err := m.Mine(context.Background(), compiled, &reloaded, true, false)
+	if err != nil {
+		t.Fatalf("second Mine: %v", err)
+	}
+	if len(second.Projects) != 1 || second.ReposNotModified != 2 {
+		t.Fatalf("expected project and README caches after reload and 304s, got %+v", second)
+	}
+	if repoHits.Load() != 2 || readmeHits.Load() != 2 || analyzer.projectCalls != 1 {
+		t.Fatalf("expected cached 304 responses and AI result reuse, repo=%d readme=%d analysis=%d", repoHits.Load(), readmeHits.Load(), analyzer.projectCalls)
+	}
+}
+
+type analyzerStub struct {
+	projectCalls  int
+	projects      []miner.ProjectAnalysis
+	groups        []miner.ProblemGroup
+	problemCalls  int
+	problemInputs []miner.ProblemCandidate
+}
+
+func (a *analyzerStub) FinalizeProjects(_ context.Context, in []miner.ProjectCandidate) ([]miner.ProjectAnalysis, error) {
+	a.projectCalls++
+	if a.projects == nil {
+		out := make([]miner.ProjectAnalysis, 0, len(in))
+		for _, candidate := range in {
+			out = append(out, miner.ProjectAnalysis{ProjectID: candidate.Project.ID, Summary: "AI: " + candidate.Project.Summary})
+		}
+		return out, nil
+	}
+	return a.projects, nil
+}
+
+func (a *analyzerStub) FinalizeProblems(_ context.Context, in []miner.ProblemCandidate) ([]miner.ProblemGroup, error) {
+	a.problemCalls++
+	a.problemInputs = append(a.problemInputs, in...)
+	return a.groups, nil
+}
+
+func TestMineProblemAnalysisGroupsRelatedCommits(t *testing.T) {
+	const firstSHA = "aaa111122223333"
+	const secondSHA = "bbb444455556666"
+	commits := []map[string]any{
+		{"sha": firstSHA, "html_url": "https://github.com/alice/worker/commit/" + firstSHA, "commit": map[string]any{"message": "fix: prevent worker starvation\n\nReduced median worker wait time."}},
+		{"sha": secondSHA, "html_url": "https://github.com/alice/worker/commit/" + secondSHA, "commit": map[string]any{"message": "fix: avoid lost wakeups"}},
+	}
+	details := map[string]map[string]any{
+		firstSHA:  {"sha": firstSHA, "html_url": commits[0]["html_url"], "commit": map[string]any{"message": "fix: prevent worker starvation\n\nReduced median worker wait time."}, "stats": map[string]any{"additions": 8, "deletions": 3, "total": 11}, "files": []map[string]any{{"filename": "internal/worker.go", "status": "modified", "additions": 8, "deletions": 3, "changes": 11, "patch": "@@ -1 +1 @@\n- wait\n+ wake"}}},
+		secondSHA: {"sha": secondSHA, "html_url": commits[1]["html_url"], "commit": map[string]any{"message": "fix: avoid lost wakeups"}, "stats": map[string]any{"additions": 6, "deletions": 2, "total": 8}, "files": []map[string]any{{"filename": "internal/worker.go", "status": "modified", "additions": 6, "deletions": 2, "changes": 8, "patch": "@@ -4 +4 @@\n- signal\n+ signal under lock"}}},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/alice/worker":
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "worker", "full_name": "alice/worker", "html_url": "https://github.com/alice/worker", "owner": map[string]any{"login": "alice"}})
+		case "/repos/alice/worker/commits":
+			_ = json.NewEncoder(w).Encode(commits)
+		default:
+			sha := strings.TrimPrefix(r.URL.Path, "/repos/alice/worker/commits/")
+			if detail, ok := details[sha]; ok {
+				_ = json.NewEncoder(w).Encode(detail)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	analyzer := &analyzerStub{groups: []miner.ProblemGroup{{
+		ProjectRef:           "alice/worker",
+		CommitSHAs:           []string{firstSHA, secondSHA},
+		Title:                "Resolved worker starvation and missed wakeups",
+		Symptom:              "Workers could remain idle while queued work was available.",
+		RootCause:            "Wakeup signaling could race with the worker wait transition.",
+		SolutionAndTradeoffs: "Moved the signal into the synchronized state transition, reducing the lost-wakeup window.",
+	}}}
+	m := miner.New(miner.Options{GitHubAPIBase: srv.URL, HTTPClient: srv.Client(), Analyzer: analyzer})
+	compiled := domain.CompiledKB{Identity: domain.Identity{Links: domain.IdentityLinks{GitHub: "https://github.com/alice/worker"}}}
+	state := &miner.State{}
+	result, err := m.Mine(context.Background(), compiled, state, false, true)
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if analyzer.problemCalls != 1 || len(analyzer.problemInputs) != 1 {
+		t.Fatalf("expected one AI analysis batch, calls=%d inputs=%d", analyzer.problemCalls, len(analyzer.problemInputs))
+	}
+	input := analyzer.problemInputs[0]
+	if len(input.Commits) != 2 || input.Commits[0].Files[0].Path != "internal/worker.go" || input.Commits[0].Files[0].Patch == "" {
+		t.Fatalf("expected AI analysis to receive commit messages, changed paths, and patch excerpts: %+v", input)
+	}
+	if len(input.Commits[0].SignalTags) == 0 || input.Commits[0].SignalTags[0] != "fix" ||
+		!strings.Contains(input.Commits[0].MeasuredImpact, "Reduced median worker wait time") {
+		t.Fatalf("expected AI analysis to receive deterministic signal and impact helpers: %+v", input.Commits[0])
+	}
+	if len(result.Problems) != 1 {
+		t.Fatalf("expected related commits to be grouped into one problem, got %+v", result.Problems)
+	}
+	problem := result.Problems[0]
+	if problem.Title != "Resolved worker starvation and missed wakeups" || len(problem.Provenance.SourceRefs) != 2 || problem.CommitSHA != firstSHA {
+		t.Fatalf("unexpected grouped problem: %+v", problem)
+	}
+	if state.LastCommitSHA["alice/worker"] != firstSHA {
+		t.Fatalf("expected latest commit cursor to advance, got %+v", state.LastCommitSHA)
+	}
+	second, err := m.Mine(context.Background(), compiled, state, false, true)
+	if err != nil {
+		t.Fatalf("second Mine: %v", err)
+	}
+	if len(second.Problems) != 0 || analyzer.problemCalls != 1 || second.CommitsNotChanged != 1 {
+		t.Fatalf("expected unchanged commit page to skip another AI call, result=%+v calls=%d", second, analyzer.problemCalls)
 	}
 }
 
