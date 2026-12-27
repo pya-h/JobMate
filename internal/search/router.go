@@ -532,6 +532,10 @@ func rateLimitedError(op, retryAfter string) error {
 	ra := strings.TrimSpace(retryAfter)
 	if n, err := strconv.Atoi(ra); err == nil && n > 0 {
 		msg = fmt.Sprintf("http 429 retry-after=%d", n)
+	} else if t, err := http.ParseTime(ra); err == nil {
+		if secs := int(time.Until(t).Seconds()); secs > 0 {
+			msg = fmt.Sprintf("http 429 retry-after=%d", secs)
+		}
 	}
 	return domain.NewError(domain.ErrKindRateLimited, op, msg, domain.ErrRateLimited)
 }

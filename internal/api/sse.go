@@ -117,12 +117,17 @@ func (h *EventHub) unsubscribe(sub *subscriber) {
 }
 
 func (h *EventHub) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	h.ServeHTTPForUser(w, r, r.URL.Query().Get("user"))
+}
+
+// ServeHTTPForUser streams events scoped strictly to userSlug so multi-user
+// callers passing X-JobMate-User or relying on the server default stay isolated.
+func (h *EventHub) ServeHTTPForUser(w http.ResponseWriter, r *http.Request, userSlug string) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support SSE flushing")
 		return
 	}
-	userSlug := r.URL.Query().Get("user")
 	sub, hist, open := h.subscribe(userSlug)
 	if !open {
 		writeError(w, http.StatusServiceUnavailable, "hub_closed", "event stream is shutting down")

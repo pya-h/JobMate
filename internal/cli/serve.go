@@ -11,6 +11,7 @@ import (
 	"os/signal"
 	"runtime"
 	"strconv"
+	"strings"
 	"syscall"
 	"time"
 
@@ -59,6 +60,10 @@ func newUICmd(r *Runner) *cobra.Command {
 }
 
 func runServe(parentCtx context.Context, r *Runner, host string, port int, openBrowser, allowFullAuto bool) error {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return fmt.Errorf("configure server: host must not be empty (use 127.0.0.1 for loopback or 0.0.0.0 with %s)", api.EnvServerToken)
+	}
 	token := os.Getenv(api.EnvServerToken)
 	srvCfg := api.ServerConfig{
 		Host:            host,

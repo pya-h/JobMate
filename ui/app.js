@@ -61,11 +61,26 @@
     state.objectURLs = [];
   }
 
+  let toastTimer = null;
   function toast(msg, isErr = false) {
     const area = $("toast-area");
     area.textContent = msg;
     area.className = isErr ? "toast err" : "toast";
-    setTimeout(() => area.classList.add("hidden"), 4500);
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      area.classList.add("hidden");
+      toastTimer = null;
+    }, 4500);
+  }
+
+  function uiAction(fn) {
+    return async (ev) => {
+      try {
+        await fn(ev);
+      } catch (err) {
+        if (err && err.message !== "Unauthorized") toast(err.message || String(err), true);
+      }
+    };
   }
 
   function apiURL(path, params = {}) {
@@ -169,6 +184,13 @@
         headers: authHeaders(),
         signal: ctrl.signal,
       });
+      if (res.status === 401) {
+        state.authRequired = true;
+        $("sse-dot").className = "status-dot off";
+        $("sse-label").textContent = "Auth required";
+        showAuthModal("Valid Bearer token required.");
+        return;
+      }
       if (!res.ok || !res.body) throw new Error("SSE HTTP " + res.status);
       $("sse-dot").className = "status-dot on";
       $("sse-label").textContent = "Stream connected";
@@ -251,11 +273,11 @@
           el("button", {
             class: "btn btn-sm btn-danger",
             text: "Remove",
-            onclick: async () => {
+            onclick: uiAction(async () => {
               await apiFetch(`/api/v1/kb/staged/${f.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" });
               toast("Removed staged file");
-              loadWorkspaceView();
-            },
+              await loadWorkspaceView();
+            }),
           }),
         ]));
       }
@@ -277,15 +299,15 @@
             el("button", {
               class: "btn btn-sm btn-primary",
               text: "Save",
-              onclick: async () => {
+              onclick: uiAction(async () => {
                 if (!inp.value.trim()) return;
                 await apiFetch(`/api/v1/questions/${encodeURIComponent(q.id)}/answer`, {
                   method: "POST",
                   json: { answer: inp.value.trim(), confirmed: true },
                 });
                 toast("Question answered");
-                loadWorkspaceView();
-              },
+                await loadWorkspaceView();
+              }),
             }),
           ]),
         ]));
@@ -311,11 +333,11 @@
           el("button", {
             class: "btn btn-sm btn-danger",
             text: "Delete",
-            onclick: async () => {
+            onclick: uiAction(async () => {
               await apiFetch(`/api/v1/projects/${encodeURIComponent(p.id)}`, { method: "DELETE" });
               toast("Project removed");
-              loadWorkspaceView();
-            },
+              await loadWorkspaceView();
+            }),
           }),
         ]),
         p.summary ? el("div", { class: "small", text: p.summary }) : null,
@@ -338,11 +360,11 @@
           el("button", {
             class: "btn btn-sm btn-danger",
             text: "Delete",
-            onclick: async () => {
+            onclick: uiAction(async () => {
               await apiFetch(`/api/v1/problems/${encodeURIComponent(p.id)}`, { method: "DELETE" });
               toast("Problem removed");
-              loadWorkspaceView();
-            },
+              await loadWorkspaceView();
+            }),
           }),
         ]),
         p.root_cause ? el("div", { class: "small", text: `Root cause: ${p.root_cause}` }) : null,
@@ -360,11 +382,13 @@
       return;
     }
     for (const p of list) {
+      const tier = [p.cost_tier || (p.local ? "local" : "cloud"), p.local ? "local" : ""].filter((v, i, arr) => v && arr.indexOf(v) === i).join(" • ");
+      const notes = [p.skipped_reason || "", p.trains_on_free_tier ? "trains on free tier" : ""].filter(Boolean).join(" • ");
       tbody.appendChild(el("tr", {}, [
         el("td", { text: p.name || "" }),
-        el("td", { text: p.kind || "" }),
+        el("td", { text: tier }),
         el("td", {}, [el("span", { class: badgeClass(p.active ? "active" : "off"), text: p.active ? "active" : "inactive" })]),
-        el("td", { class: "muted", text: p.reason || p.base_url || "" }),
+        el("td", { class: "muted", text: notes }),
       ]));
     }
   }
@@ -398,12 +422,12 @@
           el("button", {
             class: "btn btn-sm",
             text: "Test",
-            onclick: async () => {
+            onclick: uiAction(async () => {
               const res = await apiFetch("/api/v1/sources/test", { method: "POST", json: { id_or_url: s.id || s.endpoint_url } });
               const out = $("discover-output");
               out.classList.remove("hidden");
               out.textContent = JSON.stringify(res, null, 2);
-            },
+            }),
           }),
         ]),
       ]));
@@ -466,12 +490,14 @@
       }
       for (const r of reps) {
         const name = (r.report_path || "").split("/").pop() || "report.md";
+        const appliedN = (r.applied_slugs || []).length;
+        const pendingN = (r.pending_slugs || []).length;
         listBox.appendChild(el("div", {
           class: "list-card clickable",
           onclick: () => inspectReport(name, r),
         }, [
           el("strong", { text: name }),
-          el("div", { class: "muted small", text: `Applied: ${r.applied_count || 0} • Pending: ${r.pending_count || 0} • Rejected: ${r.rejected_count || 0}` }),
+          el("div", { class: "muted small", text: `Applied: ${appliedN} • Pending: ${pendingN} • Rejected: ${r.rejected_count || 0}` }),
         ]));
       }
       return;
@@ -503,8 +529,10 @@
   async function inspectReport(fileName, rep) {
     state.selectedSlug = null;
     state.selectedBundle = null;
+    const appliedN = (rep.applied_slugs || []).length;
+    const pendingN = (rep.pending_slugs || []).length;
     $("inspector-title").textContent = fileName;
-    $("inspector-meta").textContent = `Run ID: ${rep.run_id || "-"} • Applied ${rep.applied_count || 0} • Pending ${rep.pending_count || 0}`;
+    $("inspector-meta").textContent = `Run ID: ${rep.run_id || "-"} • Applied ${appliedN} • Pending ${pendingN}`;
     clear($("bundle-score-strip"));
     document.querySelectorAll("#bundle-actions button").forEach((b) => b.classList.add("hidden"));
     const pane = $("preview-pane");
@@ -612,7 +640,7 @@
           el("button", {
             class: "btn btn-primary",
             text: "Save & Learn",
-            onclick: async () => {
+            onclick: uiAction(async () => {
               const res = await apiFetch(`/api/v1/applications/${encodeURIComponent(slug)}/answers`, {
                 method: "POST",
                 json: { text: ta.value, model: "" },
@@ -620,7 +648,7 @@
               d.answers_md = ta.value;
               learnOut.textContent = "Saved. Learned patterns: " + JSON.stringify(res.learned_patterns || []);
               toast("Answers saved & fed to Humanizer");
-            },
+            }),
           }),
         ]));
         pane.appendChild(learnOut);
@@ -712,6 +740,12 @@
     $("user-apply-btn").addEventListener("click", () => {
       const val = $("user-slug-input").value.trim() || "default";
       state.user = val;
+      state.selectedSlug = null;
+      state.selectedBundle = null;
+      $("sse-log").textContent = "Waiting for pipeline events...";
+      $("inspector-title").textContent = "Select a Bundle or Report";
+      $("inspector-meta").textContent = "";
+      clear($("bundle-score-strip"));
       toast(`Switched workspace to ${val}`);
       connectSSE();
       refreshCurrentView();
@@ -735,29 +769,29 @@
     });
 
     // Workspace actions
-    $("btn-init-ws").addEventListener("click", async () => {
+    $("btn-init-ws").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/init", { method: "POST" });
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("Workspace initialized");
-      loadWorkspaceView();
-    });
-    $("btn-init-kb").addEventListener("click", async () => {
+      await loadWorkspaceView();
+    }));
+    $("btn-init-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/init", { method: "POST" });
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("KB starter templates created");
-    });
-    $("btn-collect-kb").addEventListener("click", async () => {
+    }));
+    $("btn-collect-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/collect", { method: "POST" });
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("KB collected");
-      loadWorkspaceView();
-    });
-    $("btn-lint-kb").addEventListener("click", async () => {
+      await loadWorkspaceView();
+    }));
+    $("btn-lint-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/lint");
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("KB lint complete");
-    });
-    $("btn-stage-upload").addEventListener("click", async () => {
+    }));
+    $("btn-stage-upload").addEventListener("click", uiAction(async () => {
       const files = $("kb-stage-file").files;
       if (!files.length) return toast("Select file(s) first", true);
       for (const f of files) {
@@ -767,15 +801,15 @@
         await apiFetch("/api/v1/kb/staged", { method: "POST", body: fd });
       }
       toast(`Staged ${files.length} file(s)`);
-      loadWorkspaceView();
-    });
-    $("btn-stage-commit").addEventListener("click", async () => {
+      await loadWorkspaceView();
+    }));
+    $("btn-stage-commit").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/staged/commit", { method: "POST" });
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("Committed staged KB & collected");
-      loadWorkspaceView();
-    });
-    $("btn-zip-upload").addEventListener("click", async () => {
+      await loadWorkspaceView();
+    }));
+    $("btn-zip-upload").addEventListener("click", uiAction(async () => {
       const file = $("kb-zip-file").files[0];
       if (!file) return toast("Select a .zip file first", true);
       const fd = new FormData();
@@ -783,9 +817,9 @@
       const res = await apiFetch("/api/v1/kb/upload-zip", { method: "POST", body: fd });
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("ZIP uploaded & collected");
-      loadWorkspaceView();
-    });
-    $("btn-add-fact").addEventListener("click", async () => {
+      await loadWorkspaceView();
+    }));
+    $("btn-add-fact").addEventListener("click", uiAction(async () => {
       const text = $("add-fact-text").value.trim();
       if (!text) return;
       const res = await apiFetch("/api/v1/facts", {
@@ -795,17 +829,17 @@
       $("add-fact-result").textContent = JSON.stringify(res, null, 2);
       $("add-fact-text").value = "";
       toast("Fact added");
-      loadWorkspaceView();
-    });
-    $("btn-mine-now").addEventListener("click", async () => {
+      await loadWorkspaceView();
+    }));
+    $("btn-mine-now").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: true, problems: true } });
       const out = $("mine-result");
       out.classList.remove("hidden");
       out.textContent = JSON.stringify(res, null, 2);
       toast("Portfolio mining finished");
-      loadWorkspaceView();
-    });
-    $("project-form").addEventListener("submit", async (e) => {
+      await loadWorkspaceView();
+    }));
+    $("project-form").addEventListener("submit", uiAction(async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
       const stack = String(fd.get("stack") || "").split(",").map((x) => x.trim()).filter(Boolean);
@@ -815,9 +849,9 @@
       });
       e.target.reset();
       toast("Project added");
-      loadWorkspaceView();
-    });
-    $("problem-form").addEventListener("submit", async (e) => {
+      await loadWorkspaceView();
+    }));
+    $("problem-form").addEventListener("submit", uiAction(async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
       await apiFetch("/api/v1/problems", {
@@ -832,19 +866,26 @@
       });
       e.target.reset();
       toast("Problem added");
-      loadWorkspaceView();
-    });
-    $("btn-test-providers").addEventListener("click", async () => {
+      await loadWorkspaceView();
+    }));
+    $("btn-test-providers").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/providers/test", { method: "POST" });
       const out = $("providers-output");
       out.classList.remove("hidden");
       out.textContent = JSON.stringify(res, null, 2);
-    });
-    $("btn-bench-providers").addEventListener("click", async () => {
+    }));
+    $("btn-bench-providers").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/providers/bench", { method: "POST" });
       const out = $("providers-output");
       out.classList.remove("hidden");
       out.textContent = JSON.stringify(res, null, 2);
+    }));
+    $("db-import-file").addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith(".json")) $("db-import-format").value = "json";
+      else if (lower.endsWith(".zst") || lower.endsWith(".tar.zst")) $("db-import-format").value = "tar.zst";
     });
     async function downloadExport(format) {
       try {
@@ -863,7 +904,7 @@
     }
     $("btn-export-zst").addEventListener("click", () => downloadExport("tar.zst"));
     $("btn-export-json").addEventListener("click", () => downloadExport("json"));
-    $("btn-db-import").addEventListener("click", async () => {
+    $("btn-db-import").addEventListener("click", uiAction(async () => {
       const file = $("db-import-file").files[0];
       if (!file) return toast("Select a backup archive first", true);
       const fd = new FormData();
@@ -877,7 +918,7 @@
       out.classList.remove("hidden");
       out.textContent = JSON.stringify(res, null, 2);
       toast("DB import complete");
-    });
+    }));
 
     // Discover actions
     const runDiscoverAction = async (path, json, msg) => {
@@ -905,15 +946,15 @@
         offline_links: $("single-job-offline").checked,
       }, "Single job bundle ready");
     });
-    $("btn-add-source").addEventListener("click", async () => {
+    $("btn-add-source").addEventListener("click", uiAction(async () => {
       const url = $("add-source-url").value.trim();
       if (!url) return;
       await apiFetch("/api/v1/sources", { method: "POST", json: { url, adapter: $("add-source-adapter").value.trim() } });
       $("add-source-url").value = "";
       toast("Source added");
-      loadDiscoverView();
-    });
-    $("btn-filter-jobs").addEventListener("click", loadDiscoverView);
+      await loadDiscoverView();
+    }));
+    $("btn-filter-jobs").addEventListener("click", uiAction(loadDiscoverView));
 
     // Run & deliverables actions
     $("btn-start-run").addEventListener("click", async () => {
@@ -940,42 +981,42 @@
         renderPreviewTab();
       });
     });
-    $("btn-bundle-approve").addEventListener("click", async () => {
+    $("btn-bundle-approve").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
       await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/approve`, { method: "POST", json: { approve: true } });
       toast("Approved bundle");
-      loadDeliverablesView();
-    });
-    $("btn-bundle-decline").addEventListener("click", async () => {
+      await loadDeliverablesView();
+    }));
+    $("btn-bundle-decline").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
       await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/approve`, { method: "POST", json: { approve: false } });
       toast("Declined bundle");
-      loadDeliverablesView();
-    });
-    $("btn-bundle-mark-applied").addEventListener("click", async () => {
+      await loadDeliverablesView();
+    }));
+    $("btn-bundle-mark-applied").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
       await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/mark`, { method: "POST", json: { state: "applied" } });
       toast("Marked applied");
-      loadDeliverablesView();
-    });
-    $("btn-bundle-archive").addEventListener("click", async () => {
+      await loadDeliverablesView();
+    }));
+    $("btn-bundle-archive").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
       await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/mark`, { method: "POST", json: { state: "archived" } });
       toast("Archived bundle");
-      loadDeliverablesView();
-    });
-    $("btn-bundle-prep").addEventListener("click", async () => {
+      await loadDeliverablesView();
+    }));
+    $("btn-bundle-prep").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
       await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/prep`, { method: "POST" });
       toast("Offline prep app generated");
-      inspectBundle(state.selectedSlug);
-    });
-    $("btn-bundle-audit").addEventListener("click", async () => {
+      await inspectBundle(state.selectedSlug);
+    }));
+    $("btn-bundle-audit").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
       await inspectBundle(state.selectedSlug);
       state.previewTab = "qa";
       renderPreviewTab();
-    });
+    }));
 
     // Help search
     $("catalog-search").addEventListener("input", renderCatalog);

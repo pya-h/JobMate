@@ -235,3 +235,24 @@ func TestHandoffPreservesMetadataAndAwaitingStatus(t *testing.T) {
 		t.Fatalf("expected attribute selector for special CSS id, got %+v", hp.PrefillFields)
 	}
 }
+
+func TestBuildSubmitFieldsOnlyMapsResumeToResumeFile(t *testing.T) {
+	fields := []domain.FormField{
+		{ID: "cv", Name: "cv", Label: "Resume", InputType: "file", MappedKBKey: "resume_file"},
+		{ID: "cl", Name: "cl", Label: "Cover Letter", InputType: "file", MappedKBKey: "cover_letter_file"},
+		{ID: "ws", Name: "ws", Label: "Writing Sample", InputType: "file", MappedKBKey: ""},
+	}
+	out := buildSubmitFields(fields, "/tmp/resume.pdf", "")
+	if len(out) != 3 {
+		t.Fatalf("expected 3 fields, got %d", len(out))
+	}
+	if out[0].Value != "/tmp/resume.pdf" {
+		t.Fatalf("expected resume.pdf on resume_file, got %q", out[0].Value)
+	}
+	if out[1].Value != "" {
+		t.Fatalf("expected empty cover letter input when coverPath empty, got %q", out[1].Value)
+	}
+	if out[2].Value != "" {
+		t.Fatalf("expected empty unrelated file input, got %q", out[2].Value)
+	}
+}

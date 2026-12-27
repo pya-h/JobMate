@@ -268,6 +268,27 @@ func TestSecondCountryDropdownCannotEraseExclusion(t *testing.T) {
 	}
 }
 
+func TestPhoneCountryCodeDoesNotTriggerCanary(t *testing.T) {
+	mockHTML := `<form>
+		<label for="cc">Country code</label>
+		<select id="cc"><option>+1</option><option>+44</option></select>
+	</form>`
+	capRes, err := CaptureForm(context.Background(), "http://example.test", CaptureOptions{
+		HTTPClient: &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: 200, Body: ioNopCloser(mockHTML), Header: make(http.Header)}, nil
+		})},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	kb := syntheticKB()
+	kb.Identity.ResidenceCountry = "Iran"
+	ClassifyAndSuggest(context.Background(), &capRes, ClassifyOptions{KB: kb})
+	if capRes.Schema.CountryDropdownHasUsr != nil || capRes.PrimaryBlocker == domain.BlockerCountryExcluded {
+		t.Fatalf("phone country code must not trigger country canary, got has=%v blocker=%s", capRes.Schema.CountryDropdownHasUsr, capRes.PrimaryBlocker)
+	}
+}
+
 func TestGreenhouseOwnWordsAndRadioAndOverlapGuards(t *testing.T) {
 	ghRaw := []byte(`{
 		"questions": [

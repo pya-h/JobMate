@@ -343,7 +343,13 @@ func mapFactualField(f *domain.FormField, text string, kb domain.CompiledKB, res
 			val = kb.Identity.Links.Website
 		}
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.links.portfolio", val, 0.95
-	case strings.Contains(text, "country") || strings.Contains(text, "where are you located") || strings.Contains(text, "location country"):
+	case (strings.Contains(text, "country") &&
+		!strings.Contains(text, "country code") &&
+		!strings.Contains(text, "dial code") &&
+		!strings.Contains(text, "phone code") &&
+		!strings.Contains(text, "calling code")) ||
+		strings.Contains(text, "where are you located") ||
+		strings.Contains(text, "location country"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.residence_country", residence, 0.93
 	case strings.Contains(text, "timezone") || strings.Contains(text, "time zone") || strings.Contains(text, "utc offset"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "identity.timezone", kb.Identity.Timezone, 0.94

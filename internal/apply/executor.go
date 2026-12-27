@@ -522,7 +522,7 @@ func buildSubmitFields(fields []domain.FormField, resumePath, coverPath string) 
 		if f.InputType == "file" {
 			if f.MappedKBKey == "cover_letter_file" && coverPath != "" {
 				val = coverPath
-			} else if resumePath != "" {
+			} else if f.MappedKBKey == "resume_file" && resumePath != "" {
 				val = resumePath
 			}
 		}

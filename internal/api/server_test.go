@@ -264,11 +264,16 @@ func TestEndpointsKBPortfolioJobsAndDeliverables(t *testing.T) {
 	os.WriteFile(filepath.Join(bundleDir, "resume.html"), []byte("<html><body><h1>Alice</h1></body></html>"), 0o600)
 	os.WriteFile(filepath.Join(bundleDir, "application-answers.md"), []byte("I spearheaded leveraging synergistic APIs for scale."), 0o600)
 	os.WriteFile(filepath.Join(bundleDir, "notes.md"), []byte("# Notes\n"), 0o600)
-	os.WriteFile(filepath.Join(bundleDir, "handoff.json"), []byte(`{"job_id":"j1","company":"Acme","role":"Go Engineer","ats_score":91,"qa_passed":true}`), 0o600)
+	os.WriteFile(filepath.Join(bundleDir, "handoff.json"), []byte(`{"job_id":"j1","company":"Acme","title":"Go Engineer","ats_score":91,"qa_passed":true}`), 0o600)
 
 	appsRec := doJSON(http.MethodGet, "/api/v1/applications?user=alice&bucket=pending", nil, http.StatusOK)
-	if !strings.Contains(appsRec.Body.String(), "acme-go") {
-		t.Fatalf("missing bundle acme-go: %s", appsRec.Body.String())
+	if !strings.Contains(appsRec.Body.String(), "acme-go") || !strings.Contains(appsRec.Body.String(), `"role": "Go Engineer"`) {
+		t.Fatalf("missing bundle acme-go or title->role mapping: %s", appsRec.Body.String())
+	}
+	// Unknown API route returns JSON 404 (not plain text).
+	nf := doJSON(http.MethodGet, "/api/v1/does-not-exist", nil, http.StatusNotFound)
+	if !strings.Contains(nf.Header().Get("Content-Type"), "application/json") {
+		t.Fatalf("expected JSON 404 content type, got %q", nf.Header().Get("Content-Type"))
 	}
 	doJSON(http.MethodGet, "/api/v1/applications/acme-go?user=alice", nil, http.StatusOK)
 	doJSON(http.MethodGet, "/api/v1/applications/acme-go/files/resume.html?user=alice", nil, http.StatusOK)
@@ -364,6 +369,46 @@ func TestSSEEventFanOut(t *testing.T) {
 	if !gotReplay || !gotLive {
 		t.Fatalf("SSE fan-out failed: replay=%v live=%v", gotReplay, gotLive)
 	}
+}
+
+func TestSSEServerUserIsolation(t *testing.T) {
+	svc := newTestService(t, t.TempDir())
+	srv, err := NewServer(svc, ServerConfig{Host: DefaultHost, Port: DefaultPort, DefaultUserSlug: "alice"}, ui.Assets)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	srv.Hub().Emit(app.Event{Kind: app.EventProgress, Stage: "s", Message: "bob-secret", UserSlug: "bob"})
+	srv.Hub().Emit(app.Event{Kind: app.EventProgress, Stage: "s", Message: "alice-visible", UserSlug: "alice"})
+
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ts.URL+"/api/v1/events?replay=1", nil)
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	req.Header.Set("X-JobMate-User", "alice")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("GET SSE: %v", err)
+	}
+	defer resp.Body.Close()
+
+	scanner := bufio.NewScanner(resp.Body)
+	for scanner.Scan() {
+		line := scanner.Text()
+		if strings.Contains(line, "bob-secret") {
+			t.Fatalf("cross-user SSE leak: received bob event for alice")
+		}
+		if strings.Contains(line, "alice-visible") {
+			return
+		}
+	}
+	t.Fatal("did not receive alice-visible event")
 }
 
 func TestPostgresDBExportImportStreamingAndLockSafety(t *testing.T) {

@@ -183,7 +183,11 @@ func (s *Service) ListApplications(ctx context.Context, userSlug, bucket string)
 			if as, ok := st.(ports.JobApplicationStore); ok {
 				if recs, lErr := as.ListApplications(ctx, u.ID, ""); lErr == nil {
 					for _, rec := range recs {
-						if rec.Slug != "" {
+						if rec.Slug == "" {
+							continue
+						}
+						existing, has := ledger[rec.Slug]
+						if !has || rec.UpdatedAt.After(existing.UpdatedAt) {
 							ledger[rec.Slug] = rec
 						}
 					}
@@ -253,7 +257,10 @@ func (s *Service) GetBundleDetails(ctx context.Context, userSlug, slug string) (
 				if recs, lErr := as.ListApplications(ctx, u.ID, ""); lErr == nil {
 					for _, rec := range recs {
 						if rec.Slug == slug {
-							ledger[slug] = rec
+							existing, has := ledger[slug]
+							if !has || rec.UpdatedAt.After(existing.UpdatedAt) {
+								ledger[slug] = rec
+							}
 							break
 						}
 					}
@@ -455,15 +462,15 @@ func buildBundleSummary(bucket, slug, dir string, modTime time.Time, rec domain.
 
 	if raw, err := os.ReadFile(filepath.Join(dir, "handoff.json")); err == nil {
 		var h struct {
-			JobID        string             `json:"job_id"`
-			Company      string             `json:"company"`
-			Role         string             `json:"role"`
-			ApplyURL     string             `json:"apply_url"`
-			Blocker      domain.BlockerCode `json:"blocker"`
-			BlockerNote  string             `json:"blocker_detail"`
-			ATSScore     int                `json:"ats_score"`
-			QAPassed     bool               `json:"qa_passed"`
-			HumanizerFix int                `json:"humanizer_fixes"`
+			JobID       string             `json:"job_id"`
+			Company     string             `json:"company"`
+			Title       string             `json:"title"`
+			Role        string             `json:"role"`
+			ApplyURL    string             `json:"apply_url"`
+			Blocker     domain.BlockerCode `json:"blocker"`
+			BlockerNote string             `json:"blocker_detail"`
+			ATSScore    int                `json:"ats_score"`
+			QAPassed    bool               `json:"qa_passed"`
 		}
 		if json.Unmarshal(raw, &h) == nil {
 			if sum.JobID == "" {
@@ -473,7 +480,10 @@ func buildBundleSummary(bucket, slug, dir string, modTime time.Time, rec domain.
 				sum.Company = h.Company
 			}
 			if sum.Role == "" {
-				sum.Role = h.Role
+				sum.Role = strings.TrimSpace(h.Title)
+				if sum.Role == "" {
+					sum.Role = strings.TrimSpace(h.Role)
+				}
 			}
 			if sum.ApplyURL == "" {
 				sum.ApplyURL = h.ApplyURL

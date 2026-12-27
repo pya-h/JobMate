@@ -784,28 +784,34 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 		Events:     s.hub,
 	}
 
-	if body.Async {
-		s.runMu.Lock()
-		if s.activeRun {
-			s.runMu.Unlock()
-			writeError(w, http.StatusConflict, "run_in_progress", "a batch run is already executing")
-			return
-		}
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 15*time.Minute)
-		s.activeRun = true
-		s.runCancel = cancel
-		s.runWG.Add(1)
+	s.runMu.Lock()
+	if s.activeRun {
 		s.runMu.Unlock()
+		writeError(w, http.StatusConflict, "run_in_progress", "a batch run is already executing")
+		return
+	}
+	baseCtx := r.Context()
+	if body.Async {
+		baseCtx = context.WithoutCancel(baseCtx)
+	}
+	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Minute)
+	s.activeRun = true
+	s.runCancel = cancel
+	s.runWG.Add(1)
+	s.runMu.Unlock()
 
+	releaseRun := func() {
+		cancel()
+		s.runMu.Lock()
+		s.activeRun = false
+		s.runCancel = nil
+		s.runMu.Unlock()
+		s.runWG.Done()
+	}
+
+	if body.Async {
 		go func() {
-			defer s.runWG.Done()
-			defer cancel()
-			defer func() {
-				s.runMu.Lock()
-				s.activeRun = false
-				s.runCancel = nil
-				s.runMu.Unlock()
-			}()
+			defer releaseRun()
 			if _, err := s.svc.RunBatch(ctx, user, opts); err != nil {
 				s.hub.Emit(app.Event{
 					Kind:      app.EventWarning,
@@ -820,7 +826,8 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	rep, err := s.svc.RunBatch(r.Context(), user, opts)
+	defer releaseRun()
+	rep, err := s.svc.RunBatch(ctx, user, opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return

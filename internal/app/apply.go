@@ -1085,7 +1085,7 @@ func (s *Service) selectStoredBatchTargets(
 		if len(out) >= maxN {
 			break
 		}
-		if ev.EligibilityStatus == domain.EligibilityIneligible || len(ev.ScamFlags) > 0 || ev.ScoreTotal < cfg.Filters.MinScore {
+		if !ev.HardFilterPassed || ev.EligibilityStatus == domain.EligibilityIneligible || len(ev.ScamFlags) > 0 || ev.ScoreTotal < cfg.Filters.MinScore {
 			continue
 		}
 		job, ok := jobByID[ev.JobID]

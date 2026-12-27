@@ -90,7 +90,7 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/health", s.handleHealth)
 	apiMux.HandleFunc("GET /api/v1/status", s.handleStatus)
 	apiMux.HandleFunc("GET /api/v1/catalog", s.handleCatalog)
-	apiMux.Handle("GET /api/v1/events", s.hub)
+	apiMux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	apiMux.HandleFunc("GET /api/v1/providers", s.handleListProviders)
 	apiMux.HandleFunc("POST /api/v1/providers/test", s.handleTestProviders)
 	apiMux.HandleFunc("POST /api/v1/providers/bench", s.handleBenchProviders)
@@ -152,6 +152,9 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/reports", s.handleListReports)
 	apiMux.HandleFunc("GET /api/v1/reports/last", s.handleLastReport)
 	apiMux.HandleFunc("GET /api/v1/reports/files/{name}", s.handleServeReportFile)
+	apiMux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {
+		writeError(w, http.StatusNotFound, "not_found", fmt.Sprintf("unknown endpoint %s", r.URL.Path))
+	})
 
 	securedAPI := s.requireAuthAndCSRF(apiMux)
 
@@ -160,6 +163,10 @@ func (s *Server) buildHandler() http.Handler {
 	rootMux.HandleFunc("/", s.handleUI)
 
 	return s.securityHeaders(rootMux)
+}
+
+func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	s.hub.ServeHTTPForUser(w, r, s.userSlug(r))
 }
 
 func (s *Server) userSlug(r *http.Request) string {
