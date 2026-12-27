@@ -30,6 +30,8 @@ type EvaluateOptions struct {
 	TargetLanguages []string
 	ExtraSkills     []string
 	ExtraAgencies   []string
+	ExtraEOR        []string
+	ExtraDisq       []string
 	RDAP            *filter.RDAPChecker
 	StateDir        string
 	HTMLCleaner     ports.HTMLCleaner
@@ -139,9 +141,11 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 		}, nil
 	}
 
-	packSkills, packAgencies := loadLocalPackExtensions(ws)
-	opts.ExtraSkills = append(opts.ExtraSkills, packSkills...)
-	opts.ExtraAgencies = append(opts.ExtraAgencies, packAgencies...)
+	packExt := loadLocalPackExtensions(ws)
+	opts.ExtraSkills = append(opts.ExtraSkills, packExt.Skills...)
+	opts.ExtraAgencies = append(opts.ExtraAgencies, packExt.Agencies...)
+	opts.ExtraEOR = append(opts.ExtraEOR, packExt.EORProviders...)
+	opts.ExtraDisq = append(opts.ExtraDisq, packExt.Disqualifiers...)
 	if opts.StateDir == "" {
 		opts.StateDir = ws.StateDir
 	}
@@ -225,7 +229,7 @@ func EvaluateBatch(
 		userSkills[strings.ToLower(strings.TrimSpace(sk.CanonicalName))] = compute.MaturityWeight(sk.Maturity)
 	}
 	extraSkills = append(extraSkills, opts.ExtraSkills...)
-	lex := compute.DefaultLexiconBundle(extraSkills...)
+	lex := compute.DefaultLexiconBundleWithExtras(extraSkills, opts.ExtraEOR, opts.ExtraDisq)
 	dag := compute.NewSkillDAG()
 	defaultRanker := compute.NewRanker(dag)
 	var ranker ports.Ranker = defaultRanker
@@ -530,10 +534,12 @@ func (s *Service) ExplainJob(ctx context.Context, userSlug, idOrURL string) (Why
 		return WhyResult{}, domain.NewError(domain.ErrKindNotFound, "app.ExplainJob", "job not found: "+idOrURL, domain.ErrNotFound)
 	}
 
-	packSkills, packAgencies := loadLocalPackExtensions(ws)
+	packExt := loadLocalPackExtensions(ws)
 	_, whys, err := EvaluateBatch(ctx, []domain.NormalizedJob{job}, compiled, cfg, EvaluateOptions{
-		ExtraSkills:   packSkills,
-		ExtraAgencies: packAgencies,
+		ExtraSkills:   packExt.Skills,
+		ExtraAgencies: packExt.Agencies,
+		ExtraEOR:      packExt.EORProviders,
+		ExtraDisq:     packExt.Disqualifiers,
 		StateDir:      ws.StateDir,
 		HTMLCleaner:   s.seams.HTMLCleaner,
 		Ranker:        s.seams.Ranker,
@@ -588,10 +594,12 @@ func (s *Service) BuildDigest(ctx context.Context, userSlug string, topN int) (D
 		if kbErr != nil {
 			s.emitWarning("digest", ws.UserSlug, fmt.Sprintf("continuing without compiled kb: %v", kbErr))
 		}
-		packSkills, packAgencies := loadLocalPackExtensions(ws)
+		packExt := loadLocalPackExtensions(ws)
 		evals, _, err = EvaluateBatch(ctx, jobs, compiled, cfg, EvaluateOptions{
-			ExtraSkills:   packSkills,
-			ExtraAgencies: packAgencies,
+			ExtraSkills:   packExt.Skills,
+			ExtraAgencies: packExt.Agencies,
+			ExtraEOR:      packExt.EORProviders,
+			ExtraDisq:     packExt.Disqualifiers,
 			StateDir:      ws.StateDir,
 			HTMLCleaner:   s.seams.HTMLCleaner,
 			Ranker:        s.seams.Ranker,
@@ -957,13 +965,25 @@ func round3(v float64) float64 {
 	return math.Round(v*1000) / 1000
 }
 
+// PackExtensions holds declarative extensions loaded from verified local
+// registry packs under state/packs/*.json.
+type PackExtensions struct {
+	Skills        []string
+	Agencies      []string
+	EORProviders  []string
+	Disqualifiers []string
+	AITells       []string
+}
+
 // loadLocalPackExtensions merges verified data-only registry pack payloads
-// saved under state/packs/*.json into lexicon and agency lists.
-func loadLocalPackExtensions(ws workspace.Paths) (skills, agencies []string) {
+// saved under state/packs/*.json into lexicon, agency, EOR, disqualifier, and
+// humanizer lists.
+func loadLocalPackExtensions(ws workspace.Paths) PackExtensions {
+	var ext PackExtensions
 	dir := filepath.Join(ws.StateDir, "packs")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
-		return nil, nil
+		return ext
 	}
 	for _, e := range entries {
 		if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") {
@@ -977,8 +997,11 @@ func loadLocalPackExtensions(ws workspace.Paths) (skills, agencies []string) {
 		if json.Unmarshal(raw, &payload) != nil {
 			continue
 		}
-		skills = append(skills, payload.SkillLexicon...)
-		agencies = append(agencies, payload.StaffingAgencies...)
+		ext.Skills = append(ext.Skills, payload.SkillLexicon...)
+		ext.Agencies = append(ext.Agencies, payload.StaffingAgencies...)
+		ext.EORProviders = append(ext.EORProviders, payload.EORProviders...)
+		ext.Disqualifiers = append(ext.Disqualifiers, payload.Disqualifiers...)
+		ext.AITells = append(ext.AITells, payload.AITellPatterns...)
 	}
-	return skills, agencies
+	return ext
 }

@@ -336,3 +336,76 @@ func TestSplitCSVRespectsDelimitersAndVoiceStripsComments(t *testing.T) {
 		}
 	}
 }
+
+func TestFlexibleParsersAndBaseTemplateExclusion(t *testing.T) {
+	root := t.TempDir()
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(filepath.Join(kbDir, "templates"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	profile := `## Skills
+- Go (production, 5 years, aliases: Golang)
+- PostgreSQL | Databases | production | 4
+
+## Education
+- North University | BSc | Computer Science | 2018-09 | 2022-06
+- MSc Software Systems @ South Tech (2022-09 - 2024-05)
+
+## Never claim
+- Kubernetes | Managed clusters only | warn
+- Rust kernel dev | No exposure | hard
+`
+	if err := os.WriteFile(filepath.Join(kbDir, "profile.md"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Base template HTML must be cataloged in BaseTemplates and excluded from VoiceProfile.
+	tpl := "<!DOCTYPE html><html><body><h1>Template Sentinel Phrase Unlikely Elsewhere</h1></body></html>"
+	if err := os.WriteFile(filepath.Join(kbDir, "templates", "modern.html"), []byte(tpl), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("compile: %v", err)
+	}
+	if len(res.Compiled.Skills) != 2 {
+		t.Fatalf("expected 2 skills, got %+v", res.Compiled.Skills)
+	}
+	if res.Compiled.Skills[0].CanonicalName != "Go" || res.Compiled.Skills[0].Maturity != domain.SkillProduction {
+		t.Fatalf("unexpected parenthetical skill parse: %+v", res.Compiled.Skills[0])
+	}
+	if len(res.Compiled.Skills[0].Aliases) == 0 || res.Compiled.Skills[0].Aliases[0] != "Golang" {
+		t.Fatalf("expected alias Golang, got %+v", res.Compiled.Skills[0])
+	}
+	if res.Compiled.Skills[1].Category != "Databases" || res.Compiled.Skills[1].CanonicalName != "PostgreSQL" {
+		t.Fatalf("unexpected categorized pipe skill parse: %+v", res.Compiled.Skills[1])
+	}
+	if len(res.Compiled.Education) != 2 {
+		t.Fatalf("expected 2 education entries, got %+v", res.Compiled.Education)
+	}
+	if res.Compiled.Education[0].Institution != "North University" || res.Compiled.Education[0].StartDate != "2018-09" || res.Compiled.Education[0].EndDate != "2022-06" {
+		t.Fatalf("unexpected pipe education parse: %+v", res.Compiled.Education[0])
+	}
+	if res.Compiled.Education[1].StartDate != "2022-09" || res.Compiled.Education[1].EndDate != "2024-05" {
+		t.Fatalf("unexpected paren education date parse: %+v", res.Compiled.Education[1])
+	}
+	if len(res.Compiled.NeverClaims) != 2 {
+		t.Fatalf("expected 2 never claims, got %+v", res.Compiled.NeverClaims)
+	}
+	if res.Compiled.NeverClaims[0].Severity != "warn" || strings.Contains(res.Compiled.NeverClaims[0].Reason, "warn") {
+		t.Fatalf("expected warn severity stripped from reason, got %+v", res.Compiled.NeverClaims[0])
+	}
+	if res.Compiled.NeverClaims[1].Severity != "hard" || strings.Contains(res.Compiled.NeverClaims[1].Reason, "hard") {
+		t.Fatalf("expected hard severity stripped from reason, got %+v", res.Compiled.NeverClaims[1])
+	}
+	if len(res.Compiled.BaseTemplates) != 1 || !strings.Contains(res.Compiled.BaseTemplates[0].HTMLPath, "modern.html") {
+		t.Fatalf("expected BaseTemplates to catalog modern.html, got %+v", res.Compiled.BaseTemplates)
+	}
+	for _, opener := range res.Compiled.VoiceProfile.CommonOpeners {
+		if strings.Contains(opener, "template sentinel") {
+			t.Fatalf("template HTML leaked into voice profile: %+v", res.Compiled.VoiceProfile.CommonOpeners)
+		}
+	}
+}

@@ -55,13 +55,13 @@ func SanitizeLayer1(text string) (string, []Finding) {
 	hasProtection := strings.Contains(text, "`") || strings.Contains(text, "http://") || strings.Contains(text, "https://")
 	if hasProtection {
 		working = inlineCodeSpanRE.ReplaceAllStringFunc(working, func(m string) string {
-			if len(protected) >= 50 {
+			if len(protected) >= 512 {
 				return m
 			}
 			return stash(m)
 		})
 		working = urlSpanRE.ReplaceAllStringFunc(working, func(m string) string {
-			if len(protected) >= 50 {
+			if len(protected) >= 512 {
 				return m
 			}
 			return stash(m)
@@ -83,12 +83,12 @@ func SanitizeLayer1(text string) (string, []Finding) {
 			})
 		case r == 0x00A0 || r == 0x202F:
 			nbspCount++
-			if nbspCount > 0 {
+			if nbspCount == 3 {
 				findings = append(findings, Finding{
 					Layer:   1,
 					RuleID:  "nbsp_char",
 					Snippet: unicodeLabel(r),
-					Message: "normalized non-breaking space to ASCII space",
+					Message: "normalized excessive non-breaking spaces to ASCII space",
 					Sev:     SeverityWarn,
 				})
 			}
@@ -172,8 +172,5 @@ func SanitizeLayer1(text string) (string, []Finding) {
 }
 
 func unicodeLabel(r rune) string {
-	const hex = "0123456789ABCDEF"
-	v := uint32(r)
-	buf := [6]byte{'U', '+', hex[(v>>12)&0xF], hex[(v>>8)&0xF], hex[(v>>4)&0xF], hex[v&0xF]}
-	return string(buf[:])
+	return fmt.Sprintf("U+%04X", r)
 }

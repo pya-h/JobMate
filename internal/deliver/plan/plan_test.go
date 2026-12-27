@@ -108,3 +108,90 @@ func FuzzSelectionPlanDecode(f *testing.F) {
 		_, _ = plan.DecodeCompactJSON(s)
 	})
 }
+
+func TestBuildAnswersFormSuggestedValueLimitsAndCompensation(t *testing.T) {
+	kb := sampleKB()
+	cfg := config.Default()
+	cfg.Compensation = config.CompensationConfig{
+		Currency:  "USD",
+		Period:    "annual",
+		MinFloor:  90000,
+		TargetAsk: 0,
+		TaxBasis:  "b2b_contractor",
+	}
+	cfg.Answers.SalaryAnswerStyle = "range_plus_ask"
+
+	form := &domain.CapturedFormSchema{
+		Capturability: domain.CapturabilityFull,
+		Fields: []domain.FormField{
+			{
+				ID:             "q-custom",
+				Label:          "Briefly describe your API work",
+				InputType:      "textarea",
+				Classification: domain.FieldFreeText,
+				SuggestedValue: "I built low-latency Go and PostgreSQL backend services with strict schema checks and automated CI verification across production.",
+				MaxWords:       8,
+			},
+			{
+				ID:             "q-sal",
+				Label:          "Expected monthly rate?",
+				InputType:      "text",
+				Classification: domain.FieldFreeText,
+			},
+			{
+				ID:             "q-file",
+				Label:          "Upload Resume",
+				InputType:      "file",
+				Classification: domain.FieldFileUpload,
+			},
+		},
+	}
+	job := domain.NormalizedJob{
+		Title:   "Backend Engineer",
+		Company: "Acme Corp",
+		CompensationParsed: &domain.CompensationRange{
+			Min:      96000,
+			Max:      120000,
+			Currency: "USD",
+			Period:   "annual",
+		},
+	}
+	p := plan.Build(context.Background(), plan.Input{
+		KB:     kb,
+		Job:    job,
+		Form:   form,
+		Config: cfg,
+	})
+	var gotCustom, gotSal string
+	for _, a := range p.Answers {
+		if a.FieldID == "q-file" {
+			t.Fatalf("file upload field must not produce a text answer: %+v", a)
+		}
+		if a.FieldID == "q-custom" {
+			gotCustom = a.Answer
+		}
+		if a.FieldID == "q-sal" {
+			gotSal = a.Answer
+		}
+	}
+	if gotCustom == "" || len(strings.Fields(gotCustom)) > 8 {
+		t.Fatalf("expected suggested value trimmed to <=8 words, got %q", gotCustom)
+	}
+	// B2B buffer applies 1.25x to annual 96k-120k => 120k-150k annual => 10000-12500/mo, midpoint 11250/mo.
+	if !strings.Contains(gotSal, "10000-12500 USD/mo") || !strings.Contains(gotSal, "11250 USD/mo") {
+		t.Fatalf("unexpected B2B monthly compensation recommendation: %q", gotSal)
+	}
+
+	singleCfg := cfg
+	singleCfg.Compensation.TargetAsk = 120000
+	singleCfg.Answers.SalaryAnswerStyle = "single_ask"
+	if got := plan.RecommendCompensation(singleCfg.Compensation, singleCfg.Answers, nil, "What is your hourly rate?"); got != "60 USD/hr" {
+		t.Fatalf("expected 60 USD/hr single_ask, got %q", got)
+	}
+
+	negCfg := cfg
+	negCfg.Answers.SalaryAnswerStyle = "negotiable_text"
+	if got := plan.RecommendCompensation(negCfg.Compensation, negCfg.Answers, nil, "Salary expectations?"); !strings.Contains(strings.ToLower(got), "open to discussing") {
+		t.Fatalf("expected negotiable text, got %q", got)
+	}
+}

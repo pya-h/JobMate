@@ -317,3 +317,67 @@ func FuzzExtractJobFromJSON(f *testing.F) {
 		_, _, _ = fetch.ExtractJobFromJSON(data, fetch.ATSProbe{ATSType: "greenhouse"}, "https://example.test/job")
 	})
 }
+
+func TestMultiJobBoardRejectsUnmatchedIDAndTagsHTMLATSType(t *testing.T) {
+	ashbyBoard := []byte(`{
+		"organizationName": "Widget Corp",
+		"jobs": [
+			{"id": "other-1", "title": "Account Exec", "jobUrl": "https://jobs.ashbyhq.com/widget/other-1"},
+			{"id": "other-2", "title": "Recruiter", "jobUrl": "https://jobs.ashbyhq.com/widget/other-2"}
+		]
+	}`)
+	if _, ok, err := fetch.ExtractJobFromJSON(ashbyBoard, fetch.ATSProbe{ATSType: "ashby", CompanySlug: "widget", ExternalID: "missing-id"}, ""); err != nil || ok {
+		t.Fatalf("expected unmatched multi-job board to return ok=false, got ok=%v err=%v", ok, err)
+	}
+
+	jsonldHTML := []byte(`<html><head><script type="application/ld+json">{"@type":"JobPosting","title":"Backend Dev","hiringOrganization":{"name":"Co"},"url":"https://co.example.test/j/1"}</script></head></html>`)
+	j1, ok, err := fetch.ExtractJobFromHTMLWithURL(jsonldHTML, "https://co.example.test/j/1")
+	if err != nil || !ok || j1.ATSType != "jsonld" {
+		t.Fatalf("expected ATSType=jsonld, got ok=%v err=%v ats=%q", ok, err, j1.ATSType)
+	}
+
+	nextHTML := []byte(`<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"job":{"@type":"JobPosting","title":"Next Dev","url":"https://co.example.test/j/2"}}}}</script></head></html>`)
+	j2, ok, err := fetch.ExtractJobFromHTMLWithURL(nextHTML, "https://co.example.test/j/2")
+	if err != nil || !ok || j2.ATSType != "next_data" {
+		t.Fatalf("expected ATSType=next_data, got ok=%v err=%v ats=%q", ok, err, j2.ATSType)
+	}
+}
+
+func TestSingleJobATSProbesAndHTTPDateRetryAfter(t *testing.T) {
+	probes := []struct {
+		url     string
+		wantATS string
+	}{
+		{"https://acme.jobs.personio.de/job/12345", "personio"},
+		{"https://acme.bamboohr.com/careers/42", "bamboohr"},
+		{"https://acme.breezy.hr/p/abc123", "breezy"},
+		{"https://acme.pinpointhq.com/en/postings/xyz-99", "pinpoint"},
+		{"https://acme.wd5.myworkdayjobs.com/en-US/Careers/job/Remote/Backend-Dev_R-100", "workday"},
+	}
+	for _, tc := range probes {
+		p, ok := fetch.ResolveATSProbe(tc.url)
+		if !ok || p.ATSType != tc.wantATS {
+			t.Fatalf("ResolveATSProbe(%q) = %+v ok=%v, want %s", tc.url, p, ok, tc.wantATS)
+		}
+	}
+
+	if !fetch.IsKnownATSOrBoardHost("acme.jobs.personio.de") {
+		t.Fatal("expected personio host classified as ATS/board")
+	}
+
+	futureDate := fixedNow().Add(45 * time.Second).UTC().Format(http.TimeFormat)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Retry-After", futureDate)
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte("slow"))
+	}))
+	defer srv.Close()
+	f := fetch.NewFetcher(fetch.Options{Now: fixedNow})
+	_, ok, err := f.FetchJob(context.Background(), srv.URL)
+	if ok || !domain.IsKind(err, domain.ErrKindRateLimited) {
+		t.Fatalf("expected rate limit error, got ok=%v err=%v", ok, err)
+	}
+	if ra := domain.RetryAfter(err); ra < 40*time.Second || ra > 50*time.Second {
+		t.Fatalf("expected HTTP-date Retry-After ~45s, got %v", ra)
+	}
+}

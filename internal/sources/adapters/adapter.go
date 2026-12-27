@@ -91,9 +91,14 @@ func NewRunner(opts RunnerOptions) *Runner {
 	r.register(jobicyAdapter{now: nowFn})
 	r.register(arbeitnowAdapter{now: nowFn})
 	r.register(rssAdapter{now: nowFn})
+	r.adapters["rss_atom"] = rssAdapter{now: nowFn}
+	r.adapters["atom"] = rssAdapter{now: nowFn}
 	r.register(hnAlgoliaAdapter{now: nowFn})
 	r.register(linkedInGuestAdapter{now: nowFn, enabled: opts.LinkedInGuest})
-	r.register(genericAdapter{now: nowFn, repairFn: opts.RepairFn})
+	gen := genericAdapter{now: nowFn, repairFn: opts.RepairFn}
+	r.register(gen)
+	r.adapters["json_ld"] = gen
+	r.adapters["dom_scraper"] = gen
 	r.register(execJSONLAdapter{now: nowFn, enabled: opts.AllowExec})
 	return r
 }
@@ -214,29 +219,34 @@ func buildNormalizedJob(src registry.Source, atsType, externalID, title, company
 	}
 	var domainStr string
 	if u, err := url.Parse(applyURL); err == nil {
-		domainStr = strings.ToLower(u.Hostname())
+		host := strings.ToLower(strings.TrimPrefix(u.Hostname(), "www."))
+		if host != "" && !fetch.IsKnownATSOrBoardHost(host) {
+			domainStr = host
+		}
 	}
 
 	ts := now.UTC()
 	return domain.NormalizedJob{
-		CanonicalID:        canonID,
-		SimHash64:          compute.SimHash64(desc),
-		SourceRefs:         []domain.SourceRef{{SourceID: src.ID, ExternalID: externalID, URL: applyURL, SeenAt: ts}},
-		Title:              title,
-		NormalizedTitle:    normTitle,
-		Company:            company,
-		CompanySlug:        compSlug,
-		CompanyDomain:      domainStr,
-		ApplyURL:           applyURL,
-		ATSType:            atsType,
-		LocationRaw:        strings.TrimSpace(location),
-		WorkMode:           workMode,
-		CompensationParsed: comp,
-		RequiredSkills:     uniqueStrings(tags),
-		RawDescription:     desc,
-		PostedAt:           postedAt,
-		FirstSeenAt:        ts,
-		LastSeenAt:         ts,
+		CanonicalID:         canonID,
+		SimHash64:           compute.SimHash64(desc),
+		SourceRefs:          []domain.SourceRef{{SourceID: src.ID, ExternalID: externalID, URL: applyURL, SeenAt: ts}},
+		Title:               title,
+		NormalizedTitle:     normTitle,
+		Company:             company,
+		CompanySlug:         compSlug,
+		CompanyDomain:       domainStr,
+		ApplyURL:            applyURL,
+		ATSType:             atsType,
+		LocationRaw:         strings.TrimSpace(location),
+		WorkMode:            workMode,
+		CompensationParsed:  comp,
+		RequiredSkills:      uniqueStrings(tags),
+		RawDescription:      desc,
+		DescriptionSections: fetch.SplitDescriptionSections(desc),
+		PostedAt:            postedAt,
+		FirstSeenAt:         ts,
+		LastSeenAt:          ts,
+		AssessmentSignals:   fetch.DetectAssessmentSignals(desc),
 	}, true
 }
 
@@ -269,11 +279,11 @@ func cleanHTMLText(raw string) string {
 		s = stdhtml.UnescapeString(s)
 	}
 	if !strings.Contains(s, "<") {
-		return strings.Join(strings.Fields(stdhtml.UnescapeString(s)), " ")
+		return normalizeMultiline(stdhtml.UnescapeString(s))
 	}
 	doc, err := html.Parse(strings.NewReader(s))
 	if err != nil {
-		return strings.Join(strings.Fields(stdhtml.UnescapeString(s)), " ")
+		return normalizeMultiline(stdhtml.UnescapeString(s))
 	}
 	var b strings.Builder
 	var walk func(n *html.Node)
@@ -282,20 +292,46 @@ func cleanHTMLText(raw string) string {
 			switch n.Data {
 			case "script", "style", "svg", "noscript":
 				return
-			case "br", "p", "div", "li", "h1", "h2", "h3", "h4", "tr":
-				b.WriteByte(' ')
+			case "br":
+				b.WriteByte('\n')
+			case "p", "div", "section", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6", "tr":
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+			case "li":
+				if b.Len() > 0 {
+					b.WriteByte('\n')
+				}
+				b.WriteString("- ")
 			}
 		}
 		if n.Type == html.TextNode {
 			b.WriteString(n.Data)
-			b.WriteByte(' ')
 		}
 		for c := n.FirstChild; c != nil; c = c.NextSibling {
 			walk(c)
 		}
+		if n.Type == html.ElementNode {
+			switch n.Data {
+			case "p", "h1", "h2", "h3", "h4", "h5", "h6", "li", "tr":
+				b.WriteByte('\n')
+			}
+		}
 	}
 	walk(doc)
-	return strings.Join(strings.Fields(b.String()), " ")
+	return normalizeMultiline(b.String())
+}
+
+func normalizeMultiline(s string) string {
+	lines := strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		cleaned := strings.Join(strings.Fields(line), " ")
+		if cleaned != "" {
+			out = append(out, cleaned)
+		}
+	}
+	return strings.Join(out, "\n")
 }
 
 func parseDateValue(raw string) *time.Time {
@@ -399,7 +435,11 @@ func parseSalaryText(text string) *domain.CompensationRange {
 	default:
 		cur = ""
 	}
-	return &domain.CompensationRange{Min: lo, Max: hi, Currency: cur}
+	period := ""
+	if lo >= 1000 || hi >= 1000 {
+		period = "annual"
+	}
+	return &domain.CompensationRange{Min: lo, Max: hi, Currency: cur, Period: period}
 }
 
 func parseSalaryNum(raw string) float64 {

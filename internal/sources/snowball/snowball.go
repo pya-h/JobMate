@@ -5,10 +5,35 @@ package snowball
 
 import (
 	"net/url"
+	"regexp"
 	"strings"
 
 	"github.com/pya-h/JobMate/internal/sources/registry"
 )
+
+var embeddedURLRE = regexp.MustCompile(`https?://[^\s"'<>)\]]+`)
+
+// ExtractURLsFromText returns unique HTTP(S) URLs embedded in plain text or HTML snippets.
+func ExtractURLsFromText(text string) []string {
+	matches := embeddedURLRE.FindAllString(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(matches))
+	out := make([]string, 0, len(matches))
+	for _, m := range matches {
+		cleaned := strings.TrimRight(m, ".,;:")
+		if cleaned == "" {
+			continue
+		}
+		if _, dup := seen[cleaned]; dup {
+			continue
+		}
+		seen[cleaned] = struct{}{}
+		out = append(out, cleaned)
+	}
+	return out
+}
 
 var ignoredSlugs = map[string]struct{}{
 	"v1": {}, "v2": {}, "v3": {}, "api": {}, "embed": {}, "jobs": {}, "careers": {},

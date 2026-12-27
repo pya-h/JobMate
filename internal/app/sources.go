@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -178,18 +179,21 @@ func (s *Service) AddSource(ctx context.Context, userSlug, rawURL string, opts S
 		defer st.Close()
 	}
 	rec := src.ToRecord()
-	found := false
-	for i := range sources {
-		if sources[i].ID == rec.ID {
-			sources[i] = rec
-			found = true
-			break
+	err = s.withWorkspaceLock(ctx, st, userID, func() error {
+		found := false
+		for i := range sources {
+			if sources[i].ID == rec.ID {
+				sources[i] = rec
+				found = true
+				break
+			}
 		}
-	}
-	if !found {
-		sources = append(sources, rec)
-	}
-	if err := s.persistSources(ctx, ws, st, userID, sources); err != nil {
+		if !found {
+			sources = append(sources, rec)
+		}
+		return s.persistSources(ctx, ws, st, userID, sources)
+	})
+	if err != nil {
 		return ports.SourceRecord{}, err
 	}
 	return rec, nil
@@ -314,47 +318,53 @@ func (s *Service) PullRegistryPacks(ctx context.Context, userSlug string, opts P
 		defer st.Close()
 	}
 
-	existing := make(map[string]struct{}, len(sources))
-	for _, s := range sources {
-		existing[s.ID] = struct{}{}
-	}
 	added := 0
-	for _, src := range loaded.Sources {
-		if _, ok := existing[src.ID]; ok {
-			continue
+	err = s.withWorkspaceLock(ctx, st, userID, func() error {
+		existing := make(map[string]struct{}, len(sources))
+		for _, s := range sources {
+			existing[s.ID] = struct{}{}
 		}
-		sources = append(sources, src.ToRecord())
-		existing[src.ID] = struct{}{}
-		added++
-	}
-	if err := s.persistSources(ctx, ws, st, userID, sources); err != nil {
-		return PullPacksResult{}, err
-	}
+		for _, src := range loaded.Sources {
+			if _, ok := existing[src.ID]; ok {
+				continue
+			}
+			sources = append(sources, src.ToRecord())
+			existing[src.ID] = struct{}{}
+			added++
+		}
+		if err := s.persistSources(ctx, ws, st, userID, sources); err != nil {
+			return err
+		}
 
-	if st != nil {
-		if ss, ok := st.(ports.SourceStore); ok {
-			if err := ss.UpsertRegistryPack(ctx, userID, loaded.Record); err != nil {
-				s.emitWarning("packs", ws.UserSlug, fmt.Sprintf("persist registry pack: %v", err))
-			}
-		}
-		if hs, ok := st.(ports.HumanizerStore); ok {
-			for _, tell := range loaded.Payload.AITellPatterns {
-				tell = strings.TrimSpace(tell)
-				if tell == "" {
-					continue
-				}
-				if uErr := hs.UpsertLearnedAITell(ctx, userID, ports.LearnedAITell{
-					ID:          "pack:" + loaded.Record.PackID + ":" + slugToken(tell),
-					Pattern:     tell,
-					Kind:        "phrase",
-					SourceModel: "registry_pack:" + loaded.Record.PackID,
-					HitCount:    1,
-					Active:      true,
-				}); uErr != nil {
-					s.emitWarning("packs", ws.UserSlug, fmt.Sprintf("persist pack AI tell: %v", uErr))
+		if st != nil {
+			if ss, ok := st.(ports.SourceStore); ok {
+				if err := ss.UpsertRegistryPack(ctx, userID, loaded.Record); err != nil {
+					s.emitWarning("packs", ws.UserSlug, fmt.Sprintf("persist registry pack: %v", err))
 				}
 			}
+			if hs, ok := st.(ports.HumanizerStore); ok {
+				for _, tell := range loaded.Payload.AITellPatterns {
+					tell = strings.TrimSpace(tell)
+					if tell == "" {
+						continue
+					}
+					if uErr := hs.UpsertLearnedAITell(ctx, userID, ports.LearnedAITell{
+						ID:          "pack:" + loaded.Record.PackID + ":" + slugToken(tell),
+						Pattern:     tell,
+						Kind:        "phrase",
+						SourceModel: "registry_pack:" + loaded.Record.PackID,
+						HitCount:    1,
+						Active:      true,
+					}); uErr != nil {
+						s.emitWarning("packs", ws.UserSlug, fmt.Sprintf("persist pack AI tell: %v", uErr))
+					}
+				}
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return PullPacksResult{}, err
 	}
 
 	return PullPacksResult{
@@ -385,6 +395,25 @@ func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts 
 		defer st.Close()
 	}
 
+	var report discoverweb.Report
+	err = s.withWorkspaceLock(ctx, st, userID, func() error {
+		var wErr error
+		report, _, wErr = s.discoverWebSourcesUnlocked(ctx, ws, cfg, st, userID, sourcesRecs, opts, nowFn)
+		return wErr
+	})
+	return report, err
+}
+
+func (s *Service) discoverWebSourcesUnlocked(
+	ctx context.Context,
+	ws workspace.Paths,
+	cfg config.Config,
+	st ports.Store,
+	userID int64,
+	sourcesRecs []ports.SourceRecord,
+	opts DiscoverWebOptions,
+	nowFn func() time.Time,
+) (discoverweb.Report, []ports.SourceRecord, error) {
 	existing := make([]registry.Source, 0, len(sourcesRecs))
 	for _, r := range sourcesRecs {
 		existing = append(existing, registry.FromRecord(r))
@@ -407,12 +436,33 @@ func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts 
 	if runner == nil {
 		runner = adapters.NewRunner(adapters.RunnerOptions{
 			LinkedInGuest: cfg.Sources.LinkedInGuest,
+			AllowExec:     s.getenv("JOBMATE_ALLOW_EXEC_PLUGINS") == "1",
 			Now:           nowFn,
 		})
 	}
 	queries := opts.Queries
 	if len(queries) == 0 {
 		queries = discoverweb.DefaultQueries(cfg.Filters.PrimaryTitles)
+	}
+
+	var expandFn func(context.Context, []string) ([]string, error)
+	if rt := s.buildRouter(ws, cfg, st, userID); rt != nil {
+		expandFn = func(ectx context.Context, base []string) ([]string, error) {
+			resp, gErr := rt.Generate(ectx, provider.GenerateRequest{
+				Tier:      domain.TierNano,
+				System:    `Suggest 2 extra web search queries for finding public ATS job boards (Greenhouse, Ashby, Lever, Workable, RSS). Return ONLY a JSON array of strings.`,
+				Prompt:    strings.Join(base, "\n"),
+				MaxTokens: 160,
+			})
+			if gErr != nil {
+				return nil, fmt.Errorf("expand web discovery queries: %w", gErr)
+			}
+			extra, dErr := provider.DecodeStructuredJSON[[]string](resp.Text)
+			if dErr != nil {
+				return nil, fmt.Errorf("decode expanded queries: %w", dErr)
+			}
+			return extra, nil
+		}
 	}
 
 	report, promoted, updated, err := discoverweb.Run(ctx, discoverweb.Options{
@@ -423,11 +473,12 @@ func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts 
 		Existing:          existing,
 		DeadThreshold:     cfg.Discovery.DeadSourceFailureThreshold,
 		MaxCandidates:     opts.MaxCandidates,
+		QueryExpandFn:     expandFn,
 		Now:               nowFn,
 		PruneExistingOnly: opts.PruneOnly,
 	})
 	if err != nil {
-		return report, fmt.Errorf("discover web sources: %w", err)
+		return report, sourcesRecs, fmt.Errorf("discover web sources: %w", err)
 	}
 
 	byID := make(map[string]ports.SourceRecord, len(sourcesRecs)+len(promoted))
@@ -445,16 +496,17 @@ func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts 
 		merged = append(merged, r)
 	}
 	if err := s.persistSources(ctx, ws, st, userID, merged); err != nil {
-		return report, err
+		return report, merged, err
 	}
 	if mErr := s.saveWebRefreshMarker(ws, nowFn().UTC()); mErr != nil {
 		s.emitWarning("discover-web", ws.UserSlug, fmt.Sprintf("save refresh marker: %v", mErr))
 	}
-	return report, nil
+	return report, merged, nil
 }
 
-// DiscoverJobs polls active due sources (zero LLM tokens), snowballs Type-B ATS
-// slugs, deduplicates via 64-bit SimHash + 4-band LSH, and persists updates.
+// DiscoverJobs polls active due sources (zero LLM tokens unless drift repair runs),
+// snowballs Type-B ATS slugs, deduplicates via 64-bit SimHash + 4-band LSH, and
+// persists updates.
 func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts DiscoverOptions) (DiscoverResult, error) {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -472,15 +524,6 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 
 	res := DiscoverResult{UserSlug: ws.UserSlug}
 
-	// Optional periodic AI/search web refresh before polling when interval elapsed.
-	if !opts.NoRefresh && cfg.Discovery.WebSourceRefreshIntervalHours > 0 && s.resolveSearchProvider(cfg) != nil {
-		if s.webRefreshDue(ws, now, time.Duration(cfg.Discovery.WebSourceRefreshIntervalHours)*time.Hour) {
-			if wr, wErr := s.DiscoverWebSources(ctx, userSlug, DiscoverWebOptions{Now: nowFn}); wErr == nil {
-				res.WebRefresh = &wr
-			}
-		}
-	}
-
 	sourcesRecs, st, owned, userID, err := s.loadSources(ctx, ws, cfg)
 	if err != nil {
 		return res, err
@@ -489,119 +532,170 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		defer st.Close()
 	}
 
-	if len(sourcesRecs) == 0 {
-		for _, sd := range registry.DefaultSeedSources() {
-			sourcesRecs = append(sourcesRecs, sd.ToRecord())
-		}
-	}
-
-	httpc := opts.HTTPClient
-	if httpc == nil {
-		httpc = registry.NewClient(registry.ClientOptions{
-			RespectRobots: cfg.Sources.RespectRobots,
-			MinInterval:   200 * time.Millisecond,
-			JitterMax:     350 * time.Millisecond,
-			Timeout:       25 * time.Second,
-		})
-	}
-	runner := opts.Runner
-	if runner == nil {
-		runner = adapters.NewRunner(adapters.RunnerOptions{
-			LinkedInGuest: cfg.Sources.LinkedInGuest,
-			Now:           nowFn,
-		})
-	}
-
-	filterSet := make(map[string]struct{}, len(opts.SourceIDs))
-	for _, id := range opts.SourceIDs {
-		filterSet[strings.TrimSpace(id)] = struct{}{}
-	}
-	byID := make(map[string]registry.Source, len(sourcesRecs))
-	ordered := make([]registry.Source, 0, len(sourcesRecs))
-	for _, r := range sourcesRecs {
-		src := registry.FromRecord(r)
-		byID[src.ID] = src
-		ordered = append(ordered, src)
-	}
-
-	var fetched []domain.NormalizedJob
-	snowballed := make([]registry.Source, 0)
-	deadThreshold := cfg.Discovery.DeadSourceFailureThreshold
-	if deadThreshold <= 0 {
-		deadThreshold = 5
-	}
-
-	for _, src := range ordered {
-		if len(filterSet) > 0 {
-			if _, ok := filterSet[src.ID]; !ok {
-				continue
-			}
-		}
-		if opts.MaxSources > 0 && res.SourcesPolled >= opts.MaxSources {
-			break
-		}
-		if len(filterSet) == 0 && !src.IsDue(now) {
-			res.SourcesSkipped++
-			continue
-		}
-
-		res.SourcesPolled++
-		fr, fErr := runner.Fetch(ctx, src, httpc)
-		if fr.SelectorCache != nil {
-			src.Selectors = *fr.SelectorCache
-		}
-		pruned := registry.ApplyPollOutcome(&src, registry.PollOutcome{
-			NotModified:  fr.NotModified,
-			NewJobs:      len(fr.Jobs),
-			TotalJobs:    len(fr.Jobs),
-			ETag:         fr.ETag,
-			LastModified: fr.LastModified,
-			Err:          fErr,
-		}, now, deadThreshold)
-		byID[src.ID] = src
-		if pruned {
-			res.SourcesPruned++
-		}
-		if fErr != nil {
-			res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", src.ID, fErr))
-			continue
-		}
-		if fr.NotModified {
-			res.NotModifiedCount++
-			continue
-		}
-
-		fetched = append(fetched, fr.Jobs...)
-		res.RawJobsFetched += len(fr.Jobs)
-
-		if cfg.Sources.Snowball && !opts.NoSnowball {
-			for _, sb := range snowball.ExtractBatch(fr.DiscoveredURLs, src.ID) {
-				if _, exists := byID[sb.ID]; !exists {
-					byID[sb.ID] = sb
-					snowballed = append(snowballed, sb)
+	run := func() error {
+		// Optional periodic AI/search web refresh before polling when interval elapsed.
+		if !opts.NoRefresh && cfg.Discovery.WebSourceRefreshIntervalHours > 0 && s.resolveSearchProvider(cfg) != nil {
+			if s.webRefreshDue(ws, now, time.Duration(cfg.Discovery.WebSourceRefreshIntervalHours)*time.Hour) {
+				if wr, refreshed, wErr := s.discoverWebSourcesUnlocked(ctx, ws, cfg, st, userID, sourcesRecs, DiscoverWebOptions{Now: nowFn}, nowFn); wErr == nil {
+					res.WebRefresh = &wr
+					sourcesRecs = refreshed
 				}
 			}
 		}
 
-		if opts.Limit > 0 && len(fetched) >= opts.Limit {
-			fetched = fetched[:opts.Limit]
-			res.RawJobsFetched = len(fetched)
-			break
+		if len(sourcesRecs) == 0 {
+			for _, sd := range registry.DefaultSeedSources() {
+				sourcesRecs = append(sourcesRecs, sd.ToRecord())
+			}
 		}
-	}
-	res.SnowballAdded = len(snowballed)
 
-	// Collapse near-duplicates within the harvested batch + against existing DB rows.
-	saved, dups, samples := s.dedupAndPersistJobs(ctx, ws, st, userID, fetched, now)
-	res.UniqueJobsSaved = saved
-	res.DuplicatesMerged = dups
-	res.SampleJobs = samples
+		httpc := opts.HTTPClient
+		if httpc == nil {
+			httpc = registry.NewClient(registry.ClientOptions{
+				RespectRobots: cfg.Sources.RespectRobots,
+				MinInterval:   200 * time.Millisecond,
+				JitterMax:     350 * time.Millisecond,
+				Timeout:       25 * time.Second,
+			})
+		}
 
-	updatedRecs := make([]ports.SourceRecord, 0, len(byID))
-	for _, src := range byID {
-		updatedRecs = append(updatedRecs, src.ToRecord())
+		var repairFn adapters.SelectorRepairFunc
+		if rt := s.buildRouter(ws, cfg, st, userID); rt != nil {
+			repairFn = func(rctx context.Context, src registry.Source, skeleton string) (registry.SelectorCache, bool, error) {
+				resp, gErr := rt.Generate(rctx, provider.GenerateRequest{
+					Tier:      domain.TierStandard,
+					System:    `Return ONLY compact JSON matching {"card_selector":"...","title_selector":"...","link_selector":"...","company_selector":"...","location_selector":"..."} for the job listing cards in this HTML skeleton.`,
+					Prompt:    fmt.Sprintf("URL: %s\n\n%s", src.EndpointURL, skeleton),
+					MaxTokens: 220,
+				})
+				if gErr != nil {
+					return registry.SelectorCache{}, false, fmt.Errorf("selector repair generate: %w", gErr)
+				}
+				res.AICalls++
+				parsed, dErr := provider.DecodeStructuredJSON[registry.SelectorCache](resp.Text)
+				if dErr != nil {
+					return registry.SelectorCache{}, false, fmt.Errorf("decode selector repair json: %w", dErr)
+				}
+				if parsed.CardSelector == "" {
+					return registry.SelectorCache{}, false, nil
+				}
+				return parsed, true, nil
+			}
+		}
+
+		runner := opts.Runner
+		if runner == nil {
+			runner = adapters.NewRunner(adapters.RunnerOptions{
+				LinkedInGuest: cfg.Sources.LinkedInGuest,
+				AllowExec:     s.getenv("JOBMATE_ALLOW_EXEC_PLUGINS") == "1",
+				RepairFn:      repairFn,
+				Now:           nowFn,
+			})
+		}
+
+		filterSet := make(map[string]struct{}, len(opts.SourceIDs))
+		for _, id := range opts.SourceIDs {
+			filterSet[strings.TrimSpace(id)] = struct{}{}
+		}
+		byID := make(map[string]registry.Source, len(sourcesRecs))
+		ordered := make([]registry.Source, 0, len(sourcesRecs))
+		for _, r := range sourcesRecs {
+			src := registry.FromRecord(r)
+			byID[src.ID] = src
+			ordered = append(ordered, src)
+		}
+
+		var fetched []domain.NormalizedJob
+		snowballed := make([]registry.Source, 0)
+		deadThreshold := cfg.Discovery.DeadSourceFailureThreshold
+		if deadThreshold <= 0 {
+			deadThreshold = 5
+		}
+
+		for _, src := range ordered {
+			if len(filterSet) > 0 {
+				if _, ok := filterSet[src.ID]; !ok {
+					continue
+				}
+			}
+			if opts.MaxSources > 0 && res.SourcesPolled >= opts.MaxSources {
+				break
+			}
+			if len(filterSet) == 0 && !src.IsDue(now) {
+				res.SourcesSkipped++
+				continue
+			}
+
+			res.SourcesPolled++
+			fr, fErr := runner.Fetch(ctx, src, httpc)
+			if fr.SelectorCache != nil {
+				src.Selectors = *fr.SelectorCache
+			}
+			if fErr != nil {
+				if registry.ApplyPollOutcome(&src, registry.PollOutcome{
+					NotModified:  fr.NotModified,
+					ETag:         fr.ETag,
+					LastModified: fr.LastModified,
+					Err:          fErr,
+				}, now, deadThreshold) {
+					res.SourcesPruned++
+				}
+				byID[src.ID] = src
+				res.Errors = append(res.Errors, fmt.Sprintf("%s: %v", src.ID, fErr))
+				continue
+			}
+			if fr.NotModified {
+				registry.ApplyPollOutcome(&src, registry.PollOutcome{
+					NotModified:  true,
+					ETag:         fr.ETag,
+					LastModified: fr.LastModified,
+				}, now, deadThreshold)
+				byID[src.ID] = src
+				res.NotModifiedCount++
+				continue
+			}
+
+			fetched = append(fetched, fr.Jobs...)
+			res.RawJobsFetched += len(fr.Jobs)
+
+			if cfg.Sources.Snowball && !opts.NoSnowball {
+				for _, sb := range snowball.ExtractBatch(fr.DiscoveredURLs, src.ID) {
+					if _, exists := byID[sb.ID]; !exists {
+						byID[sb.ID] = sb
+						snowballed = append(snowballed, sb)
+					}
+				}
+			}
+
+			registry.ApplyPollOutcome(&src, registry.PollOutcome{
+				NewJobs:      len(fr.Jobs),
+				TotalJobs:    len(fr.Jobs),
+				ETag:         fr.ETag,
+				LastModified: fr.LastModified,
+			}, now, deadThreshold)
+			byID[src.ID] = src
+
+			if opts.Limit > 0 && len(fetched) >= opts.Limit {
+				fetched = fetched[:opts.Limit]
+				res.RawJobsFetched = len(fetched)
+				break
+			}
+		}
+		res.SnowballAdded = len(snowballed)
+
+		saved, dups, _, samples := s.dedupAndPersistJobs(ctx, ws, st, userID, fetched, now)
+		res.UniqueJobsSaved = saved
+		res.DuplicatesMerged = dups
+		res.SampleJobs = samples
+
+		updatedRecs := make([]ports.SourceRecord, 0, len(byID))
+		for _, src := range byID {
+			updatedRecs = append(updatedRecs, src.ToRecord())
+		}
+		return s.persistSources(ctx, ws, st, userID, updatedRecs)
 	}
-	if err := s.persistSources(ctx, ws, st, userID, updatedRecs); err != nil {
+
+	if err := s.withWorkspaceLock(ctx, st, userID, run); err != nil {
 		return res, err
 	}
 
@@ -615,7 +709,7 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 	return res, nil
 }
 
-func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, fetched []domain.NormalizedJob, now time.Time) (saved, dups int, samples []string) {
+func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, fetched []domain.NormalizedJob, now time.Time) (saved, dups, netNew int, samples []string) {
 	var (
 		srcStore ports.SourceStore
 		jobStore ports.JobApplicationStore
@@ -694,13 +788,24 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 			}
 		}
 
-		// 3. Check persisted Postgres LSH bands when available.
-		if !merged && srcStore != nil && job.SimHash64 != 0 {
+		// 3. Check persisted Postgres exact CanonicalID first (covers SimHash64 == 0).
+		dbMerged := false
+		if !merged && jobStore != nil && job.CanonicalID != "" {
+			if existing, found, gErr := jobStore.GetJob(ctx, userID, job.CanonicalID); gErr == nil && found {
+				job = compute.MergeJobs(existing, job, now)
+				dups++
+				dbMerged = true
+			}
+		}
+
+		// 4. Check persisted Postgres LSH bands when available.
+		if !merged && !dbMerged && srcStore != nil && job.SimHash64 != 0 {
 			if cands, err := srcStore.ListJobsBySimHashBands(ctx, userID, bands, compute.NormalizeCompanySlug(job.CompanySlug)); err == nil {
 				for _, existing := range cands {
 					if compute.IsNearDuplicate(existing, job, compute.DefaultSimHashThreshold) {
 						job = compute.MergeJobs(existing, job, now)
 						dups++
+						dbMerged = true
 						break
 					}
 				}
@@ -708,6 +813,9 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 		}
 
 		if !merged {
+			if !dbMerged {
+				netNew++
+			}
 			idx := len(canonical)
 			canonical = append(canonical, job)
 			byID[job.CanonicalID] = idx
@@ -746,7 +854,92 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 	for i := 0; i < len(canonical) && i < 5; i++ {
 		samples = append(samples, fmt.Sprintf("%s @ %s", canonical[i].Title, canonical[i].Company))
 	}
-	return saved, dups, samples
+	return saved, dups, netNew, samples
+}
+
+func (s *Service) mergeDiscoveredSources(ctx context.Context, ws workspace.Paths, cfg config.Config, st ports.Store, userID int64, discovered []registry.Source) int {
+	if len(discovered) == 0 {
+		return 0
+	}
+	var recs []ports.SourceRecord
+	if st != nil && userID > 0 {
+		if ss, ok := st.(ports.SourceStore); ok {
+			if loaded, err := ss.ListSources(ctx, userID, ""); err == nil {
+				recs = loaded
+			}
+		}
+	}
+	if len(recs) == 0 {
+		if raw, err := os.ReadFile(filepath.Join(ws.StateDir, "sources.json")); err == nil {
+			if err := json.Unmarshal(raw, &recs); err != nil {
+				s.emitWarning("snowball", ws.UserSlug, fmt.Sprintf("decode sources.json: %v", err))
+			}
+		}
+	}
+	recs = mergeConfigCustomSources(recs, cfg)
+	existing := make(map[string]struct{}, len(recs))
+	for _, r := range recs {
+		existing[r.ID] = struct{}{}
+	}
+	added := 0
+	for _, d := range discovered {
+		if _, ok := existing[d.ID]; ok {
+			continue
+		}
+		existing[d.ID] = struct{}{}
+		recs = append(recs, d.ToRecord())
+		added++
+	}
+	if added == 0 {
+		return 0
+	}
+	if err := s.persistSources(ctx, ws, st, userID, recs); err != nil {
+		s.emitWarning("snowball", ws.UserSlug, fmt.Sprintf("persist snowballed sources: %v", err))
+		return 0
+	}
+	return added
+}
+
+func mergeConfigCustomSources(recs []ports.SourceRecord, cfg config.Config) []ports.SourceRecord {
+	if len(cfg.Sources.Custom) == 0 {
+		return recs
+	}
+	existing := make(map[string]int, len(recs))
+	for i, r := range recs {
+		existing[r.ID] = i
+	}
+	out := append([]ports.SourceRecord(nil), recs...)
+	for _, c := range cfg.Sources.Custom {
+		rawURL := strings.TrimSpace(c.URL)
+		if rawURL == "" {
+			continue
+		}
+		ad := strings.ToLower(strings.TrimSpace(c.Adapter))
+		if ad == "" {
+			ad = adapters.InferAdapter(rawURL)
+		}
+		id := "config:" + ad + ":" + slugToken(rawURL)
+		name := strings.TrimSpace(c.Name)
+		if name == "" {
+			name = registry.HostOf(rawURL)
+		}
+		rec := registry.Source{
+			ID:               id,
+			Name:             name,
+			Origin:           registry.OriginUser,
+			DiscoveredVia:    "config",
+			Adapter:          ad,
+			EndpointURL:      rawURL,
+			RefreshIntervalS: registry.DefaultBaseIntervalS,
+			HealthScore:      1.0,
+			Status:           registry.StatusActive,
+		}.ToRecord()
+		if _, exists := existing[id]; !exists {
+			existing[id] = len(out)
+			out = append(out, rec)
+		}
+	}
+	return out
 }
 
 func (s *Service) loadSources(ctx context.Context, ws workspace.Paths, cfg config.Config) ([]ports.SourceRecord, ports.Store, bool, int64, error) {
@@ -761,7 +954,7 @@ func (s *Service) loadSources(ctx context.Context, ws workspace.Paths, cfg confi
 			if ss, ok := st.(ports.SourceStore); ok {
 				recs, lErr := ss.ListSources(ctx, user.ID, "")
 				if lErr == nil {
-					return recs, st, owned, user.ID, nil
+					return mergeConfigCustomSources(recs, cfg), st, owned, user.ID, nil
 				}
 			}
 		}
@@ -771,7 +964,7 @@ func (s *Service) loadSources(ctx context.Context, ws workspace.Paths, cfg confi
 	raw, err := os.ReadFile(path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			return nil, st, owned, 0, nil
+			return mergeConfigCustomSources(nil, cfg), st, owned, 0, nil
 		}
 		return nil, st, owned, 0, fmt.Errorf("read sources.json: %w", err)
 	}
@@ -779,7 +972,7 @@ func (s *Service) loadSources(ctx context.Context, ws workspace.Paths, cfg confi
 	if err := json.Unmarshal(raw, &recs); err != nil {
 		return nil, st, owned, 0, fmt.Errorf("decode sources.json: %w", err)
 	}
-	return recs, st, owned, 0, nil
+	return mergeConfigCustomSources(recs, cfg), st, owned, 0, nil
 }
 
 func (s *Service) persistSources(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, recs []ports.SourceRecord) error {
@@ -800,7 +993,7 @@ func (s *Service) persistSources(ctx context.Context, ws workspace.Paths, st por
 	if err != nil {
 		return fmt.Errorf("marshal sources.json: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(ws.StateDir, "sources.json"), data, 0o600); err != nil {
+	if err := atomicWriteFile(filepath.Join(ws.StateDir, "sources.json"), data, 0o600); err != nil {
 		return fmt.Errorf("write sources.json: %w", err)
 	}
 	return nil
@@ -832,7 +1025,7 @@ func (s *Service) saveWebRefreshMarker(ws workspace.Paths, now time.Time) error 
 	if err := os.MkdirAll(ws.StateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
-	if err := os.WriteFile(filepath.Join(ws.StateDir, "last_web_refresh.txt"), []byte(now.UTC().Format(time.RFC3339)), 0o600); err != nil {
+	if err := atomicWriteFile(filepath.Join(ws.StateDir, "last_web_refresh.txt"), []byte(now.UTC().Format(time.RFC3339)), 0o600); err != nil {
 		return fmt.Errorf("write refresh marker: %w", err)
 	}
 	return nil

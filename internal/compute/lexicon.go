@@ -54,6 +54,12 @@ type LexiconBundle struct {
 // DefaultLexiconBundle compiles the built-in skill, disqualifier, remote/EOR,
 // and geopolitical/assessment automatons once for reuse across batches.
 func DefaultLexiconBundle(extraSkills ...string) *LexiconBundle {
+	return DefaultLexiconBundleWithExtras(extraSkills, nil, nil)
+}
+
+// DefaultLexiconBundleWithExtras compiles the built-in automatons merged with
+// data-pack skills, EOR providers, and disqualifier terms.
+func DefaultLexiconBundleWithExtras(extraSkills, extraEOR, extraDisqualifiers []string) *LexiconBundle {
 	skillPats := defaultSkillPatterns()
 	for _, s := range extraSkills {
 		canon := strings.TrimSpace(s)
@@ -69,7 +75,33 @@ func DefaultLexiconBundle(extraSkills ...string) *LexiconBundle {
 		})
 	}
 	disqPats := defaultDisqualifierPatterns()
+	for _, d := range extraDisqualifiers {
+		phrase := strings.TrimSpace(d)
+		if phrase == "" {
+			continue
+		}
+		disqPats = append(disqPats, Pattern{
+			ID:           "pack:" + strings.ToLower(strings.ReplaceAll(phrase, " ", "_")),
+			Phrase:       phrase,
+			Kind:         "disqualifier",
+			Weight:       1.0,
+			WordBoundary: !strings.Contains(phrase, " "),
+		})
+	}
 	remPats := defaultRemoteEORPatterns()
+	for _, e := range extraEOR {
+		phrase := strings.TrimSpace(e)
+		if phrase == "" {
+			continue
+		}
+		remPats = append(remPats, Pattern{
+			ID:           "eor:" + strings.ToLower(strings.ReplaceAll(phrase, " ", "_")),
+			Phrase:       phrase,
+			Kind:         "eor",
+			Weight:       1.0,
+			WordBoundary: !strings.Contains(phrase, " "),
+		})
+	}
 	geoPats := defaultGeoAssessmentPatterns()
 
 	all := make([]Pattern, 0, len(skillPats)+len(disqPats)+len(remPats)+len(geoPats))

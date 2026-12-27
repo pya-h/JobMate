@@ -97,6 +97,21 @@ type CoverLetterView struct {
 	Closing      string
 }
 
+// HandoffFiles enumerates deliverables referenced inside handoff.json.
+type HandoffFiles struct {
+	ResumePDF      string  `json:"resume_pdf"`
+	CoverLetterPDF *string `json:"cover_letter_pdf"`
+	AnswersMD      string  `json:"answers_md"`
+	NotesMD        string  `json:"notes_md"`
+}
+
+// PrefillField pairs a CSS selector with a suggested form value.
+type PrefillField struct {
+	Selector string `json:"selector"`
+	Label    string `json:"label"`
+	Value    string `json:"value"`
+}
+
 // HandoffPayload is persisted as handoff.json beside every bundle in
 // output/pending/<slug>/ or output/applied/<slug>/.
 type HandoffPayload struct {
@@ -106,6 +121,8 @@ type HandoffPayload struct {
 	Company            string             `json:"company"`
 	ATSType            string             `json:"ats_type,omitempty"`
 	ApplyURL           string             `json:"apply_url"`
+	CompanyURL         string             `json:"company_url,omitempty"`
+	Status             string             `json:"status,omitempty"`
 	Blocker            domain.BlockerCode `json:"blocker,omitempty"`
 	BlockerDetail      string             `json:"blocker_detail,omitempty"`
 	HasOwnWordsClause  bool               `json:"has_own_words_clause"`
@@ -114,6 +131,8 @@ type HandoffPayload struct {
 	QAPassed           bool               `json:"qa_passed"`
 	MatchedKeywords    []string           `json:"matched_keywords,omitempty"`
 	RequiredSkills     []string           `json:"required_skills,omitempty"`
+	Files              *HandoffFiles      `json:"files,omitempty"`
+	PrefillFields      []PrefillField     `json:"prefill_fields,omitempty"`
 	Fields             []domain.FormField `json:"fields,omitempty"`
 	Answers            []plan.AnswerPlan  `json:"answers,omitempty"`
 	GeneratedAt        time.Time          `json:"generated_at"`
@@ -122,6 +141,7 @@ type HandoffPayload struct {
 type NotesInput struct {
 	Job             domain.NormalizedJob
 	Plan            plan.SelectionPlan
+	Brief           *domain.CompanyIntelBrief
 	Form            *domain.CapturedFormSchema
 	Config          config.Config
 	ATSScore        int
@@ -599,10 +619,71 @@ func RenderNotesMD(in NotesInput) string {
 	}
 	b.WriteByte('\n')
 
+	if in.Brief != nil {
+		b.WriteString("## Company & Eligibility OSINT Brief\n\n")
+		fmt.Fprintf(&b, "- **Hiring Model:** `%s`\n", in.Brief.HiringModelEvidence)
+		if in.Brief.LegalJurisdiction != "" {
+			fmt.Fprintf(&b, "- **Jurisdiction:** %s\n", in.Brief.LegalJurisdiction)
+		}
+		if in.Brief.ParentEntity != "" {
+			fmt.Fprintf(&b, "- **Parent Entity:** %s\n", in.Brief.ParentEntity)
+		}
+		if in.Brief.USEUNexusRisk != "" {
+			fmt.Fprintf(&b, "- **US/EU Nexus Risk:** `%s`\n", in.Brief.USEUNexusRisk)
+		}
+		if len(in.Brief.EORPartnersSeen) > 0 {
+			fmt.Fprintf(&b, "- **EOR Partners Seen:** %s\n", strings.Join(in.Brief.EORPartnersSeen, ", "))
+		}
+		if in.Brief.ProductSummary != "" {
+			fmt.Fprintf(&b, "- **Product:** %s\n", in.Brief.ProductSummary)
+		}
+		if len(in.Brief.VerifiedTechStack) > 0 {
+			fmt.Fprintf(&b, "- **Verified Tech Stack:** %s\n", strings.Join(in.Brief.VerifiedTechStack, ", "))
+		}
+		if len(in.Brief.RecentNews) > 0 {
+			fmt.Fprintf(&b, "- **Recent News:** %s\n", strings.Join(in.Brief.RecentNews, "; "))
+		}
+		if len(in.Brief.EmployeeSentiment.Positives) > 0 {
+			fmt.Fprintf(&b, "- **Employee Positives:** %s\n", strings.Join(in.Brief.EmployeeSentiment.Positives, "; "))
+		}
+		if len(in.Brief.EmployeeSentiment.Warnings) > 0 {
+			fmt.Fprintf(&b, "- **Employee Warnings:** %s\n", strings.Join(in.Brief.EmployeeSentiment.Warnings, "; "))
+		}
+		if len(in.Brief.EmployeeSentiment.SourcesChecked) > 0 {
+			fmt.Fprintf(&b, "- **Sources:** %s\n", strings.Join(in.Brief.EmployeeSentiment.SourcesChecked, ", "))
+		}
+		b.WriteByte('\n')
+	}
+
+	if in.Form != nil && len(in.Form.Fields) > 0 {
+		b.WriteString("## Captured Form Field Map\n\n")
+		fmt.Fprintf(&b, "- **Capture Layer:** `%s` | **Capturability:** `%s` | **Own Words:** `%t`\n\n", in.Form.CaptureLayer, in.Form.Capturability, in.Form.HasOwnWordsClause)
+		b.WriteString("| Field | Type | Required | Classification | Suggested / Source |\n")
+		b.WriteString("|---|---|---|---|---|\n")
+		for _, f := range in.Form.Fields {
+			label := strings.ReplaceAll(strings.TrimSpace(f.Label), "|", "/")
+			if label == "" {
+				label = f.Name
+			}
+			val := strings.ReplaceAll(strings.TrimSpace(f.SuggestedValue), "|", "/")
+			if len(val) > 60 {
+				val = val[:57] + "..."
+			}
+			if val == "" && f.MappedKBKey != "" {
+				val = "`" + f.MappedKBKey + "`"
+			}
+			fmt.Fprintf(&b, "| %s | %s | %t | %s | %s |\n", label, f.InputType, f.Required, f.Classification, val)
+		}
+		b.WriteByte('\n')
+	}
+
 	b.WriteString("## Compensation Notes (Never Included on Resume)\n\n")
 	if in.Config.Compensation.TargetAsk > 0 {
 		fmt.Fprintf(&b, "- **Configured Target Ask:** %.0f %s (%s, %s)\n", in.Config.Compensation.TargetAsk, in.Config.Compensation.Currency, in.Config.Compensation.Period, in.Config.Compensation.TaxBasis)
-	} else {
+	}
+	if rec := plan.RecommendCompensation(in.Config.Compensation, in.Config.Answers, in.Job.CompensationParsed, ""); rec != "" {
+		fmt.Fprintf(&b, "- **Recommended Answer:** %s\n", rec)
+	} else if in.Config.Compensation.TargetAsk <= 0 {
 		b.WriteString("- No target compensation configured in `config.toml`.\n")
 	}
 	if in.Job.CompensationParsed != nil {

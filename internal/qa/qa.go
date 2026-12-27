@@ -47,13 +47,14 @@ type BundleInput struct {
 }
 
 type Result struct {
-	Passed          bool            `json:"passed"`
-	Issues          []Issue         `json:"issues,omitempty"`
-	PDF             PDFVerification `json:"pdf"`
-	ATSScore        ATSScorecard    `json:"ats_score"`
-	HumanizerReport humanize.Report `json:"humanizer"`
-	Links           []LinkStatus    `json:"links,omitempty"`
-	MetricCount     int             `json:"metric_count"`
+	Passed          bool              `json:"passed"`
+	Issues          []Issue           `json:"issues,omitempty"`
+	PDF             PDFVerification   `json:"pdf"`
+	ATSScore        ATSScorecard      `json:"ats_score"`
+	HumanizerReport humanize.Report   `json:"humanizer"`
+	Links           []LinkStatus      `json:"links,omitempty"`
+	Provenance      []ProvenanceEntry `json:"provenance,omitempty"`
+	MetricCount     int               `json:"metric_count"`
 }
 
 var (
@@ -67,28 +68,31 @@ func VerifyBundle(ctx context.Context, in BundleInput) Result {
 	var issues []Issue
 
 	resumeText := extractVisibleText(in.ResumeHTML)
+	answersText := extractCandidateAnswersText(in.AnswersMD)
 	combinedText := resumeText
 	if in.CoverLetterText != "" {
 		combinedText += "\n" + in.CoverLetterText
 	} else if in.CoverLetterHTML != "" {
 		combinedText += "\n" + extractVisibleText(in.CoverLetterHTML)
 	}
-	if in.AnswersMD != "" {
-		combinedText += "\n" + in.AnswersMD
+	if answersText != "" {
+		combinedText += "\n" + answersText
 	}
 
-	// 1. Never-claims check across resume, cover letter, and answers.
+	// 1. Never-claims check across resume, cover letter, and candidate answers only.
 	issues = append(issues, VerifyNeverClaims(resumeText, in.KB.NeverClaims, "resume.html")...)
 	if in.CoverLetterText != "" {
 		issues = append(issues, VerifyNeverClaims(in.CoverLetterText, in.KB.NeverClaims, "cover-letter.txt")...)
 	}
-	if in.AnswersMD != "" {
-		issues = append(issues, VerifyNeverClaims(in.AnswersMD, in.KB.NeverClaims, "application-answers.md")...)
+	if answersText != "" {
+		issues = append(issues, VerifyNeverClaims(answersText, in.KB.NeverClaims, "application-answers.md")...)
 	}
 
-	// 2. Role/project metric provenance check on data-kb-ref blocks.
+	// 2. Role/project metric provenance & line-by-line data-kb-ref audit.
 	metricIssues, metricCount := VerifyMetricProvenance(in.ResumeHTML, in.KB)
 	issues = append(issues, metricIssues...)
+	provenance, provIssues := ExtractProvenance(in.ResumeHTML, in.CoverLetterHTML, in.KB)
+	issues = append(issues, provIssues...)
 
 	// 3. Cross-company leak guard.
 	issues = append(issues, VerifyNoCompanyLeaks(combinedText, in.Job.Company, in.KB, in.OtherCompanies)...)
@@ -123,6 +127,7 @@ func VerifyBundle(ctx context.Context, in BundleInput) Result {
 	// 5. Read-only humanizer Layer 1 + Layer 2 check.
 	hOpts := in.HumanizerOpts
 	hOpts.BannedPhrases = append(append([]string(nil), hOpts.BannedPhrases...), in.KB.WritingRules.BannedPhrases...)
+	hOpts.NeverClaims = in.KB.NeverClaims
 	hOpts.VoiceProfile = in.KB.VoiceProfile
 	hRep := humanize.Inspect(combinedText, hOpts)
 	for _, f := range hRep.Findings {
@@ -200,8 +205,34 @@ func VerifyBundle(ctx context.Context, in BundleInput) Result {
 		ATSScore:        scorecard,
 		HumanizerReport: hRep,
 		Links:           linkStatuses,
+		Provenance:      provenance,
 		MetricCount:     metricCount,
 	}
+}
+
+// extractCandidateAnswersText strips employer question headings, template
+// banners, and metadata lines so QA and humanizer checks evaluate only
+// candidate-authored answer prose.
+func extractCandidateAnswersText(answersMD string) string {
+	if strings.TrimSpace(answersMD) == "" {
+		return ""
+	}
+	var kept []string
+	for _, rawLine := range strings.Split(answersMD, "\n") {
+		t := strings.TrimSpace(rawLine)
+		if t == "" {
+			continue
+		}
+		if strings.HasPrefix(t, "#") || strings.HasPrefix(t, ">") ||
+			strings.HasPrefix(t, "**Tag:**") || strings.HasPrefix(t, "**Source:**") ||
+			(strings.HasPrefix(t, "_Length:") && strings.HasSuffix(t, "_")) ||
+			t == "[NEEDS USER INPUT]" ||
+			strings.HasPrefix(t, "No custom application questions detected") {
+			continue
+		}
+		kept = append(kept, t)
+	}
+	return strings.Join(kept, "\n")
 }
 
 // SurgicalFixResumeHTML clears injected Layer 1/2 tells, never-claim bullets,

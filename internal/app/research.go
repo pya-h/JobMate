@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
-	"github.com/pya-h/JobMate/internal/ai/redact"
 	"github.com/pya-h/JobMate/internal/ai/router"
 	"github.com/pya-h/JobMate/internal/browser/cdp"
 	"github.com/pya-h/JobMate/internal/compute"
@@ -118,28 +117,23 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 		}
 		provs, _, _ := s.BuildProviders(cfg)
 		if len(provs) > 0 {
-			rOpts := router.Options{
-				Mode:                   cfg.AI.Mode,
-				PinnedModel:            cfg.AI.PinnedModel,
-				ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
-				AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
-				RedactPIIForCloud:      cfg.Privacy.RedactPIIForCloud,
-				MaxRequestsPerRun:      cfg.Limits.MaxAIRequestsPerRun,
-				DailyCloudTokenBudget:  cfg.Limits.DailyCloudTokenBudget,
-				Redactor:               redact.New(compiled.Identity),
-				UserID:                 userID,
-			}
-			if ais, ok := st.(ports.AIStore); ok && st != nil {
-				rOpts.AIStore = ais
-			}
-			aiRouter := router.New(rOpts, provs...)
-			rp := routerProvider{r: aiRouter, name: "router"}
+			aiRouter := s.newAIRouter(ws.UserSlug, cfg, compiled.Identity, st, userID, "research:"+slug, provs...)
+			rp := routerProvider{r: aiRouter, name: "router", costTier: "routed"}
 			req.Synthesizer = rp
 
 			useCouncil := opts.AmbiguousElig || (cfg.AI.Council.Enabled && cfg.AI.Council.Trigger == domain.CouncilAlways)
 			if useCouncil && len(provs) >= 2 {
-				req.CouncilProposer = selectCouncilProposers(provs, cfg.AI.Council.Proposers)
-				req.CouncilJudge = selectCouncilJudge(provs, cfg.AI.Council.Judge, rp)
+				rawProposers := selectCouncilProposers(provs, cfg.AI.Council.Proposers)
+				wrappedProposers := make([]provider.Provider, 0, len(rawProposers))
+				for _, wp := range rawProposers {
+					wrappedProposers = append(wrappedProposers, s.wrapProviderWithRouter(ws.UserSlug, cfg, compiled.Identity, st, userID, "council:"+slug, wp))
+				}
+				rawJudge := selectCouncilJudge(provs, cfg.AI.Council.Judge, rp)
+				if _, isRP := rawJudge.(routerProvider); !isRP {
+					rawJudge = s.wrapProviderWithRouter(ws.UserSlug, cfg, compiled.Identity, st, userID, "council:"+slug, rawJudge)
+				}
+				req.CouncilProposer = wrappedProposers
+				req.CouncilJudge = rawJudge
 				if len(req.CouncilProposer) >= 2 {
 					req.AmbiguousElig = true
 				}
@@ -476,14 +470,22 @@ func formCacheKey(jobID, applyURL string) string {
 }
 
 type routerProvider struct {
-	r    *router.Router
-	name string
+	r        *router.Router
+	name     string
+	local    bool
+	trains   bool
+	costTier string
 }
 
 func (p routerProvider) Name() string           { return p.name }
-func (p routerProvider) IsLocal() bool          { return false }
-func (p routerProvider) TrainsOnFreeTier() bool { return false }
-func (p routerProvider) CostTier() string       { return "routed" }
+func (p routerProvider) IsLocal() bool          { return p.local }
+func (p routerProvider) TrainsOnFreeTier() bool { return p.trains }
+func (p routerProvider) CostTier() string {
+	if p.costTier != "" {
+		return p.costTier
+	}
+	return "routed"
+}
 func (p routerProvider) ListModels(_ context.Context) ([]provider.ModelInfo, error) {
 	return nil, nil
 }
@@ -502,9 +504,9 @@ func selectCouncilProposers(provs []provider.Provider, specs []string) []provide
 	var picked []provider.Provider
 	seen := make(map[string]struct{})
 	for _, spec := range specs {
-		pname, _ := router.ParseProviderModel(spec)
-		if pname == "" {
-			pname = strings.TrimSpace(spec)
+		pname := strings.TrimSpace(spec)
+		if left, right, ok := strings.Cut(pname, ":"); ok && left != "" && right != "" && !strings.Contains(left, "/") {
+			pname = left
 		}
 		for _, p := range provs {
 			if strings.EqualFold(p.Name(), pname) {
@@ -532,7 +534,10 @@ func selectCouncilProposers(provs []provider.Provider, specs []string) []provide
 }
 
 func selectCouncilJudge(provs []provider.Provider, spec string, fallback provider.Provider) provider.Provider {
-	pname, _ := router.ParseProviderModel(spec)
+	pname := ""
+	if left, right, ok := strings.Cut(strings.TrimSpace(spec), ":"); ok && left != "" && right != "" && !strings.Contains(left, "/") {
+		pname = left
+	}
 	if pname != "" {
 		for _, p := range provs {
 			if strings.EqualFold(p.Name(), pname) {

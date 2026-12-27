@@ -33,17 +33,21 @@ type InitResult struct {
 }
 
 type StatusResult struct {
-	UserSlug        string        `json:"user_slug"`
-	WorkspaceDir    string        `json:"workspace_dir"`
-	WorkspaceExists bool          `json:"workspace_exists"`
-	ConfigExists    bool          `json:"config_exists"`
-	ConfigError     string        `json:"config_error,omitempty"`
-	DBState         DBHealthState `json:"db_state"`
-	DBError         string        `json:"db_error,omitempty"`
-	SchemaVersion   int           `json:"schema_version"`
-	UserRegistered  bool          `json:"user_registered"`
-	PendingCount    int           `json:"pending_count"`
-	AppliedCount    int           `json:"applied_count"`
+	UserSlug              string        `json:"user_slug"`
+	WorkspaceDir          string        `json:"workspace_dir"`
+	WorkspaceExists       bool          `json:"workspace_exists"`
+	ConfigExists          bool          `json:"config_exists"`
+	ConfigError           string        `json:"config_error,omitempty"`
+	DBState               DBHealthState `json:"db_state"`
+	DBError               string        `json:"db_error,omitempty"`
+	SchemaVersion         int           `json:"schema_version"`
+	UserRegistered        bool          `json:"user_registered"`
+	PendingCount          int           `json:"pending_count"`
+	AppliedCount          int           `json:"applied_count"`
+	DiscoveredJobsCount   int           `json:"discovered_jobs_count"`
+	AwaitingApprovalCount int           `json:"awaiting_approval_count"`
+	PendingQuestionsCount int           `json:"pending_questions_count"`
+	ActiveProvidersCount  int           `json:"active_providers_count"`
 }
 
 type ComputeSeams struct {
@@ -114,6 +118,12 @@ func (s *Service) SetWorkspacesRoot(root string) {
 func (s *Service) SetEventSink(sink EventSink) {
 	if sink != nil {
 		s.events = sink
+	}
+}
+
+func (s *Service) SetInteractor(interactor Interactor) {
+	if interactor != nil {
+		s.interactor = interactor
 	}
 }
 
@@ -232,6 +242,24 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 		}
 		res.PendingCount = countSubdirs(ws.PendingDir)
 		res.AppliedCount = countSubdirs(ws.AppliedDir)
+		_, provInfos, _ := s.BuildProviders(cfg)
+		for _, pi := range provInfos {
+			if pi.Active {
+				res.ActiveProvidersCount++
+			}
+		}
+		if qs, qErr := readPendingQuestionsJSON(ws.StateDir, true); qErr == nil {
+			res.PendingQuestionsCount = len(qs)
+		}
+		ledger := loadApplicationsLedger(ws.StateDir)
+		for _, rec := range ledger {
+			if rec.State == domain.StateAwaitingApproval {
+				res.AwaitingApprovalCount++
+			}
+		}
+		if jobs, jErr := s.loadStoredJobs(ctx, ws, nil, 0, 10000); jErr == nil {
+			res.DiscoveredJobsCount = len(jobs)
+		}
 	}
 
 	st, owned, dbState, dbErr := s.openStoreIfAvailable(ctx, cfg)
@@ -260,13 +288,28 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 		return res, nil
 	}
 
-	_, found, err := st.FindUser(ctx, ws.UserSlug)
+	user, found, err := st.FindUser(ctx, ws.UserSlug)
 	if err != nil {
 		res.DBState = DBHealthUnreachable
 		res.DBError = err.Error()
 		return res, nil
 	}
 	res.UserRegistered = found
+	if found {
+		if qs, qErr := st.ListPendingQuestions(ctx, user.ID, true); qErr == nil {
+			res.PendingQuestionsCount = len(qs)
+		}
+		if apps, ok := st.(ports.JobApplicationStore); ok {
+			if recs, aErr := apps.ListApplications(ctx, user.ID, domain.StateAwaitingApproval); aErr == nil {
+				res.AwaitingApprovalCount = len(recs)
+			}
+		}
+		if ss, ok := st.(ports.SourceStore); ok {
+			if jobs, jErr := ss.ListJobs(ctx, user.ID, 10000); jErr == nil {
+				res.DiscoveredJobsCount = len(jobs)
+			}
+		}
+	}
 	res.DBState = DBHealthOK
 	return res, nil
 }

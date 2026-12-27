@@ -11,7 +11,11 @@ import (
 	"github.com/pya-h/JobMate/internal/ai/bench"
 	"github.com/pya-h/JobMate/internal/ai/cli_agent"
 	"github.com/pya-h/JobMate/internal/ai/provider"
+	"github.com/pya-h/JobMate/internal/ai/redact"
+	"github.com/pya-h/JobMate/internal/ai/router"
 	"github.com/pya-h/JobMate/internal/config"
+	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/ports"
 )
 
 type ProviderInfo struct {
@@ -134,6 +138,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			APIKey:           apiKey,
 			AccountID:        accountID,
 			Local:            local,
+			AutoFree:         pc.AutoFree,
 			TrainsOnFreeTier: pc.TrainsOnFreeTier,
 			CostTier:         pc.CostTier,
 			Dialect:          dialect,
@@ -217,6 +222,46 @@ func isLoopbackURL(raw string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func (s *Service) newAIRouter(userSlug string, cfg config.Config, identity domain.Identity, st ports.Store, userID int64, runID string, provs ...provider.Provider) *router.Router {
+	if len(provs) == 0 {
+		provs, _, _ = s.BuildProviders(cfg)
+	}
+	if len(provs) == 0 {
+		return nil
+	}
+	rOpts := router.Options{
+		Mode:                   cfg.AI.Mode,
+		PinnedModel:            cfg.AI.PinnedModel,
+		ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
+		AutoDiscoverFreeModels: cfg.AI.AutoDiscoverFreeModels,
+		AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
+		RedactPIIForCloud:      cfg.Privacy.RedactPIIForCloud,
+		MaxRequestsPerRun:      cfg.Limits.MaxAIRequestsPerRun,
+		DailyCloudTokenBudget:  cfg.Limits.DailyCloudTokenBudget,
+		Redactor:               redact.New(identity),
+		OnStoreError: func(err error) {
+			s.emitWarning("ai", userSlug, fmt.Sprintf("ai store error: %v", err))
+		},
+		UserID: userID,
+		RunID:  runID,
+	}
+	if ais, ok := st.(ports.AIStore); ok && st != nil {
+		rOpts.AIStore = ais
+	}
+	return router.New(rOpts, provs...)
+}
+
+func (s *Service) wrapProviderWithRouter(userSlug string, cfg config.Config, identity domain.Identity, st ports.Store, userID int64, runID string, p provider.Provider) provider.Provider {
+	if p == nil {
+		return nil
+	}
+	r := s.newAIRouter(userSlug, cfg, identity, st, userID, runID, p)
+	if r == nil {
+		return p
+	}
+	return routerProvider{r: r, name: p.Name(), local: p.IsLocal(), trains: p.TrainsOnFreeTier(), costTier: p.CostTier()}
 }
 
 func (s *Service) ListProviders(userSlug string) ([]ProviderInfo, []string, error) {

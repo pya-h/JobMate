@@ -9,18 +9,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pya-h/JobMate/internal/ai/redact"
 	"github.com/pya-h/JobMate/internal/ai/router"
 	"github.com/pya-h/JobMate/internal/browser/cdp"
 	"github.com/pya-h/JobMate/internal/compute"
+	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/deliver/humanize"
 	"github.com/pya-h/JobMate/internal/deliver/plan"
 	"github.com/pya-h/JobMate/internal/deliver/render"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/fetch"
+	"github.com/pya-h/JobMate/internal/form"
 	"github.com/pya-h/JobMate/internal/kb"
+	"github.com/pya-h/JobMate/internal/osint"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/qa"
+	"github.com/pya-h/JobMate/internal/sources/snowball"
 	"github.com/pya-h/JobMate/internal/workspace"
 )
 
@@ -29,6 +32,7 @@ type JobOptions struct {
 	DeterministicOnly bool
 	Fetcher           *fetch.Fetcher
 	PrintEngine       cdp.PrintEngine
+	Browser           form.BrowserCapturer
 	Now               func() time.Time
 }
 
@@ -51,6 +55,9 @@ type JobResult struct {
 	PDFReadingOrder bool            `json:"pdf_reading_order"`
 	ScaleUsed       float64         `json:"scale_used,omitempty"`
 	ModelUsed       string          `json:"model_used,omitempty"`
+	SnowballAdded   int             `json:"snowball_added,omitempty"`
+	FormFieldsCount int             `json:"form_fields_count,omitempty"`
+	Blocker         string          `json:"blocker,omitempty"`
 }
 
 type AuditOptions struct {
@@ -58,20 +65,59 @@ type AuditOptions struct {
 }
 
 type AuditResult struct {
-	UserSlug  string             `json:"user_slug"`
-	Slug      string             `json:"slug"`
-	BundleDir string             `json:"bundle_dir"`
-	Passed    bool               `json:"passed"`
-	ATSScore  qa.ATSScorecard    `json:"ats_score"`
-	PDF       qa.PDFVerification `json:"pdf"`
-	Humanizer humanize.Report    `json:"humanizer"`
-	Issues    []qa.Issue         `json:"issues,omitempty"`
-	Links     []qa.LinkStatus    `json:"links,omitempty"`
-	MetricCnt int                `json:"metric_count"`
+	UserSlug   string               `json:"user_slug"`
+	Slug       string               `json:"slug"`
+	BundleDir  string               `json:"bundle_dir"`
+	Passed     bool                 `json:"passed"`
+	ATSScore   qa.ATSScorecard      `json:"ats_score"`
+	PDF        qa.PDFVerification   `json:"pdf"`
+	Humanizer  humanize.Report      `json:"humanizer"`
+	Issues     []qa.Issue           `json:"issues,omitempty"`
+	Links      []qa.LinkStatus      `json:"links,omitempty"`
+	Provenance []qa.ProvenanceEntry `json:"provenance,omitempty"`
+	MetricCnt  int                  `json:"metric_count"`
 }
 
-// ProcessJobURL executes the single-job vertical slice: fetch -> plan ->
-// humanize -> render -> CDP PDF balance -> deterministic QA -> pending bundle.
+type bundlePrepInput struct {
+	WS                workspace.Paths
+	Cfg               config.Config
+	Compiled          domain.CompiledKB
+	Store             ports.Store
+	UserID            int64
+	Slug              string
+	Job               domain.NormalizedJob
+	Brief             *domain.CompanyIntelBrief
+	Form              *form.CaptureResult
+	OfflineLinks      bool
+	DeterministicOnly bool
+	PrintEngine       cdp.PrintEngine
+	Blocker           domain.BlockerCode
+	BlockerDetail     string
+	Now               time.Time
+}
+
+type bundlePrepOutput struct {
+	BundleDir       string
+	ResumePDFPath   string
+	CoverPDFPath    string
+	PDFRendered     bool
+	CoverLetterSent bool
+	ATSScore        qa.ATSScorecard
+	QAPassed        bool
+	QAIssues        []qa.Issue
+	HumanizerFixes  int
+	PDFPages        int
+	PDFReadingOrder bool
+	ScaleUsed       float64
+	ModelUsed       string
+	PendingQs       []string
+	Provenance      []qa.ProvenanceEntry
+	BulletIDs       []string
+}
+
+// ProcessJobURL executes the single-job vertical slice: fetch -> snowball ->
+// OSINT brief -> form capture & canary -> plan -> humanize -> render ->
+// CDP PDF balance -> deterministic QA -> pending bundle & ledger update.
 func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, opts JobOptions) (JobResult, error) {
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -131,62 +177,19 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 			}
 		}
 
-		hOpts := humanize.Options{
-			SanitizeUnicode:   cfg.Humanizer.SanitizeInvisibleUnicode,
-			EnforceBurstiness: cfg.Humanizer.EnforceBurstiness,
-			BannedPhrases:     compiled.WritingRules.BannedPhrases,
-			VoiceProfile:      compiled.VoiceProfile,
+		snowballAdded := 0
+		if cfg.Sources.Snowball {
+			urls := append([]string{rawURL, job.ApplyURL}, snowball.ExtractURLsFromText(job.RawDescription)...)
+			sbSources := snowball.ExtractBatch(urls, "job_url")
+			snowballAdded = s.mergeDiscoveredSources(ctx, ws, cfg, st, userID, sbSources)
 		}
-		if st != nil {
-			if hs, ok := st.(ports.HumanizerStore); ok {
-				if tells, tErr := hs.ListActiveLearnedAITells(ctx, userID); tErr == nil {
-					hOpts.LearnedTells = tells
-				}
-				if rules, rErr := humanize.BuildNegativePromptRules(ctx, hs, userID, cfg.AI.PinnedModel, 8); rErr == nil {
-					hOpts.NegativeRules = rules
-				}
+
+		var brief *domain.CompanyIntelBrief
+		if job.CompanySlug != "" {
+			if b, ok := s.resolveBriefForJob(ctx, ws, cfg, st, userID, compiled.Identity, job, opts.DeterministicOnly || opts.OfflineLinks, nowFn); ok {
+				brief = &b
 			}
 		}
-
-		var aiRouter *router.Router
-		if !opts.DeterministicOnly {
-			provs, _, _ := s.BuildProviders(cfg)
-			if len(provs) > 0 {
-				rOpts := router.Options{
-					Mode:                   cfg.AI.Mode,
-					PinnedModel:            cfg.AI.PinnedModel,
-					ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
-					AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
-					RedactPIIForCloud:      cfg.Privacy.RedactPIIForCloud,
-					MaxRequestsPerRun:      cfg.Limits.MaxAIRequestsPerRun,
-					DailyCloudTokenBudget:  cfg.Limits.DailyCloudTokenBudget,
-					Redactor:               redact.New(compiled.Identity),
-					UserID:                 userID,
-				}
-				if ais, ok := st.(ports.AIStore); ok && st != nil {
-					rOpts.AIStore = ais
-				}
-				aiRouter = router.New(rOpts, provs...)
-			}
-		}
-		hOpts.Router = aiRouter
-
-		selPlan := plan.Build(ctx, plan.Input{
-			KB:                  compiled,
-			Job:                 job,
-			Config:              cfg,
-			Router:              aiRouter,
-			NegativeConstraints: hOpts.NegativeRules,
-		})
-
-		totalFixes := humanizePlan(ctx, &selPlan, hOpts)
-
-		resumeHTML, err := render.RenderResumeHTML(compiled, selPlan, cfg.Resume, now, 1.0)
-		if err != nil {
-			return fmt.Errorf("render resume html: %w", err)
-		}
-		resumeHTML, surgFixes := qa.SurgicalFixResumeHTML(ctx, resumeHTML, compiled, hOpts)
-		totalFixes += surgFixes
 
 		var engine cdp.PrintEngine
 		var ownEngine bool
@@ -215,163 +218,79 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 			}()
 		}
 
-		var resumePDF []byte
-		var scaleUsed float64
-		if engine != nil {
-			bal, bErr := qa.BalanceAndRenderPDF(
-				ctx,
-				engine,
-				cfg.Resume,
-				compiled.Identity.FullName,
-				func(scale float64) (string, error) {
-					h, rErr := render.RenderResumeHTML(compiled, selPlan, cfg.Resume, now, scale)
-					if rErr != nil {
-						return "", fmt.Errorf("render balanced resume html: %w", rErr)
-					}
-					fixed, _ := qa.SurgicalFixResumeHTML(ctx, h, compiled, hOpts)
-					return fixed, nil
-				},
-				func() bool {
-					return plan.TrimLowestRelevanceBullet(&selPlan)
-				},
-			)
-			if bErr != nil {
-				s.emitWarning("job", ws.UserSlug, fmt.Sprintf("PDF render failed: %v", bErr))
-			} else {
-				resumePDF = bal.PDFBytes
-				scaleUsed = bal.ScaleUsed
-				if finalHTML, rErr := render.RenderResumeHTML(compiled, selPlan, cfg.Resume, now, scaleUsed); rErr == nil {
-					resumeHTML, _ = qa.SurgicalFixResumeHTML(ctx, finalHTML, compiled, hOpts)
-				}
+		browserCap := opts.Browser
+		if browserCap == nil {
+			if cdpEng, ok := engine.(*cdp.CDPEngine); ok {
+				browserCap = cdpEng
 			}
 		}
 
-		var coverHTML, coverText string
-		var coverPDF []byte
-		if selPlan.IncludeCoverLetter {
-			coverHTML, coverText, err = render.RenderCoverLetterHTML(compiled, job, selPlan, now)
-			if err != nil {
-				return fmt.Errorf("render cover letter: %w", err)
-			}
-			if engine != nil && coverHTML != "" {
-				if pdfBytes, pErr := engine.RenderPDF(ctx, coverHTML, 1.0); pErr == nil {
-					coverPDF = pdfBytes
-				} else {
-					s.emitWarning("job", ws.UserSlug, fmt.Sprintf("cover letter PDF render failed: %v", pErr))
-				}
+		var formCap *form.CaptureResult
+		if job.ApplyURL != "" {
+			if fc, ok := s.captureAndClassifyFormForJob(ctx, ws, cfg, st, userID, compiled, job, browserCap, opts.OfflineLinks, nowFn); ok {
+				formCap = &fc
 			}
 		}
 
-		answersMD := render.RenderApplicationAnswersMD(selPlan, nil)
+		blocker := domain.BlockerPrepareOnly
+		blockerDetail := ""
+		if formCap != nil && formCap.PrimaryBlocker != domain.BlockerNone {
+			blocker = formCap.PrimaryBlocker
+			blockerDetail = formCap.PrimaryBlockerNotes
+		}
 
 		slug := buildBundleSlug(job)
-		otherCompanies := collectOtherCompanies(ws, slug)
-		qaRes := qa.VerifyBundle(ctx, qa.BundleInput{
-			KB:              compiled,
-			Job:             job,
-			Config:          cfg,
-			ResumeHTML:      resumeHTML,
-			ResumePDF:       resumePDF,
-			CoverLetterHTML: coverHTML,
-			CoverLetterText: coverText,
-			AnswersMD:       answersMD,
-			MatchedKeywords: selPlan.MatchedKeywords,
-			OtherCompanies:  otherCompanies,
-			OfflineLinks:    opts.OfflineLinks,
-			HumanizerOpts:   hOpts,
-		})
-		qaRes.HumanizerReport.Fixes += totalFixes
-
-		if st != nil && totalFixes > 0 {
-			if hs, ok := st.(ports.HumanizerStore); ok {
-				rulesHit := make([]string, 0, len(qaRes.HumanizerReport.Findings))
-				for _, f := range qaRes.HumanizerReport.Findings {
-					rulesHit = append(rulesHit, f.RuleID)
-				}
-				evID := "hev-" + compute.HashBLAKE3Hex([]byte(slug + "\n" + selPlan.ModelUsed + "\n" + now.Format(time.RFC3339Nano)))[:12]
-				if evErr := hs.InsertHumanizerEvent(ctx, userID, ports.HumanizerEvent{
-					ID:         evID,
-					DocKind:    "resume_bundle",
-					Model:      selPlan.ModelUsed,
-					BeforeText: fmt.Sprintf("%d automated fixes applied", totalFixes),
-					AfterText:  fmt.Sprintf("%d remaining findings", len(qaRes.HumanizerReport.Findings)),
-					RulesHit:   rulesHit,
-				}); evErr != nil {
-					s.emitWarning("job", ws.UserSlug, fmt.Sprintf("record humanizer event: %v", evErr))
-				}
-			}
-		}
-
-		issueMsgs := make([]string, 0, len(qaRes.Issues))
-		for _, iss := range qaRes.Issues {
-			issueMsgs = append(issueMsgs, fmt.Sprintf("[%s] %s: %s", iss.Code, iss.Doc, iss.Message))
-		}
-		notesMD := render.RenderNotesMD(render.NotesInput{
-			Job:             job,
-			Plan:            selPlan,
-			Config:          cfg,
-			ATSScore:        qaRes.ATSScore.Total,
-			ATSDetails:      qaRes.ATSScore.Details,
-			QAIssues:        issueMsgs,
-			HumanizerReport: qaRes.HumanizerReport,
-			Blocker:         domain.BlockerPrepareOnly,
-			PDFPages:        qaRes.PDF.PageCount,
-			PDFReadingOrder: qaRes.PDF.ReadingOrderOK,
-		})
-
-		handoffBytes, err := render.RenderHandoffJSON(render.HandoffPayload{
-			Slug:               slug,
-			JobID:              job.CanonicalID,
-			Title:              job.Title,
-			Company:            job.Company,
-			ATSType:            job.ATSType,
-			ApplyURL:           job.ApplyURL,
-			Blocker:            domain.BlockerPrepareOnly,
-			IncludeCoverLetter: selPlan.IncludeCoverLetter,
-			ATSScore:           qaRes.ATSScore.Total,
-			QAPassed:           qaRes.Passed,
-			MatchedKeywords:    selPlan.MatchedKeywords,
-			RequiredSkills:     job.RequiredSkills,
-			Answers:            selPlan.Answers,
-			GeneratedAt:        now,
+		prepOut, err := s.prepareTailoredBundle(ctx, bundlePrepInput{
+			WS:                ws,
+			Cfg:               cfg,
+			Compiled:          compiled,
+			Store:             st,
+			UserID:            userID,
+			Slug:              slug,
+			Job:               job,
+			Brief:             brief,
+			Form:              formCap,
+			OfflineLinks:      opts.OfflineLinks,
+			DeterministicOnly: opts.DeterministicOnly,
+			PrintEngine:       engine,
+			Blocker:           blocker,
+			BlockerDetail:     blockerDetail,
+			Now:               now,
 		})
 		if err != nil {
-			return fmt.Errorf("render handoff json: %w", err)
+			return err
 		}
 
-		bundleDir, err := workspace.Confine(ws.PendingDir, slug)
-		if err != nil {
-			return fmt.Errorf("confine bundle dir: %w", err)
+		readyAt := now
+		rec := domain.ApplicationRecord{
+			JobID:        job.CanonicalID,
+			Slug:         slug,
+			State:        domain.StateReadyPending,
+			Channel:      domain.ChannelManual,
+			BulletIDs:    prepOut.BulletIDs,
+			DiscoveredAt: job.FirstSeenAt,
+			ReadyAt:      &readyAt,
+			UpdatedAt:    now,
+			Blocker:      blocker,
+			Outcome:      domain.OutcomePending,
 		}
-		if err := writeBundleAtomically(bundleDir, map[string][]byte{
-			"resume.html":            []byte(resumeHTML),
-			"application-answers.md": []byte(answersMD),
-			"notes.md":               []byte(notesMD),
-			"handoff.json":           handoffBytes,
-		}, resumePDF, coverHTML, coverText, coverPDF); err != nil {
-			return fmt.Errorf("write bundle: %w", err)
+		ledger := loadApplicationsLedger(ws.StateDir)
+		ledger[slug] = rec
+		if wErr := saveApplicationsLedger(ws.StateDir, ledger); wErr != nil {
+			s.emitWarning("job", ws.UserSlug, fmt.Sprintf("save applications ledger: %v", wErr))
 		}
-
 		if st != nil {
 			if js, ok := st.(ports.JobApplicationStore); ok {
-				bulletIDs := collectPlanBulletIDs(selPlan)
-				readyAt := now
-				if err := js.UpsertApplication(ctx, userID, domain.ApplicationRecord{
-					JobID:        job.CanonicalID,
-					Slug:         slug,
-					State:        domain.StateReadyPending,
-					Channel:      domain.ChannelManual,
-					BulletIDs:    bulletIDs,
-					DiscoveredAt: job.FirstSeenAt,
-					ReadyAt:      &readyAt,
-					Blocker:      domain.BlockerPrepareOnly,
-					Outcome:      domain.OutcomePending,
-				}); err != nil {
+				if err := js.UpsertApplication(ctx, userID, rec); err != nil {
 					s.emitWarning("job", ws.UserSlug, fmt.Sprintf("persist application: %v", err))
 				}
 			}
 		}
 
+		fieldCnt := 0
+		if formCap != nil {
+			fieldCnt = len(formCap.Schema.Fields)
+		}
 		result = JobResult{
 			UserSlug:        ws.UserSlug,
 			Slug:            slug,
@@ -380,17 +299,20 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 			Company:         job.Company,
 			ATSType:         job.ATSType,
 			ApplyURL:        job.ApplyURL,
-			BundleDir:       bundleDir,
-			PDFRendered:     len(resumePDF) > 0,
-			CoverLetterSent: selPlan.IncludeCoverLetter,
-			ATSScore:        qaRes.ATSScore,
-			QAPassed:        qaRes.Passed,
-			QAIssues:        qaRes.Issues,
-			HumanizerFixes:  totalFixes,
-			PDFPages:        qaRes.PDF.PageCount,
-			PDFReadingOrder: qaRes.PDF.ReadingOrderOK,
-			ScaleUsed:       scaleUsed,
-			ModelUsed:       selPlan.ModelUsed,
+			BundleDir:       prepOut.BundleDir,
+			PDFRendered:     prepOut.PDFRendered,
+			CoverLetterSent: prepOut.CoverLetterSent,
+			ATSScore:        prepOut.ATSScore,
+			QAPassed:        prepOut.QAPassed,
+			QAIssues:        prepOut.QAIssues,
+			HumanizerFixes:  prepOut.HumanizerFixes,
+			PDFPages:        prepOut.PDFPages,
+			PDFReadingOrder: prepOut.PDFReadingOrder,
+			ScaleUsed:       prepOut.ScaleUsed,
+			ModelUsed:       prepOut.ModelUsed,
+			SnowballAdded:   snowballAdded,
+			FormFieldsCount: fieldCnt,
+			Blocker:         string(blocker),
 		}
 		return nil
 	}
@@ -414,8 +336,432 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 	return result, nil
 }
 
+func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput) (bundlePrepOutput, error) {
+	packExt := loadLocalPackExtensions(in.WS)
+	hOpts := humanize.Options{
+		Disabled:          !in.Cfg.Humanizer.Enabled,
+		SanitizeUnicode:   in.Cfg.Humanizer.SanitizeInvisibleUnicode,
+		EnforceBurstiness: in.Cfg.Humanizer.EnforceBurstiness,
+		BannedPhrases:     in.Compiled.WritingRules.BannedPhrases,
+		NeverClaims:       in.Compiled.NeverClaims,
+		VoiceProfile:      in.Compiled.VoiceProfile,
+	}
+	for _, pat := range packExt.AITells {
+		p := strings.TrimSpace(pat)
+		if p == "" {
+			continue
+		}
+		hOpts.LearnedTells = append(hOpts.LearnedTells, ports.LearnedAITell{
+			ID:      "pack:" + slugToken(p),
+			Pattern: p,
+			Kind:    "phrase",
+			Active:  true,
+		})
+	}
+	if in.Store != nil && in.UserID > 0 {
+		if hs, ok := in.Store.(ports.HumanizerStore); ok {
+			if tells, tErr := hs.ListActiveLearnedAITells(ctx, in.UserID); tErr == nil {
+				hOpts.LearnedTells = append(hOpts.LearnedTells, tells...)
+			}
+			if rules, rErr := humanize.BuildNegativePromptRules(ctx, hs, in.UserID, in.Cfg.AI.PinnedModel, 8); rErr == nil {
+				hOpts.NegativeRules = rules
+			}
+		}
+	}
+
+	var aiRouter *router.Router
+	if !in.DeterministicOnly {
+		aiRouter = s.newAIRouter(in.WS.UserSlug, in.Cfg, in.Compiled.Identity, in.Store, in.UserID, "bundle:"+in.Slug)
+	}
+	hOpts.Router = aiRouter
+
+	var formSchema *domain.CapturedFormSchema
+	if in.Form != nil {
+		formSchema = &in.Form.Schema
+	}
+
+	selPlan := plan.Build(ctx, plan.Input{
+		KB:                  in.Compiled,
+		Job:                 in.Job,
+		Brief:               in.Brief,
+		Form:                formSchema,
+		Config:              in.Cfg,
+		Router:              aiRouter,
+		NegativeConstraints: hOpts.NegativeRules,
+	})
+
+	totalFixes := 0
+	if !hOpts.Disabled {
+		totalFixes = humanizePlan(ctx, &selPlan, hOpts)
+	}
+
+	resumeHTML, err := render.RenderResumeHTML(in.Compiled, selPlan, in.Cfg.Resume, in.Now, 1.0)
+	if err != nil {
+		return bundlePrepOutput{}, fmt.Errorf("render resume html: %w", err)
+	}
+	if !hOpts.Disabled {
+		var surgFixes int
+		resumeHTML, surgFixes = qa.SurgicalFixResumeHTML(ctx, resumeHTML, in.Compiled, hOpts)
+		totalFixes += surgFixes
+	}
+
+	var resumePDF []byte
+	var scaleUsed float64
+	if in.PrintEngine != nil {
+		bal, bErr := qa.BalanceAndRenderPDF(
+			ctx,
+			in.PrintEngine,
+			in.Cfg.Resume,
+			in.Compiled.Identity.FullName,
+			func(scale float64) (string, error) {
+				h, rErr := render.RenderResumeHTML(in.Compiled, selPlan, in.Cfg.Resume, in.Now, scale)
+				if rErr != nil {
+					return "", fmt.Errorf("render balanced resume html: %w", rErr)
+				}
+				if hOpts.Disabled {
+					return h, nil
+				}
+				fixed, _ := qa.SurgicalFixResumeHTML(ctx, h, in.Compiled, hOpts)
+				return fixed, nil
+			},
+			func() bool {
+				return plan.TrimLowestRelevanceBullet(&selPlan)
+			},
+		)
+		if bErr != nil {
+			s.emitWarning("job", in.WS.UserSlug, fmt.Sprintf("PDF render failed: %v", bErr))
+		} else {
+			resumePDF = bal.PDFBytes
+			scaleUsed = bal.ScaleUsed
+			if finalHTML, rErr := render.RenderResumeHTML(in.Compiled, selPlan, in.Cfg.Resume, in.Now, scaleUsed); rErr == nil {
+				if !hOpts.Disabled {
+					resumeHTML, _ = qa.SurgicalFixResumeHTML(ctx, finalHTML, in.Compiled, hOpts)
+				} else {
+					resumeHTML = finalHTML
+				}
+			}
+		}
+	}
+
+	var coverHTML, coverText string
+	var coverPDF []byte
+	if selPlan.IncludeCoverLetter {
+		coverHTML, coverText, err = render.RenderCoverLetterHTML(in.Compiled, in.Job, selPlan, in.Now)
+		if err != nil {
+			return bundlePrepOutput{}, fmt.Errorf("render cover letter: %w", err)
+		}
+		if in.PrintEngine != nil && coverHTML != "" {
+			if pdfBytes, pErr := in.PrintEngine.RenderPDF(ctx, coverHTML, 1.0); pErr == nil {
+				coverPDF = pdfBytes
+			} else {
+				s.emitWarning("job", in.WS.UserSlug, fmt.Sprintf("cover letter PDF render failed: %v", pErr))
+			}
+		}
+	}
+
+	answersMD := render.RenderApplicationAnswersMD(selPlan, formSchema)
+
+	var pendingQs []string
+	for _, a := range selPlan.Answers {
+		if a.NeedsUserInput && strings.TrimSpace(a.Question) != "" {
+			pendingQs = append(pendingQs, a.Question)
+			s.queuePendingQuestionInline(ctx, in.WS, in.Store, in.UserID, in.Job.CanonicalID, a.Question)
+		}
+	}
+
+	otherCompanies := collectOtherCompanies(in.WS, in.Slug)
+	qaRes := qa.VerifyBundle(ctx, qa.BundleInput{
+		KB:              in.Compiled,
+		Job:             in.Job,
+		Form:            formSchema,
+		Config:          in.Cfg,
+		ResumeHTML:      resumeHTML,
+		ResumePDF:       resumePDF,
+		CoverLetterHTML: coverHTML,
+		CoverLetterText: coverText,
+		AnswersMD:       answersMD,
+		MatchedKeywords: selPlan.MatchedKeywords,
+		OtherCompanies:  otherCompanies,
+		OfflineLinks:    in.OfflineLinks,
+		HumanizerOpts:   hOpts,
+	})
+	qaRes.HumanizerReport.Fixes += totalFixes
+
+	if in.Store != nil && in.UserID > 0 && totalFixes > 0 {
+		if hs, ok := in.Store.(ports.HumanizerStore); ok {
+			rulesHit := make([]string, 0, len(qaRes.HumanizerReport.Findings))
+			for _, f := range qaRes.HumanizerReport.Findings {
+				rulesHit = append(rulesHit, f.RuleID)
+			}
+			evID := "hev-" + compute.HashBLAKE3Hex([]byte(in.Slug + "\n" + selPlan.ModelUsed + "\n" + in.Now.Format(time.RFC3339Nano)))[:12]
+			if evErr := hs.InsertHumanizerEvent(ctx, in.UserID, ports.HumanizerEvent{
+				ID:         evID,
+				DocKind:    "resume_bundle",
+				Model:      selPlan.ModelUsed,
+				BeforeText: fmt.Sprintf("%d automated fixes applied", totalFixes),
+				AfterText:  fmt.Sprintf("%d remaining findings", len(qaRes.HumanizerReport.Findings)),
+				RulesHit:   rulesHit,
+			}); evErr != nil {
+				s.emitWarning("job", in.WS.UserSlug, fmt.Sprintf("record humanizer event: %v", evErr))
+			}
+		}
+	}
+
+	issueMsgs := make([]string, 0, len(qaRes.Issues))
+	for _, iss := range qaRes.Issues {
+		issueMsgs = append(issueMsgs, fmt.Sprintf("[%s] %s: %s", iss.Code, iss.Doc, iss.Message))
+	}
+	blocker := in.Blocker
+	if blocker == domain.BlockerNone {
+		blocker = domain.BlockerPrepareOnly
+	}
+	notesMD := render.RenderNotesMD(render.NotesInput{
+		Job:             in.Job,
+		Plan:            selPlan,
+		Brief:           in.Brief,
+		Form:            formSchema,
+		Config:          in.Cfg,
+		ATSScore:        qaRes.ATSScore.Total,
+		ATSDetails:      qaRes.ATSScore.Details,
+		QAIssues:        issueMsgs,
+		HumanizerReport: qaRes.HumanizerReport,
+		PendingQs:       pendingQs,
+		Blocker:         blocker,
+		BlockerDetail:   in.BlockerDetail,
+		PDFPages:        qaRes.PDF.PageCount,
+		PDFReadingOrder: qaRes.PDF.ReadingOrderOK,
+	})
+
+	companyURL := ""
+	if in.Job.CompanyDomain != "" {
+		companyURL = "https://" + in.Job.CompanyDomain
+	}
+	var clName *string
+	if selPlan.IncludeCoverLetter {
+		s := "cover-letter.pdf"
+		clName = &s
+	}
+	var fields []domain.FormField
+	var hasOwnWords bool
+	var prefill []render.PrefillField
+	if formSchema != nil {
+		fields = formSchema.Fields
+		hasOwnWords = formSchema.HasOwnWordsClause
+		for _, f := range formSchema.Fields {
+			if f.Classification == domain.FieldConsentGate && (f.MappedKBKey == "own_words_attestation" || f.RequiresUserRewrite) {
+				continue
+			}
+			if f.SuggestedValue == "" {
+				continue
+			}
+			sel := ""
+			if f.ID != "" && !strings.HasPrefix(f.ID, "f_") && !strings.HasPrefix(f.ID, "gh_") {
+				sel = fmt.Sprintf(`[id="%s"]`, strings.ReplaceAll(f.ID, `"`, `\"`))
+			} else if f.Name != "" {
+				sel = fmt.Sprintf(`[name="%s"]`, strings.ReplaceAll(f.Name, `"`, `\"`))
+			}
+			prefill = append(prefill, render.PrefillField{Selector: sel, Label: f.Label, Value: f.SuggestedValue})
+		}
+	}
+
+	handoffBytes, err := render.RenderHandoffJSON(render.HandoffPayload{
+		Slug:               in.Slug,
+		JobID:              in.Job.CanonicalID,
+		Title:              in.Job.Title,
+		Company:            in.Job.Company,
+		ATSType:            in.Job.ATSType,
+		ApplyURL:           in.Job.ApplyURL,
+		CompanyURL:         companyURL,
+		Status:             "MANUAL_HANDOFF",
+		Blocker:            blocker,
+		BlockerDetail:      in.BlockerDetail,
+		HasOwnWordsClause:  hasOwnWords,
+		IncludeCoverLetter: selPlan.IncludeCoverLetter,
+		ATSScore:           qaRes.ATSScore.Total,
+		QAPassed:           qaRes.Passed,
+		MatchedKeywords:    selPlan.MatchedKeywords,
+		RequiredSkills:     in.Job.RequiredSkills,
+		Files: &render.HandoffFiles{
+			ResumePDF:      "resume.pdf",
+			CoverLetterPDF: clName,
+			AnswersMD:      "application-answers.md",
+			NotesMD:        "notes.md",
+		},
+		PrefillFields: prefill,
+		Fields:        fields,
+		Answers:       selPlan.Answers,
+		GeneratedAt:   in.Now,
+	})
+	if err != nil {
+		return bundlePrepOutput{}, fmt.Errorf("render handoff json: %w", err)
+	}
+
+	bundleDir, err := workspace.Confine(in.WS.PendingDir, in.Slug)
+	if err != nil {
+		return bundlePrepOutput{}, fmt.Errorf("confine bundle dir: %w", err)
+	}
+	if err := writeBundleAtomically(bundleDir, map[string][]byte{
+		"resume.html":            []byte(resumeHTML),
+		"application-answers.md": []byte(answersMD),
+		"notes.md":               []byte(notesMD),
+		"handoff.json":           handoffBytes,
+	}, resumePDF, coverHTML, coverText, coverPDF); err != nil {
+		return bundlePrepOutput{}, fmt.Errorf("write bundle: %w", err)
+	}
+
+	resumePDFPath := ""
+	if len(resumePDF) > 0 {
+		resumePDFPath = filepath.Join(bundleDir, "resume.pdf")
+	}
+	coverPDFPath := ""
+	if len(coverPDF) > 0 {
+		coverPDFPath = filepath.Join(bundleDir, "cover-letter.pdf")
+	}
+
+	return bundlePrepOutput{
+		BundleDir:       bundleDir,
+		ResumePDFPath:   resumePDFPath,
+		CoverPDFPath:    coverPDFPath,
+		PDFRendered:     len(resumePDF) > 0,
+		CoverLetterSent: selPlan.IncludeCoverLetter,
+		ATSScore:        qaRes.ATSScore,
+		QAPassed:        qaRes.Passed,
+		QAIssues:        qaRes.Issues,
+		HumanizerFixes:  totalFixes,
+		PDFPages:        qaRes.PDF.PageCount,
+		PDFReadingOrder: qaRes.PDF.ReadingOrderOK,
+		ScaleUsed:       scaleUsed,
+		ModelUsed:       selPlan.ModelUsed,
+		PendingQs:       pendingQs,
+		Provenance:      qaRes.Provenance,
+		BulletIDs:       collectPlanBulletIDs(selPlan),
+	}, nil
+}
+
+func (s *Service) resolveBriefForJob(
+	ctx context.Context,
+	ws workspace.Paths,
+	cfg config.Config,
+	st ports.Store,
+	userID int64,
+	identity domain.Identity,
+	job domain.NormalizedJob,
+	offline bool,
+	nowFn func() time.Time,
+) (domain.CompanyIntelBrief, bool) {
+	now := nowFn().UTC()
+	if cached, ok := s.loadCachedBrief(ctx, st, userID, ws.StateDir, job.CompanySlug); ok && osint.IsBriefFresh(cached, now) {
+		return cached, true
+	}
+	if offline || s.resolveSearchProvider(cfg) == nil {
+		return domain.CompanyIntelBrief{}, false
+	}
+	sr := s.buildSearchRouter(cfg)
+	req := osint.ResearchRequest{
+		CompanyName:   job.Company,
+		CompanySlug:   job.CompanySlug,
+		ResidenceHint: cfg.Filters.Location.ResidenceCountry,
+		Now:           nowFn,
+	}
+	if rt := s.newAIRouter(ws.UserSlug, cfg, identity, st, userID, "osint:"+job.CompanySlug); rt != nil {
+		req.Synthesizer = routerProvider{r: rt, name: "router", costTier: "routed"}
+	}
+	res, err := osint.Research(ctx, sr, req)
+	if err != nil {
+		s.emitWarning("osint", ws.UserSlug, fmt.Sprintf("company research skipped for %s: %v", job.Company, err))
+		return domain.CompanyIntelBrief{}, false
+	}
+	if err := s.saveCachedBrief(ctx, st, userID, ws.StateDir, res.Brief); err != nil {
+		s.emitWarning("osint", ws.UserSlug, fmt.Sprintf("save company brief: %v", err))
+	}
+	return res.Brief, true
+}
+
+func (s *Service) captureAndClassifyFormForJob(
+	ctx context.Context,
+	ws workspace.Paths,
+	cfg config.Config,
+	st ports.Store,
+	userID int64,
+	compiled domain.CompiledKB,
+	job domain.NormalizedJob,
+	browserCap form.BrowserCapturer,
+	offlineLinks bool,
+	nowFn func() time.Time,
+) (form.CaptureResult, bool) {
+	cacheKey := formCacheKey(job.CanonicalID, job.ApplyURL)
+	cachePath := filepath.Join(ws.StateDir, "forms", cacheKey+".json")
+	now := nowFn().UTC()
+	if raw, rErr := os.ReadFile(cachePath); rErr == nil {
+		var cached form.CaptureResult
+		if json.Unmarshal(raw, &cached) == nil && len(cached.Schema.Fields) > 0 {
+			if cached.Schema.CapturedAt.IsZero() || now.Sub(cached.Schema.CapturedAt) < osint.TTLCanaryDefault {
+				s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &cached, false, "", "")
+				return cached, true
+			}
+		}
+	}
+	if offlineLinks && !isLoopbackURL(job.ApplyURL) {
+		return form.CaptureResult{}, false
+	}
+	capRes, err := form.CaptureForm(ctx, job.ApplyURL, form.CaptureOptions{
+		JobID:   job.CanonicalID,
+		Browser: browserCap,
+		Now:     nowFn,
+	})
+	if err != nil {
+		return form.CaptureResult{}, false
+	}
+	s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, "", "")
+	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err == nil {
+		if raw, mErr := json.MarshalIndent(capRes, "", "  "); mErr == nil {
+			if wErr := atomicWriteFile(cachePath, raw, 0o600); wErr != nil {
+				s.emitWarning("form", ws.UserSlug, fmt.Sprintf("persist form cache: %v", wErr))
+			}
+		}
+	}
+	return capRes, true
+}
+
+func (s *Service) queuePendingQuestionInline(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, jobID, question string) {
+	qID := "q-" + compute.HashBLAKE3Hex([]byte(jobID + "\n" + strings.ToLower(strings.TrimSpace(question))))[:10]
+	q := ports.PendingQuestion{
+		ID:          qID,
+		QuestionKey: qID,
+		Question:    question,
+		JobID:       jobID,
+		Status:      "pending",
+		PersistToKB: true,
+		CreatedAt:   time.Now().UTC(),
+	}
+	if st != nil && userID > 0 {
+		if err := st.UpsertPendingQuestion(ctx, userID, q); err != nil {
+			s.emitWarning("questions", ws.UserSlug, fmt.Sprintf("queue pending question: %v", err))
+			return
+		}
+		if err := s.mirrorPendingQuestionsJSON(ctx, st, userID, ws.StateDir); err != nil {
+			s.emitWarning("questions", ws.UserSlug, fmt.Sprintf("mirror pending questions: %v", err))
+		}
+		return
+	}
+	existing, err := readPendingQuestionsJSON(ws.StateDir, false)
+	if err != nil {
+		return
+	}
+	for _, e := range existing {
+		if e.ID == qID {
+			return
+		}
+	}
+	existing = append(existing, q)
+	if err := writePendingQuestionsJSON(ws.StateDir, existing); err != nil {
+		s.emitWarning("questions", ws.UserSlug, fmt.Sprintf("write pending_questions.json: %v", err))
+	}
+}
+
 // AuditDeliverable runs full deterministic QA, humanizer inspection, PDF
-// reading-order verification, and ATS scoring on an existing bundle slug.
+// reading-order verification, line-by-line data-kb-ref provenance mapping, and
+// ATS scoring on an existing bundle slug.
 func (s *Service) AuditDeliverable(ctx context.Context, userSlug, slug string, opts AuditOptions) (AuditResult, error) {
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
@@ -466,11 +812,26 @@ func (s *Service) AuditDeliverable(ctx context.Context, userSlug, slug string, o
 		job.RequiredSkills = handoff.RequiredSkills
 	}
 
+	packExt := loadLocalPackExtensions(ws)
 	hOpts := humanize.Options{
+		Disabled:          !cfg.Humanizer.Enabled,
 		SanitizeUnicode:   cfg.Humanizer.SanitizeInvisibleUnicode,
 		EnforceBurstiness: cfg.Humanizer.EnforceBurstiness,
 		BannedPhrases:     compiled.WritingRules.BannedPhrases,
+		NeverClaims:       compiled.NeverClaims,
 		VoiceProfile:      compiled.VoiceProfile,
+	}
+	for _, pat := range packExt.AITells {
+		p := strings.TrimSpace(pat)
+		if p == "" {
+			continue
+		}
+		hOpts.LearnedTells = append(hOpts.LearnedTells, ports.LearnedAITell{
+			ID:      "pack:" + slugToken(p),
+			Pattern: p,
+			Kind:    "phrase",
+			Active:  true,
+		})
 	}
 
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
@@ -486,7 +847,7 @@ func (s *Service) AuditDeliverable(ctx context.Context, userSlug, slug string, o
 			}
 			if hs, ok := st.(ports.HumanizerStore); ok {
 				if tells, tErr := hs.ListActiveLearnedAITells(ctx, user.ID); tErr == nil {
-					hOpts.LearnedTells = tells
+					hOpts.LearnedTells = append(hOpts.LearnedTells, tells...)
 				}
 			}
 		}
@@ -509,16 +870,17 @@ func (s *Service) AuditDeliverable(ctx context.Context, userSlug, slug string, o
 	})
 
 	return AuditResult{
-		UserSlug:  ws.UserSlug,
-		Slug:      slug,
-		BundleDir: bundleDir,
-		Passed:    qaRes.Passed,
-		ATSScore:  qaRes.ATSScore,
-		PDF:       qaRes.PDF,
-		Humanizer: qaRes.HumanizerReport,
-		Issues:    qaRes.Issues,
-		Links:     qaRes.Links,
-		MetricCnt: qaRes.MetricCount,
+		UserSlug:   ws.UserSlug,
+		Slug:       slug,
+		BundleDir:  bundleDir,
+		Passed:     qaRes.Passed,
+		ATSScore:   qaRes.ATSScore,
+		PDF:        qaRes.PDF,
+		Humanizer:  qaRes.HumanizerReport,
+		Issues:     qaRes.Issues,
+		Links:      qaRes.Links,
+		Provenance: qaRes.Provenance,
+		MetricCnt:  qaRes.MetricCount,
 	}, nil
 }
 
@@ -529,12 +891,32 @@ func (s *Service) RecordHumanizerEdit(ctx context.Context, userSlug, docKind, mo
 	if err != nil {
 		return nil, err
 	}
+	if !cfg.Humanizer.LearnFromEdits {
+		return nil, nil
+	}
+	var ignoreTerms []string
+	if compiled, cErr := s.loadOrCompileKB(ctx, ws); cErr == nil {
+		for _, sk := range compiled.Skills {
+			ignoreTerms = append(ignoreTerms, sk.CanonicalName)
+			ignoreTerms = append(ignoreTerms, sk.Aliases...)
+		}
+		for _, e := range compiled.Experiences {
+			ignoreTerms = append(ignoreTerms, e.Company)
+		}
+		for _, p := range compiled.Projects {
+			ignoreTerms = append(ignoreTerms, p.Name)
+		}
+		for _, pp := range compiled.ProudProjects {
+			ignoreTerms = append(ignoreTerms, pp.Title)
+		}
+	}
+
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
 		return nil, dbErr
 	}
 	if st == nil {
-		return humanize.DiffLearnedTells(beforeText, afterText), nil
+		return humanize.DiffLearnedTells(beforeText, afterText, ignoreTerms...), nil
 	}
 	if owned {
 		defer st.Close()
@@ -545,9 +927,9 @@ func (s *Service) RecordHumanizerEdit(ctx context.Context, userSlug, docKind, mo
 	}
 	hs, ok := st.(ports.HumanizerStore)
 	if !ok {
-		return humanize.DiffLearnedTells(beforeText, afterText), nil
+		return humanize.DiffLearnedTells(beforeText, afterText, ignoreTerms...), nil
 	}
-	cands, err := humanize.RecordEdit(ctx, hs, user.ID, docKind, model, beforeText, afterText)
+	cands, err := humanize.RecordEdit(ctx, hs, user.ID, docKind, model, beforeText, afterText, ignoreTerms...)
 	if err != nil {
 		return nil, fmt.Errorf("record humanizer edit: %w", err)
 	}

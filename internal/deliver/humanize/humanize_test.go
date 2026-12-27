@@ -5,7 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/pya-h/JobMate/internal/ai/provider"
+	"github.com/pya-h/JobMate/internal/ai/router"
 	"github.com/pya-h/JobMate/internal/deliver/humanize"
+	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/testkit"
 )
@@ -157,4 +160,100 @@ func FuzzHumanizeLayer1And2(f *testing.F) {
 		cleaned, _ := humanize.SanitizeLayer1(s)
 		_, _ = humanize.AnalyzeLayer2(cleaned, humanize.Options{EnforceBurstiness: true})
 	})
+}
+
+type staticRewriteProvider struct {
+	text string
+}
+
+func (s staticRewriteProvider) Name() string           { return "static-rw" }
+func (s staticRewriteProvider) IsLocal() bool          { return true }
+func (s staticRewriteProvider) TrainsOnFreeTier() bool { return false }
+func (s staticRewriteProvider) CostTier() string       { return "local_free" }
+func (s staticRewriteProvider) ListModels(context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{ID: "rw-1", Provider: "static-rw", IsFree: true}}, nil
+}
+func (s staticRewriteProvider) Generate(context.Context, provider.GenerateRequest) (provider.GenerateResponse, error) {
+	return provider.GenerateResponse{Text: s.text, Provider: "static-rw", Model: "rw-1"}, nil
+}
+func (s staticRewriteProvider) HealthCheck(context.Context) provider.HealthStatus {
+	return provider.HealthStatus{Provider: "static-rw", OK: true, Local: true}
+}
+
+func TestPlane14DisabledBypassAndLayer3Guardrails(t *testing.T) {
+	// Plane-14 tag character removal and U+E0020 label.
+	raw := "Hello\U000E0020world"
+	cleaned, findings := humanize.SanitizeLayer1(raw)
+	if strings.ContainsRune(cleaned, '\U000E0020') {
+		t.Fatalf("expected Plane-14 tag removed, got %q", cleaned)
+	}
+	foundLabel := false
+	for _, f := range findings {
+		if strings.Contains(f.Snippet, "U+E0020") || strings.Contains(f.Message, "U+E0020") {
+			foundLabel = true
+		}
+	}
+	if !foundLabel {
+		t.Fatalf("expected U+E0020 label in findings, got %+v", findings)
+	}
+
+	// Disabled bypass leaves text untouched.
+	bypassInput := "I am excited to leverage\u200B robust APIs — fast."
+	rep := humanize.Run(context.Background(), bypassInput, humanize.Options{Disabled: true, SanitizeUnicode: true})
+	if rep.CleanedText != bypassInput || rep.Fixes != 0 || len(rep.Findings) != 0 {
+		t.Fatalf("expected Disabled=true no-op, got %+v", rep)
+	}
+
+	// Layer-3 rejects AI rewrite that alters metrics (42% -> 90%).
+	line := "I used leverage to cut p99 latency by 42%."
+	badMetricRt := router.New(router.Options{Mode: domain.AIModeAuto}, staticRewriteProvider{text: "I cut p99 latency by 90%."})
+	resMetric := humanize.Run(context.Background(), line, humanize.Options{Router: badMetricRt})
+	if !strings.Contains(resMetric.CleanedText, "42%") || strings.Contains(resMetric.CleanedText, "90%") {
+		t.Fatalf("Layer-3 must reject altered metrics, got %q", resMetric.CleanedText)
+	}
+
+	// Layer-3 rejects AI rewrite that introduces a hard never_claim.
+	badClaimRt := router.New(router.Options{Mode: domain.AIModeAuto}, staticRewriteProvider{text: "I cut p99 latency by 42% on Kubernetes."})
+	resClaim := humanize.Run(context.Background(), line, humanize.Options{
+		Router:      badClaimRt,
+		NeverClaims: []domain.NeverClaim{{PatternOrConcept: "Kubernetes", Severity: "hard"}},
+	})
+	if strings.Contains(resClaim.CleanedText, "Kubernetes") {
+		t.Fatalf("Layer-3 must reject hard never_claim, got %q", resClaim.CleanedText)
+	}
+}
+
+func TestLayer4ProtectsTechnicalSkillsAndPromotesRepeatedTells(t *testing.T) {
+	ctx := context.Background()
+	st := &fakeHumanizerStore{}
+
+	cands1, err := humanize.RecordEdit(ctx, st, 1, "cover_letter", "demo", "I tuned postgresql databases thoughtfully.", "I tuned databases.")
+	if err != nil {
+		t.Fatalf("RecordEdit 1: %v", err)
+	}
+	for _, c := range cands1 {
+		if strings.EqualFold(c.Pattern, "postgresql") {
+			t.Fatalf("technical skill postgresql must be ignored, got %+v", cands1)
+		}
+	}
+	active1, _ := st.ListActiveLearnedAITells(ctx, 1)
+	for _, a := range active1 {
+		if strings.EqualFold(a.Pattern, "thoughtfully") {
+			t.Fatalf("non-immediate word thoughtfully should not activate on first edit, got %+v", active1)
+		}
+	}
+
+	// Second edit removes the same non-immediate phrase -> fake store simulates SQL hit_count >= 2 promotion if we check hit count.
+	if _, err := humanize.RecordEdit(ctx, st, 1, "cover_letter", "demo", "He worked thoughtfully on APIs.", "He worked on APIs."); err != nil {
+		t.Fatalf("RecordEdit 2: %v", err)
+	}
+	var seenThoughtfully int
+	for _, tell := range st.tells {
+		if tell.Pattern == "thoughtfully" {
+			seenThoughtfully = tell.HitCount
+		}
+	}
+	if seenThoughtfully != 2 {
+		t.Fatalf("expected thoughtfully hit_count=2 after two edits, got %d", seenThoughtfully)
+	}
 }

@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/domain"
@@ -37,6 +38,7 @@ type OpenAICompatConfig struct {
 	APIKey           string
 	AccountID        string
 	Local            bool
+	AutoFree         bool
 	TrainsOnFreeTier bool
 	CostTier         string
 	Dialect          Dialect
@@ -48,8 +50,11 @@ type OpenAICompatConfig struct {
 }
 
 type OpenAICompat struct {
-	cfg OpenAICompatConfig
-	sem chan struct{}
+	cfg          OpenAICompatConfig
+	sem          chan struct{}
+	mu           sync.Mutex
+	cachedModels []ModelInfo
+	modelsLoaded bool
 }
 
 func NewOpenAICompat(cfg OpenAICompatConfig) *OpenAICompat {
@@ -147,7 +152,51 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 			models = append(models, ModelInfo{ID: extra, Provider: p.cfg.Name, IsFree: p.cfg.Local})
 		}
 	}
+	p.mu.Lock()
+	p.cachedModels = append([]ModelInfo(nil), models...)
+	p.modelsLoaded = true
+	p.mu.Unlock()
 	return models, nil
+}
+
+func (p *OpenAICompat) resolveDefaultModel(ctx context.Context) string {
+	if p.cfg.DefaultModel != "" {
+		return p.cfg.DefaultModel
+	}
+	if len(p.cfg.ExtraModels) > 0 && p.cfg.ExtraModels[0] != "" {
+		return p.cfg.ExtraModels[0]
+	}
+	p.mu.Lock()
+	loaded := p.modelsLoaded
+	models := append([]ModelInfo(nil), p.cachedModels...)
+	p.mu.Unlock()
+
+	if !loaded {
+		discovered, err := p.ListModels(ctx)
+		if err == nil {
+			models = discovered
+		} else {
+			p.mu.Lock()
+			p.modelsLoaded = true
+			p.mu.Unlock()
+		}
+	}
+	if len(models) == 0 {
+		return ""
+	}
+	if p.cfg.AutoFree || p.cfg.Local {
+		for _, m := range models {
+			if m.IsFree && m.ID != "" {
+				return m.ID
+			}
+		}
+	}
+	for _, m := range models {
+		if m.ID != "" {
+			return m.ID
+		}
+	}
+	return ""
 }
 
 func parseModelsBody(provName string, dialect Dialect, body []byte) []ModelInfo {
@@ -218,10 +267,7 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 
 	model := req.Model
 	if model == "" {
-		model = p.cfg.DefaultModel
-	}
-	if model == "" && len(p.cfg.ExtraModels) > 0 {
-		model = p.cfg.ExtraModels[0]
+		model = p.resolveDefaultModel(ctx)
 	}
 
 	messages := make([]map[string]string, 0, 2)

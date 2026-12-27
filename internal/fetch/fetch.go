@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	stdhtml "html"
@@ -137,6 +138,35 @@ func ExtractJobFromHTMLWithURL(data []byte, pageURL string) (domain.NormalizedJo
 	return domain.NormalizedJob{}, false, nil
 }
 
+// ExtractJobsFromHTMLWithURL extracts all job postings found in HTML
+// (JSON-LD, __NEXT_DATA__, or trafilatura fallback) while resolving relative URLs.
+func ExtractJobsFromHTMLWithURL(data []byte, pageURL string) ([]domain.NormalizedJob, error) {
+	raws, err := extractJobFromHTMLRaw(data)
+	if err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC()
+	out := make([]domain.NormalizedJob, 0, len(raws))
+	for _, raw := range raws {
+		if job, ok := normalizeJob(raw, ATSProbe{}, pageURL, now); ok {
+			out = append(out, job)
+		}
+	}
+	return out, nil
+}
+
+// DetectAssessmentSignals scans job descriptions for known coding-test and
+// interview-assessment keywords.
+func DetectAssessmentSignals(desc string) []string {
+	return detectAssessmentSignals(desc)
+}
+
+// SplitDescriptionSections splits plain-text job descriptions into must-have,
+// nice-to-have, about, and benefits buckets.
+func SplitDescriptionSections(desc string) domain.DescriptionSections {
+	return splitDescriptionSections(desc)
+}
+
 // ExtractJobFromJSON decodes ATS API JSON objects, arrays, or wrapper payloads
 // into the first valid NormalizedJob.
 func ExtractJobFromJSON(data []byte, probe ATSProbe, pageURL string) (domain.NormalizedJob, bool, error) {
@@ -168,8 +198,17 @@ func (f *Fetcher) FetchJob(ctx context.Context, target string) (domain.Normalize
 
 	now := f.now().UTC()
 	if probe, ok := ResolveATSProbe(cleanTarget); ok && probe.APIURL != "" {
-		if body, fetchErr := f.doGET(ctx, probe.APIURL, "application/json, text/plain, */*"); fetchErr == nil {
-			if raws, parseErr := extractJobsFromJSON(body, probe); parseErr == nil {
+		if body, fetchErr := f.doGET(ctx, probe.APIURL, "application/json, application/xml, text/xml;q=0.9, */*;q=0.5"); fetchErr == nil {
+			trimmedAPI := bytes.TrimSpace(body)
+			if len(trimmedAPI) > 0 && trimmedAPI[0] == '<' && probe.ATSType == "personio" {
+				if raws, parseErr := extractPersonioXML(trimmedAPI, probe); parseErr == nil {
+					for _, raw := range raws {
+						if job, normOK := normalizeJob(raw, probe, cleanTarget, now); normOK {
+							return job, true, nil
+						}
+					}
+				}
+			} else if raws, parseErr := extractJobsFromJSON(body, probe); parseErr == nil {
 				for _, raw := range raws {
 					if job, normOK := normalizeJob(raw, probe, cleanTarget, now); normOK {
 						return job, true, nil
@@ -245,19 +284,19 @@ func (f *Fetcher) doGET(ctx context.Context, target, accept string) ([]byte, err
 		return nil, domain.NewError(domain.ErrKindValidationFailed, "fetch.doGET", "response exceeds max size", domain.ErrValidationFailed)
 	}
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
-		return nil, classifyHTTPStatus(resp.StatusCode, resp.Header, target, body)
+		return nil, classifyHTTPStatus(resp.StatusCode, resp.Header, target, body, f.now())
 	}
 	return body, nil
 }
 
-func classifyHTTPStatus(code int, hdr http.Header, target string, body []byte) error {
+func classifyHTTPStatus(code int, hdr http.Header, target string, body []byte, now time.Time) error {
 	msg := fmt.Sprintf("fetch %s: status %d", target, code)
 	switch code {
 	case http.StatusNotFound, http.StatusGone:
 		return domain.NewError(domain.ErrKindNotFound, "fetch.doGET", msg, domain.ErrNotFound)
 	case http.StatusTooManyRequests:
 		derr := domain.NewError(domain.ErrKindRateLimited, "fetch.doGET", msg, domain.ErrRateLimited)
-		if ra := parseRetryAfter(hdr.Get("Retry-After")); ra > 0 {
+		if ra := parseRetryAfter(hdr.Get("Retry-After"), now); ra > 0 {
 			derr = derr.WithRetryAfter(ra)
 		}
 		return derr
@@ -276,13 +315,18 @@ func classifyHTTPStatus(code int, hdr http.Header, target string, body []byte) e
 	}
 }
 
-func parseRetryAfter(raw string) time.Duration {
+func parseRetryAfter(raw string, now time.Time) time.Duration {
 	s := strings.TrimSpace(raw)
 	if s == "" {
 		return 0
 	}
 	if secs, err := strconv.Atoi(s); err == nil && secs > 0 {
 		return time.Duration(secs) * time.Second
+	}
+	if ts, err := http.ParseTime(s); err == nil {
+		if d := ts.Sub(now); d > 0 {
+			return d
+		}
 	}
 	return 0
 }
@@ -316,43 +360,31 @@ func extractJobsFromJSON(data []byte, probe ATSProbe) ([]rawJob, error) {
 
 	switch v := root.(type) {
 	case []any:
-		out := make([]rawJob, 0, len(v))
-		for _, item := range v {
-			if m, ok := item.(map[string]any); ok {
-				if raw, rok := rawJobFromAnyMap(m, probe); rok {
-					out = append(out, raw)
-				}
+		return filterRawJobsSlice(v, "", probe), nil
+	case map[string]any:
+		// Multi-job board wrappers (Ashby "jobs", BambooHR "result", Pinpoint "data",
+		// Recruitee "offers", SmartRecruiters "content").
+		for _, key := range []string{"jobs", "result", "data", "offers", "content"} {
+			if jobsSlice, ok := v[key].([]any); ok {
+				orgName := asString(v["organizationName"])
+				return filterRawJobsSlice(jobsSlice, orgName, probe), nil
 			}
 		}
-		return out, nil
-	case map[string]any:
-		// Ashby board endpoint wraps postings under "jobs": [...] and may carry organization info.
-		if jobsSlice, ok := v["jobs"].([]any); ok {
-			orgName := asString(v["organizationName"])
-			var matched []rawJob
-			var fallback []rawJob
-			for _, item := range jobsSlice {
-				m, mok := item.(map[string]any)
-				if !mok {
-					continue
-				}
-				raw, rok := rawJobFromAnyMap(m, probe)
-				if !rok {
-					continue
-				}
-				if raw.Company == "" {
-					raw.Company = orgName
-				}
-				if probe.ExternalID != "" && matchesExternalID(m, raw, probe.ExternalID) {
-					matched = append(matched, raw)
-				} else {
-					fallback = append(fallback, raw)
-				}
+		// Workday CXS single-job payload {"jobPostingInfo": {...}}.
+		if wp, ok := v["jobPostingInfo"].(map[string]any); ok {
+			raw := rawJob{
+				ATSType:     firstNonEmpty(probe.ATSType, "workday"),
+				ID:          firstNonEmpty(asIDString(wp["jobReqId"]), probe.ExternalID),
+				Title:       asString(wp["title"]),
+				Company:     asString(wp["companyName"]),
+				ApplyURL:    firstNonEmpty(asString(wp["externalUrl"]), probe.PostingURL),
+				Description: htmlToCleanText(asString(wp["jobDescription"])),
+				Location:    asString(wp["location"]),
+				PostedAt:    asDateString(wp["startDate"]),
 			}
-			if len(matched) > 0 {
-				return matched, nil
+			if strings.TrimSpace(raw.Title) != "" {
+				return []rawJob{raw}, nil
 			}
-			return fallback, nil
 		}
 		// Recruitee single-offer wrapper {"offer": {...}}.
 		if offer, ok := v["offer"].(map[string]any); ok {
@@ -367,6 +399,81 @@ func extractJobsFromJSON(data []byte, probe ATSProbe) ([]rawJob, error) {
 	default:
 		return nil, nil
 	}
+}
+
+func filterRawJobsSlice(items []any, defaultOrg string, probe ATSProbe) []rawJob {
+	var matched []rawJob
+	var all []rawJob
+	for _, item := range items {
+		m, mok := item.(map[string]any)
+		if !mok {
+			continue
+		}
+		raw, rok := rawJobFromAnyMap(m, probe)
+		if !rok {
+			continue
+		}
+		if raw.Company == "" {
+			raw.Company = defaultOrg
+		}
+		if probe.ExternalID != "" {
+			if matchesExternalID(m, raw, probe.ExternalID) {
+				matched = append(matched, raw)
+			}
+			continue
+		}
+		all = append(all, raw)
+	}
+	// Never return an unrelated posting from a multi-job board when an explicit ExternalID misses.
+	if probe.ExternalID != "" {
+		return matched
+	}
+	return all
+}
+
+func extractPersonioXML(data []byte, probe ATSProbe) ([]rawJob, error) {
+	var doc struct {
+		Positions []struct {
+			ID              string `xml:"id"`
+			Name            string `xml:"name"`
+			Subcompany      string `xml:"subcompany"`
+			Office          string `xml:"office"`
+			CreatedAt       string `xml:"createdAt"`
+			JobDescriptions struct {
+				Items []struct {
+					Name  string `xml:"name"`
+					Value string `xml:"value"`
+				} `xml:"jobDescription"`
+			} `xml:"jobDescriptions"`
+		} `xml:"position"`
+	}
+	if err := xml.Unmarshal(data, &doc); err != nil {
+		return nil, fmt.Errorf("decode personio xml: %w", err)
+	}
+	var out []rawJob
+	for _, p := range doc.Positions {
+		if probe.ExternalID != "" && !strings.EqualFold(strings.TrimSpace(p.ID), strings.TrimSpace(probe.ExternalID)) {
+			continue
+		}
+		var sb strings.Builder
+		for _, jd := range p.JobDescriptions.Items {
+			sb.WriteString(jd.Name)
+			sb.WriteByte('\n')
+			sb.WriteString(htmlToCleanText(jd.Value))
+			sb.WriteString("\n\n")
+		}
+		out = append(out, rawJob{
+			ID:          p.ID,
+			Title:       p.Name,
+			Company:     p.Subcompany,
+			ApplyURL:    probe.PostingURL,
+			Description: strings.TrimSpace(sb.String()),
+			Location:    p.Office,
+			ATSType:     "personio",
+			PostedAt:    p.CreatedAt,
+		})
+	}
+	return out, nil
 }
 
 func matchesExternalID(m map[string]any, raw rawJob, want string) bool {
@@ -391,8 +498,8 @@ func rawJobFromAnyMap(m map[string]any, probe ATSProbe) (rawJob, bool) {
 		extractIdentifier(m["identifier"]),
 	)
 
-	// Lever uses "text" as the job title; standard ATS/Schema.org payloads use "title" or "name".
-	raw.Title = firstNonEmpty(asString(m["title"]), asString(m["name"]))
+	// Lever uses "text" as the job title; standard ATS/Schema.org payloads use "title", "name", or BambooHR "jobOpeningName".
+	raw.Title = firstNonEmpty(asString(m["title"]), asString(m["name"]), asString(m["jobOpeningName"]))
 	if raw.Title == "" && (probe.ATSType == "lever" || hasLeverShape(m)) {
 		raw.Title = asString(m["text"])
 	}
@@ -731,6 +838,9 @@ func extractJobFromHTMLRaw(data []byte) ([]rawJob, error) {
 						collectJobPostings(root, &found)
 						for _, block := range found {
 							if raw, ok := rawJobFromAnyMap(block, ATSProbe{}); ok {
+								if raw.ATSType == "" {
+									raw.ATSType = "jsonld"
+								}
 								raws = append(raws, raw)
 							}
 						}
@@ -769,6 +879,9 @@ func extractJobFromHTMLRaw(data []byte) ([]rawJob, error) {
 		collectJobPostings(root, &found)
 		for _, block := range found {
 			if raw, ok := rawJobFromAnyMap(block, ATSProbe{}); ok {
+				if raw.ATSType == "" {
+					raw.ATSType = "next_data"
+				}
 				raws = append(raws, raw)
 			}
 		}

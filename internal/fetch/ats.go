@@ -22,15 +22,45 @@ var atsDomains = []string{
 	"smartrecruiters.com",
 	"workable.com",
 	"recruitee.com",
+	"personio.de",
+	"personio.com",
 	"myworkdayjobs.com",
 	"bamboohr.com",
 	"breezy.hr",
 	"pinpointhq.com",
 }
 
+var aggregatorBoardDomains = []string{
+	"remotive.com",
+	"remoteok.com",
+	"himalayas.app",
+	"jobicy.com",
+	"arbeitnow.com",
+	"weworkremotely.com",
+	"news.ycombinator.com",
+	"linkedin.com",
+	"indeed.com",
+	"glassdoor.com",
+}
+
 func isATSHost(host string) bool {
 	h := strings.ToLower(strings.TrimSpace(host))
 	for _, d := range atsDomains {
+		if h == d || strings.HasSuffix(h, "."+d) {
+			return true
+		}
+	}
+	return false
+}
+
+// IsKnownATSOrBoardHost reports whether host belongs to a shared ATS vendor or
+// job aggregator rather than an employer's primary corporate domain.
+func IsKnownATSOrBoardHost(host string) bool {
+	h := strings.ToLower(strings.TrimPrefix(strings.TrimSpace(host), "www."))
+	if isATSHost(h) {
+		return true
+	}
+	for _, d := range aggregatorBoardDomains {
 		if h == d || strings.HasSuffix(h, "."+d) {
 			return true
 		}
@@ -205,6 +235,87 @@ func ResolveATSProbe(rawURL string) (ATSProbe, bool) {
 					APIURL:      cleanURL,
 					PostingURL:  cleanURL,
 				}, true
+			}
+		}
+
+	case strings.HasSuffix(host, ".jobs.personio.de") || strings.HasSuffix(host, ".jobs.personio.com"):
+		idx := strings.Index(host, ".jobs.personio.")
+		if idx > 0 {
+			company := host[:idx]
+			if !strings.Contains(company, ".") && len(segs) >= 2 && segs[0] == "job" && segs[1] != "" {
+				return ATSProbe{
+					ATSType:     "personio",
+					CompanySlug: slugify(company),
+					ExternalID:  segs[1],
+					APIURL:      "https://" + host + "/xml",
+					PostingURL:  cleanURL,
+				}, true
+			}
+		}
+
+	case strings.HasSuffix(host, ".bamboohr.com"):
+		company := strings.TrimSuffix(host, ".bamboohr.com")
+		if company != "" && !strings.Contains(company, ".") && len(segs) >= 2 && segs[0] == "careers" && segs[1] != "" && segs[1] != "list" {
+			return ATSProbe{
+				ATSType:     "bamboohr",
+				CompanySlug: slugify(company),
+				ExternalID:  segs[1],
+				APIURL:      "https://" + host + "/careers/list",
+				PostingURL:  cleanURL,
+			}, true
+		}
+
+	case strings.HasSuffix(host, ".breezy.hr"):
+		company := strings.TrimSuffix(host, ".breezy.hr")
+		if company != "" && !strings.Contains(company, ".") && len(segs) >= 2 && segs[0] == "p" && segs[1] != "" {
+			return ATSProbe{
+				ATSType:     "breezy",
+				CompanySlug: slugify(company),
+				ExternalID:  segs[1],
+				APIURL:      "https://" + host + "/json",
+				PostingURL:  cleanURL,
+			}, true
+		}
+
+	case strings.HasSuffix(host, ".pinpointhq.com"):
+		company := strings.TrimSuffix(host, ".pinpointhq.com")
+		if company != "" && !strings.Contains(company, ".") {
+			pSegs := segs
+			if len(pSegs) >= 3 && (len(pSegs[0]) == 2 || (len(pSegs[0]) == 5 && pSegs[0][2] == '-')) {
+				pSegs = pSegs[1:]
+			}
+			if len(pSegs) >= 2 && pSegs[0] == "postings" && pSegs[1] != "" {
+				return ATSProbe{
+					ATSType:     "pinpoint",
+					CompanySlug: slugify(company),
+					ExternalID:  pSegs[1],
+					APIURL:      "https://" + host + "/postings.json",
+					PostingURL:  cleanURL,
+				}, true
+			}
+		}
+
+	case strings.HasSuffix(host, ".myworkdayjobs.com"):
+		parts := strings.Split(host, ".")
+		if len(parts) >= 4 && strings.HasPrefix(parts[1], "wd") && len(segs) >= 3 {
+			tenant := parts[0]
+			startIdx := 0
+			if len(segs[0]) == 5 && segs[0][2] == '-' {
+				startIdx = 1
+			}
+			if startIdx+2 < len(segs) && segs[startIdx+1] == "job" {
+				site := segs[startIdx]
+				tail := strings.Join(segs[startIdx+2:], "/")
+				if tail != "" {
+					extID := segs[len(segs)-1]
+					return ATSProbe{
+						ATSType:     "workday",
+						CompanySlug: slugify(tenant),
+						ExternalID:  extID,
+						APIURL:      "https://" + host + "/wday/cxs/" + url.PathEscape(tenant) + "/" + url.PathEscape(site) + "/job/" + tail,
+						PostingURL:  cleanURL,
+					}, true
+				}
 			}
 		}
 	}

@@ -6,8 +6,11 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/pya-h/JobMate/internal/ai/council"
+	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/workspace"
@@ -69,5 +72,72 @@ func TestInspectFormCachesCaptureAndReusesIt(t *testing.T) {
 	}
 	if second.Capture.Schema.CaptureLayer != domain.CaptureLayerHTTPHTTP {
 		t.Fatalf("expected cached http_html layer, got %s", second.Capture.Schema.CaptureLayer)
+	}
+}
+
+type capturingCloudProv struct {
+	name    string
+	reply   string
+	sawName bool
+	sawMail bool
+}
+
+func (c *capturingCloudProv) Name() string           { return c.name }
+func (c *capturingCloudProv) IsLocal() bool          { return false }
+func (c *capturingCloudProv) TrainsOnFreeTier() bool { return false }
+func (c *capturingCloudProv) CostTier() string       { return "cloud_free" }
+func (c *capturingCloudProv) ListModels(context.Context) ([]provider.ModelInfo, error) {
+	return []provider.ModelInfo{{ID: c.name + "-free", Provider: c.name, IsFree: true}}, nil
+}
+func (c *capturingCloudProv) Generate(_ context.Context, req provider.GenerateRequest) (provider.GenerateResponse, error) {
+	if strings.Contains(req.Prompt, "Jordan Test") || strings.Contains(req.System, "Jordan Test") {
+		c.sawName = true
+	}
+	if strings.Contains(req.Prompt, "jordan@example.test") || strings.Contains(req.System, "jordan@example.test") {
+		c.sawMail = true
+	}
+	return provider.GenerateResponse{Text: c.reply, Provider: c.name, Model: c.name + "-free"}, nil
+}
+func (c *capturingCloudProv) HealthCheck(context.Context) provider.HealthStatus {
+	return provider.HealthStatus{Provider: c.name, OK: true}
+}
+
+func TestCouncilWrappersRedactPII(t *testing.T) {
+	cfg := config.Default()
+	cfg.Privacy.RedactPIIForCloud = true
+	id := domain.Identity{FullName: "Jordan Test", Email: "jordan@example.test"}
+	svc := NewService(Options{WorkspacesRoot: t.TempDir(), Getenv: func(string) string { return "" }})
+
+	p1 := &capturingCloudProv{name: "cloud-a", reply: "ELIGIBLE: yes"}
+	p2 := &capturingCloudProv{name: "cloud-b", reply: "ELIGIBLE: no"}
+	judge := &capturingCloudProv{name: "cloud-judge", reply: "FINAL: yes"}
+
+	res, err := council.Run(context.Background(), council.Spec{
+		Proposers: []provider.Provider{
+			svc.wrapProviderWithRouter("tester", cfg, id, nil, 0, "council:test", p1),
+			svc.wrapProviderWithRouter("tester", cfg, id, nil, 0, "council:test", p2),
+		},
+		Judge: svc.wrapProviderWithRouter("tester", cfg, id, nil, 0, "council:test", judge),
+		Parse: func(raw string) (string, []string) {
+			if strings.Contains(raw, "yes") {
+				return "yes", []string{"a"}
+			}
+			return "no", []string{"b"}
+		},
+	}, provider.GenerateRequest{
+		Tier:   domain.TierDeep,
+		System: "Check eligibility for Jordan Test",
+		Prompt: "Contact jordan@example.test for follow-up.",
+	})
+	if err != nil {
+		t.Fatalf("council.Run: %v", err)
+	}
+	if res.JudgeSkipped {
+		t.Fatalf("expected judge invocation on disagreeing proposals, got %+v", res)
+	}
+	for _, cp := range []*capturingCloudProv{p1, p2, judge} {
+		if cp.sawName || cp.sawMail {
+			t.Fatalf("cloud provider %s received unredacted PII (name=%v email=%v)", cp.name, cp.sawName, cp.sawMail)
+		}
 	}
 }

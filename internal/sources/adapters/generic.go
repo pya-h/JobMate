@@ -3,7 +3,6 @@ package adapters
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"strings"
 	"time"
 
@@ -121,64 +120,19 @@ func extractGenericHTML(src registry.Source, body []byte, now time.Time) ([]doma
 }
 
 func extractMultiJSONLDJobs(src registry.Source, body []byte, now time.Time) []domain.NormalizedJob {
-	doc, err := html.Parse(bytes.NewReader(body))
-	if err != nil {
+	jobs, err := fetch.ExtractJobsFromHTMLWithURL(body, src.EndpointURL)
+	if err != nil || len(jobs) == 0 {
 		return nil
 	}
-	var out []domain.NormalizedJob
-	var walk func(*html.Node)
-	walk = func(n *html.Node) {
-		if n.Type == html.ElementNode && n.Data == "script" && strings.EqualFold(attrValue(n, "type"), "application/ld+json") {
-			raw := strings.TrimSpace(textContent(n))
-			if raw != "" {
-				var v any
-				if json.Unmarshal([]byte(raw), &v) == nil {
-					var nodes []map[string]any
-					collectLDJobPostings(v, &nodes)
-					for _, m := range nodes {
-						title := asStr(m["title"])
-						applyURL := firstNonEmpty(asStr(m["url"]), src.EndpointURL)
-						var comp string
-						if org, ok := m["hiringOrganization"].(map[string]any); ok {
-							comp = asStr(org["name"])
-						}
-						desc := asStr(m["description"])
-						if job, ok := buildNormalizedJob(src, "jsonld", asStr(m["identifier"]), title, comp, resolveAbsURL(src.EndpointURL, applyURL), "", desc, parseDateValue(asStr(m["datePosted"])), nil, nil, now); ok {
-							out = append(out, job)
-						}
-					}
-				}
-			}
+	out := make([]domain.NormalizedJob, 0, len(jobs))
+	for _, j := range jobs {
+		if j.ATSType != "jsonld" && j.ATSType != "next_data" {
+			continue
 		}
-		for c := n.FirstChild; c != nil; c = c.NextSibling {
-			walk(c)
-		}
+		j.SourceRefs = []domain.SourceRef{{SourceID: src.ID, URL: j.ApplyURL, SeenAt: now.UTC()}}
+		out = append(out, j)
 	}
-	walk(doc)
 	return out
-}
-
-func collectLDJobPostings(v any, out *[]map[string]any) {
-	switch x := v.(type) {
-	case []any:
-		for _, el := range x {
-			collectLDJobPostings(el, out)
-		}
-	case map[string]any:
-		if t := asStr(x["@type"]); strings.EqualFold(t, "JobPosting") {
-			*out = append(*out, x)
-			return
-		}
-		if g, ok := x["@graph"]; ok {
-			collectLDJobPostings(g, out)
-		}
-		if items, ok := x["itemListElement"]; ok {
-			collectLDJobPostings(items, out)
-		}
-		if item, ok := x["item"]; ok {
-			collectLDJobPostings(item, out)
-		}
-	}
 }
 
 func extractWithSelectors(src registry.Source, body []byte, sel registry.SelectorCache, now time.Time) ([]domain.NormalizedJob, float64) {

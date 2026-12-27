@@ -158,3 +158,74 @@ func TestProcessJobURLAndAuditEndToEnd(t *testing.T) {
 		t.Fatal("expected mutated bundle to fail audit")
 	}
 }
+
+func TestProcessJobURLSnowballsATSCapturesFormAndReturnsProvenance(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/job":
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = w.Write([]byte(`<html><head><script type="application/ld+json">{
+				"@type":"JobPosting",
+				"title":"Backend Go Engineer",
+				"hiringOrganization":{"name":"Snowball Inc"},
+				"description":"Build Go APIs. Also check https://boards.greenhouse.io/snowball/jobs/12345"
+			}</script></head><body><form><label for="why">Why do you want to join?</label><textarea id="why" name="why" required></textarea><label for="email">Email</label><input id="email" name="email" type="email" required></form></body></html>`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	root := t.TempDir()
+	svc := app.NewService(app.Options{
+		WorkspacesRoot: root,
+		Seams:          app.ComputeSeams{KBChunkParser: compute.NewKBChunkParser()},
+		Getenv:         func(string) string { return "" },
+	})
+	if _, err := svc.InitWorkspace(context.Background(), "snow"); err != nil {
+		t.Fatalf("InitWorkspace: %v", err)
+	}
+	kbDir := filepath.Join(root, "snow", "kb")
+	profile := `## Identity
+- Full name: Alex Doe
+- Email: alex@example.test
+
+## Skills
+- Go | Languages | production | 4
+
+## Experience
+### Senior Backend Engineer @ Beta Labs (2024-01 - Present)
+- Built Go APIs serving 10k rps.
+
+## Answer bank
+### Why do you want to join?
+I build dependable Go backends.
+`
+	if err := os.WriteFile(filepath.Join(kbDir, "profile.md"), []byte(profile), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := svc.ProcessJobURL(context.Background(), "snow", srv.URL+"/job", app.JobOptions{
+		OfflineLinks:      true,
+		DeterministicOnly: true,
+		Fetcher:           fetch.NewFetcher(fetch.Options{Now: func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) }}),
+		Now:               func() time.Time { return time.Date(2026, 12, 27, 0, 0, 0, 0, time.UTC) },
+	})
+	if err != nil {
+		t.Fatalf("ProcessJobURL: %v", err)
+	}
+	if res.SnowballAdded == 0 {
+		t.Fatalf("expected ATS board snowballed from JD, got %+v", res)
+	}
+	if res.FormFieldsCount < 2 {
+		t.Fatalf("expected captured form fields >= 2, got %d", res.FormFieldsCount)
+	}
+
+	aud, err := svc.AuditDeliverable(context.Background(), "snow", res.Slug, app.AuditOptions{OfflineLinks: true})
+	if err != nil {
+		t.Fatalf("AuditDeliverable: %v", err)
+	}
+	if len(aud.Provenance) == 0 {
+		t.Fatalf("expected AuditDeliverable to include line-level provenance, got %+v", aud)
+	}
+}

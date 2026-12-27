@@ -63,8 +63,8 @@ func (s *PostgresStore) SummarizeAICallsSince(ctx context.Context, userID int64,
 	err := s.pool.QueryRow(ctx, `
 		SELECT
 			COUNT(*)::int,
-			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') THEN 0 ELSE (tokens_in + tokens_out) END), 0)::bigint,
-			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') THEN (tokens_in + tokens_out) ELSE 0 END), 0)::bigint
+			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') OR lower(provider) LIKE 'llama%' OR lower(provider) LIKE 'lmstudio%' OR lower(provider) LIKE 'vllm%' OR lower(provider) LIKE 'local%' THEN 0 ELSE (tokens_in + tokens_out) END), 0)::bigint,
+			COALESCE(SUM(CASE WHEN lower(provider) IN ('strata', 'ollama') OR lower(provider) LIKE 'llama%' OR lower(provider) LIKE 'lmstudio%' OR lower(provider) LIKE 'vllm%' OR lower(provider) LIKE 'local%' THEN (tokens_in + tokens_out) ELSE 0 END), 0)::bigint
 		FROM ai_calls
 		WHERE user_id = $1 AND created_at >= $2
 	`, userID, since).Scan(&sum.Calls, &sum.CloudTokens, &sum.LocalTokens)

@@ -122,6 +122,7 @@ type SelectionPlan struct {
 type Input struct {
 	KB                  domain.CompiledKB
 	Job                 domain.NormalizedJob
+	Brief               *domain.CompanyIntelBrief
 	Form                *domain.CapturedFormSchema
 	Config              config.Config
 	Router              *router.Router
@@ -181,7 +182,7 @@ func buildDeterministic(in Input) SelectionPlan {
 	includeCL, clReason := shouldIncludeCoverLetter(in.Config.Automation.CoverLetterPolicy, in.Form)
 	var cl *CoverLetterPlan
 	if includeCL {
-		clVal := buildCoverLetterPlan(in.KB, in.Job, expPlans, projects, gapBridges, topLabels)
+		clVal := buildCoverLetterPlan(in.KB, in.Job, in.Brief, expPlans, projects, gapBridges, topLabels)
 		cl = &clVal
 	}
 
@@ -695,7 +696,7 @@ func buildSummaryLines(kb domain.CompiledKB, job domain.NormalizedJob, topSkills
 	return lines
 }
 
-func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, exps []ExperiencePlan, projects []ProjectSelection, gaps []GapBridge, topSkills []string) CoverLetterPlan {
+func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, brief *domain.CompanyIntelBrief, exps []ExperiencePlan, projects []ProjectSelection, gaps []GapBridge, topSkills []string) CoverLetterPlan {
 	company := strings.TrimSpace(job.Company)
 	if company == "" {
 		company = "your team"
@@ -727,6 +728,28 @@ func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, exps [
 	if job.WorkMode == "remote" {
 		companyPara = fmt.Sprintf("%s operates with remote execution on the %s team, which fits how I work day to day. I prefer written RFCs, focused code reviews, and direct ownership from design through production monitoring.", company, role)
 	}
+	if brief != nil {
+		var details []string
+		if s := strings.TrimSpace(brief.ProductSummary); s != "" {
+			details = append(details, strings.TrimSuffix(s, ".")+".")
+		}
+		if len(brief.RecentNews) > 0 && strings.TrimSpace(brief.RecentNews[0]) != "" {
+			details = append(details, "Recent update noted: "+strings.TrimSuffix(strings.TrimSpace(brief.RecentNews[0]), ".")+".")
+		}
+		if len(brief.VerifiedTechStack) > 0 {
+			stack := brief.VerifiedTechStack
+			if len(stack) > 4 {
+				stack = stack[:4]
+			}
+			details = append(details, fmt.Sprintf("Public stack references include %s.", strings.Join(stack, ", ")))
+		}
+		if brief.HiringModelEvidence == domain.HiringModelEOR && len(brief.EORPartnersSeen) > 0 {
+			details = append(details, fmt.Sprintf("Public hiring records mention EOR support (%s).", strings.Join(brief.EORPartnersSeen, ", ")))
+		}
+		if len(details) > 0 {
+			companyPara = fmt.Sprintf("%s stands out for the %s role. %s", company, role, strings.Join(details, " "))
+		}
+	}
 
 	gapPara := ""
 	if len(gaps) > 0 {
@@ -748,10 +771,13 @@ func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, exps [
 	}
 }
 
-func buildAnswers(kb domain.CompiledKB, _ domain.NormalizedJob, form *domain.CapturedFormSchema, cfg config.Config) []AnswerPlan {
+func buildAnswers(kb domain.CompiledKB, job domain.NormalizedJob, form *domain.CapturedFormSchema, cfg config.Config) []AnswerPlan {
 	var out []AnswerPlan
 	if form != nil && len(form.Fields) > 0 {
 		for _, f := range form.Fields {
+			if f.Classification == domain.FieldFileUpload || f.Classification == domain.FieldConsentGate {
+				continue
+			}
 			if f.Classification != domain.FieldFreeText && f.Classification != domain.FieldFactualSelectable {
 				continue
 			}
@@ -762,9 +788,15 @@ func buildAnswers(kb domain.CompiledKB, _ domain.NormalizedJob, form *domain.Cap
 				MaxWords:            f.MaxWords,
 				RequiresUserRewrite: form.HasOwnWordsClause || f.RequiresUserRewrite,
 			}
-			ans, ref, found := resolveAnswerFromKB(kb, f.Label, cfg)
+			if sv := strings.TrimSpace(f.SuggestedValue); sv != "" {
+				ap.Answer = fitAnswerLimits(sv, f.MaxChars, f.MaxWords)
+				ap.KBRef = f.MappedKBKey
+				out = append(out, ap)
+				continue
+			}
+			ans, ref, found := resolveAnswerFromKB(kb, job, f.Label, cfg)
 			if found {
-				ap.Answer = ans
+				ap.Answer = fitAnswerLimits(ans, f.MaxChars, f.MaxWords)
 				ap.KBRef = ref
 			} else {
 				ap.NeedsUserInput = true
@@ -810,8 +842,201 @@ func buildAnswers(kb domain.CompiledKB, _ domain.NormalizedJob, form *domain.Cap
 	return out
 }
 
-func resolveAnswerFromKB(kb domain.CompiledKB, question string, cfg config.Config) (answer, ref string, ok bool) {
+// RecommendCompensation formats a grounded salary answer converted to the
+// requested period (annual, monthly, or hourly) and answer style.
+func RecommendCompensation(compCfg config.CompensationConfig, ansCfg config.AnswersConfig, jobComp *domain.CompensationRange, question string) string {
+	style := strings.ToLower(strings.TrimSpace(ansCfg.SalaryAnswerStyle))
+	if style == "negotiable_text" {
+		return "Open to discussing compensation based on full role scope and contract structure."
+	}
+	targetPeriod := detectCompPeriod(question, compCfg.Period)
+	cur := strings.TrimSpace(compCfg.Currency)
+	if cur == "" && jobComp != nil {
+		cur = strings.TrimSpace(jobComp.Currency)
+	}
+	if cur == "" {
+		cur = "USD"
+	}
+
+	basePeriod := normalizeCompPeriod(compCfg.Period)
+	ask := convertCompAmount(compCfg.TargetAsk, basePeriod, targetPeriod)
+	floor := convertCompAmount(compCfg.MinFloor, basePeriod, targetPeriod)
+
+	var marketMin, marketMax float64
+	if jobComp != nil && (jobComp.Min > 0 || jobComp.Max > 0) {
+		jp := normalizeCompPeriod(jobComp.Period)
+		marketMin = convertCompAmount(jobComp.Min, jp, targetPeriod)
+		marketMax = convertCompAmount(jobComp.Max, jp, targetPeriod)
+		if strings.EqualFold(compCfg.TaxBasis, "b2b_contractor") && ask == 0 {
+			// Apply a 25% contractor buffer when triangulating from gross employee bands.
+			marketMin *= 1.25
+			marketMax *= 1.25
+		}
+	}
+
+	if ask == 0 && marketMax > 0 {
+		ask = (marketMin + marketMax) / 2.0
+		if marketMin == 0 {
+			ask = marketMax
+		}
+	}
+	if ask == 0 && floor == 0 {
+		return ""
+	}
+	if ask == 0 {
+		ask = floor
+	}
+	if style == "single_ask" {
+		return fmt.Sprintf("%.0f %s/%s", ask, cur, periodShort(targetPeriod))
+	}
+	lo := floor
+	hi := ask
+	if marketMin > 0 && marketMax > 0 {
+		lo = marketMin
+		hi = marketMax
+	} else if lo == 0 || lo >= hi {
+		lo = ask * 0.90
+		hi = ask * 1.10
+	}
+	return fmt.Sprintf("Market range %.0f-%.0f %s/%s; target ask %.0f %s/%s (%s).", lo, hi, cur, periodShort(targetPeriod), ask, cur, periodShort(targetPeriod), firstNonEmptyPlan(compCfg.TaxBasis, "gross"))
+}
+
+func detectCompPeriod(question, fallback string) string {
 	ql := strings.ToLower(question)
+	switch {
+	case strings.Contains(ql, "hourly") || strings.Contains(ql, "/hr") || strings.Contains(ql, "per hour"):
+		return "hourly"
+	case strings.Contains(ql, "monthly") || strings.Contains(ql, "/mo") || strings.Contains(ql, "per month"):
+		return "monthly"
+	case strings.Contains(ql, "annual") || strings.Contains(ql, "yearly") || strings.Contains(ql, "per year"):
+		return "annual"
+	default:
+		return normalizeCompPeriod(fallback)
+	}
+}
+
+func normalizeCompPeriod(p string) string {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "hour", "hr", "hourly":
+		return "hourly"
+	case "month", "mo", "monthly":
+		return "monthly"
+	default:
+		return "annual"
+	}
+}
+
+func convertCompAmount(val float64, from, to string) float64 {
+	if val <= 0 || from == to {
+		return val
+	}
+	annual := val
+	switch from {
+	case "monthly":
+		annual = val * 12.0
+	case "hourly":
+		annual = val * 2000.0
+	}
+	switch to {
+	case "monthly":
+		return annual / 12.0
+	case "hourly":
+		return annual / 2000.0
+	default:
+		return annual
+	}
+}
+
+func periodShort(p string) string {
+	switch p {
+	case "hourly":
+		return "hr"
+	case "monthly":
+		return "mo"
+	default:
+		return "yr"
+	}
+}
+
+func firstNonEmptyPlan(a, b string) string {
+	if strings.TrimSpace(a) != "" {
+		return strings.TrimSpace(a)
+	}
+	return b
+}
+
+func fitAnswerLimits(text string, maxChars, maxWords int) string {
+	out := strings.TrimSpace(text)
+	if maxWords > 0 {
+		words := strings.Fields(out)
+		if len(words) > maxWords {
+			out = strings.Join(words[:maxWords], " ")
+		}
+	}
+	if maxChars > 0 {
+		runes := []rune(out)
+		if len(runes) > maxChars {
+			cut := maxChars
+			for i := maxChars - 1; i > maxChars/2; i-- {
+				if runes[i] == '.' || runes[i] == ' ' {
+					cut = i
+					if runes[i] == '.' {
+						cut = i + 1
+					}
+					break
+				}
+			}
+			out = strings.TrimSpace(string(runes[:cut]))
+		}
+	}
+	return out
+}
+
+func resolveAnswerFromKB(kb domain.CompiledKB, job domain.NormalizedJob, question string, cfg config.Config) (answer, ref string, ok bool) {
+	ql := strings.ToLower(question)
+	firstName, lastName := splitPlanName(kb.Identity.FullName)
+	switch {
+	case strings.Contains(ql, "first name") || strings.Contains(ql, "given name"):
+		if firstName != "" {
+			return firstName, "identity:first_name", true
+		}
+	case strings.Contains(ql, "last name") || strings.Contains(ql, "family name") || strings.Contains(ql, "surname"):
+		if lastName != "" {
+			return lastName, "identity:last_name", true
+		}
+	case strings.Contains(ql, "full name") && !strings.Contains(ql, "employer") && !strings.Contains(ql, "company"):
+		if kb.Identity.FullName != "" {
+			return kb.Identity.FullName, "identity:full_name", true
+		}
+	case strings.Contains(ql, "email") || strings.Contains(ql, "e-mail"):
+		if kb.Identity.Email != "" {
+			return kb.Identity.Email, "identity:email", true
+		}
+	case strings.Contains(ql, "phone") || strings.Contains(ql, "mobile"):
+		if kb.Identity.Phone != "" {
+			return kb.Identity.Phone, "identity:phone", true
+		}
+	case strings.Contains(ql, "country") || strings.Contains(ql, "where are you located"):
+		if kb.Identity.ResidenceCountry != "" {
+			return kb.Identity.ResidenceCountry, "identity:residence_country", true
+		}
+	case strings.Contains(ql, "portfolio") || strings.Contains(ql, "website"):
+		if v := firstNonEmptyPlan(kb.Identity.Links.Portfolio, kb.Identity.Links.Website); v != "" {
+			return v, "identity:links.portfolio", true
+		}
+	case strings.Contains(ql, "how did you hear"):
+		if cfg.Answers.HowDidYouHear != "" {
+			return cfg.Answers.HowDidYouHear, "config:answers.how_did_you_hear", true
+		}
+	case strings.Contains(ql, "gender") || strings.Contains(ql, "race") || strings.Contains(ql, "ethnicity") || strings.Contains(ql, "veteran") || strings.Contains(ql, "disability"):
+		if strings.EqualFold(cfg.Answers.EEOPolicy, "decline") {
+			return "Decline to self-identify", "config:answers.eeo_policy", true
+		}
+	case strings.Contains(ql, "work authorization") || strings.Contains(ql, "sponsorship") || strings.Contains(ql, "legally authorized"):
+		if len(kb.Identity.WorkAuthorizationFacts) > 0 {
+			return kb.Identity.WorkAuthorizationFacts[0], "identity:work_authorization", true
+		}
+	}
 	if strings.Contains(ql, "proud") && len(kb.ProudProjects) > 0 {
 		pp := kb.ProudProjects[0]
 		return fmt.Sprintf("%s: %s", pp.Title, pp.Summary), "proud:" + pp.ID, true
@@ -820,9 +1045,12 @@ func resolveAnswerFromKB(kb domain.CompiledKB, question string, cfg config.Confi
 		sp := kb.SolvedProblems[0]
 		return formatSolvedProblemAnswer(sp), "problem:" + sp.ID, true
 	}
-	if strings.Contains(ql, "salary") || strings.Contains(ql, "compensation") {
-		if cfg.Compensation.TargetAsk > 0 {
-			return fmt.Sprintf("%.0f %s (%s, %s)", cfg.Compensation.TargetAsk, cfg.Compensation.Currency, cfg.Compensation.Period, cfg.Compensation.TaxBasis), "config:compensation", true
+	if strings.Contains(ql, "salary") || strings.Contains(ql, "compensation") ||
+		strings.Contains(ql, "hourly rate") || strings.Contains(ql, "monthly rate") ||
+		strings.Contains(ql, "expected rate") || strings.Contains(ql, "desired rate") ||
+		strings.Contains(ql, "pay rate") || strings.Contains(ql, "expected pay") {
+		if rec := RecommendCompensation(cfg.Compensation, cfg.Answers, job.CompensationParsed, question); rec != "" {
+			return rec, "config:compensation", true
 		}
 		return "", "", false
 	}
@@ -852,7 +1080,29 @@ func resolveAnswerFromKB(kb domain.CompiledKB, question string, cfg config.Confi
 			ok = true
 		}
 	}
+	if !ok {
+		for _, st := range kb.STARStories {
+			score := scoreTextOverlap(st.Title+" "+strings.Join(st.SkillTags, " ")+" "+st.Situation, qToks, ql)
+			if score > bestScore && score >= 2.0 && strings.TrimSpace(st.Action) != "" {
+				bestScore = score
+				answer = strings.TrimSpace(st.Situation + " " + st.Action + " " + st.Result)
+				ref = "star:" + st.ID
+				ok = true
+			}
+		}
+	}
 	return answer, ref, ok
+}
+
+func splitPlanName(full string) (first, last string) {
+	parts := strings.Fields(strings.TrimSpace(full))
+	if len(parts) == 0 {
+		return "", ""
+	}
+	if len(parts) == 1 {
+		return parts[0], ""
+	}
+	return parts[0], strings.Join(parts[1:], " ")
 }
 
 func containsNeverClaim(text string, claims []domain.NeverClaim) bool {

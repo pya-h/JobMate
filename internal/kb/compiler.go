@@ -55,9 +55,10 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 		return CompileResult{}, err
 	}
 
-	// Fast warm path: when every file path and BLAKE3 hash matches compiled_kb.json,
-	// skip chunking and parsing entirely for sub-100ms startup.
-	if hasPrev && prev.SchemaVersion == CompiledSchemaVersion && mapsEqual(prev.SourceHashes, fileHashes) {
+	// Fast warm path: when every file path and BLAKE3 hash matches compiled_kb.json
+	// and the compiled cache is under 24 hours old, skip chunking and parsing.
+	if hasPrev && prev.SchemaVersion == CompiledSchemaVersion && mapsEqual(prev.SourceHashes, fileHashes) &&
+		(prev.CompiledAt.IsZero() || time.Since(prev.CompiledAt) < 24*time.Hour) {
 		chunksTotal := len(prev.ChunkHashes)
 		return CompileResult{
 			Compiled:        prev,
@@ -167,6 +168,7 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 
 	compiled.AnswerBank = answerBank
 	compiled.Preferences = preferences
+	compiled.BaseTemplates = discoverBaseTemplates(kbDir)
 	compiled.VoiceProfile = extractVoiceProfile(voiceSamples)
 	if err := writeJSONAtomic(compiledPath, compiled); err != nil {
 		return CompileResult{}, err
@@ -207,7 +209,7 @@ func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 			return fmt.Errorf("rel path: %w", err)
 		}
 		if d.IsDir() {
-			if rel == "imports" || strings.HasPrefix(d.Name(), ".") && rel != "." {
+			if rel == "imports" || rel == "templates" || (strings.HasPrefix(d.Name(), ".") && rel != ".") {
 				return filepath.SkipDir
 			}
 			return nil
@@ -338,7 +340,40 @@ func parseBulletLines(body string) []string {
 	return out
 }
 
-var htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+var (
+	htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
+	skillYearsRe  = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(?:y|yr|yrs|year|years)$`)
+)
+
+func discoverBaseTemplates(kbDir string) []domain.BaseTemplate {
+	tplDir := filepath.Join(kbDir, "templates")
+	entries, err := os.ReadDir(tplDir)
+	if err != nil {
+		return nil
+	}
+	var out []domain.BaseTemplate
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		lower := strings.ToLower(e.Name())
+		if !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") {
+			continue
+		}
+		kind := "resume"
+		if strings.Contains(lower, "cover") {
+			kind = "cover_letter"
+		}
+		stem := strings.TrimSuffix(e.Name(), filepath.Ext(e.Name()))
+		out = append(out, domain.BaseTemplate{
+			ID:       "tpl-" + stem,
+			Kind:     kind,
+			HTMLPath: filepath.ToSlash(filepath.Join("templates", e.Name())),
+		})
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].HTMLPath < out[j].HTMLPath })
+	return out
+}
 
 func splitCSVField(v string) []string {
 	if strings.TrimSpace(v) == "" {
@@ -495,40 +530,82 @@ func parseLinks(links *domain.IdentityLinks, body string) {
 func parseSkills(body string) []domain.SkillEntry {
 	out := make([]domain.SkillEntry, 0)
 	for _, line := range parseBulletLines(body) {
-		parts := strings.Split(line, "|")
-		name := strings.TrimSpace(parts[0])
-		if name == "" {
+		raw := strings.TrimSpace(line)
+		if raw == "" {
 			continue
 		}
 		entry := domain.SkillEntry{
-			CanonicalName: name,
-			Maturity:      domain.SkillProject,
+			Maturity: domain.SkillProject,
 		}
-		if len(parts) > 1 {
-			switch strings.ToLower(strings.TrimSpace(parts[1])) {
-			case "production":
-				entry.Maturity = domain.SkillProduction
-			case "project":
-				entry.Maturity = domain.SkillProject
-			case "exposure":
-				entry.Maturity = domain.SkillExposure
-			case "absent":
-				entry.Maturity = domain.SkillAbsent
+		parts := strings.Split(raw, "|")
+		namePart := strings.TrimSpace(parts[0])
+		if namePart == "" {
+			continue
+		}
+		// Extract parenthetical metadata such as "Go (production, 5 years)".
+		if len(parts) == 1 {
+			if idx := strings.LastIndex(namePart, "("); idx > 0 && strings.HasSuffix(namePart, ")") {
+				meta := strings.TrimSuffix(namePart[idx+1:], ")")
+				entry.CanonicalName = strings.TrimSpace(namePart[:idx])
+				for _, tok := range splitCSVField(meta) {
+					applySkillToken(&entry, tok)
+				}
+				if entry.CanonicalName != "" {
+					out = append(out, entry)
+				}
+				continue
 			}
 		}
-		if len(parts) > 2 {
-			if y, err := strconv.ParseFloat(strings.TrimSpace(parts[2]), 64); err == nil {
-				entry.YearsEstimate = y
-			}
-		}
-		if len(parts) > 3 {
-			if yr, err := strconv.Atoi(strings.TrimSpace(parts[3])); err == nil {
-				entry.LastUsedYear = yr
-			}
+		entry.CanonicalName = namePart
+		for _, p := range parts[1:] {
+			applySkillToken(&entry, strings.TrimSpace(p))
 		}
 		out = append(out, entry)
 	}
 	return out
+}
+
+func applySkillToken(entry *domain.SkillEntry, tok string) {
+	if tok == "" {
+		return
+	}
+	lower := strings.ToLower(tok)
+	switch lower {
+	case "production":
+		entry.Maturity = domain.SkillProduction
+		return
+	case "project":
+		entry.Maturity = domain.SkillProject
+		return
+	case "exposure":
+		entry.Maturity = domain.SkillExposure
+		return
+	case "absent":
+		entry.Maturity = domain.SkillAbsent
+		return
+	}
+	if strings.HasPrefix(lower, "aliases:") || strings.HasPrefix(lower, "alias:") {
+		_, rest, _ := strings.Cut(tok, ":")
+		entry.Aliases = append(entry.Aliases, splitCSVField(rest)...)
+		return
+	}
+	if m := skillYearsRe.FindStringSubmatch(lower); len(m) == 2 {
+		if y, err := strconv.ParseFloat(m[1], 64); err == nil {
+			entry.YearsEstimate = y
+			return
+		}
+	}
+	if yr, err := strconv.Atoi(lower); err == nil && yr >= 1980 && yr <= 2100 {
+		entry.LastUsedYear = yr
+		return
+	}
+	if y, err := strconv.ParseFloat(lower, 64); err == nil && y >= 0 && y < 80 {
+		entry.YearsEstimate = y
+		return
+	}
+	if entry.Category == "" {
+		entry.Category = tok
+	}
 }
 
 func splitSubsections(body string) []struct{ title, content string } {
@@ -761,21 +838,62 @@ func parseSolvedProblems(body string, prov domain.Provenance) []domain.SolvedPro
 func parseEducation(body string) []domain.Education {
 	out := make([]domain.Education, 0)
 	for _, sec := range splitSubsections(body) {
-		if sec.title != "" {
-			deg, inst, _ := strings.Cut(sec.title, "@")
-			out = append(out, domain.Education{
-				Degree:      strings.TrimSpace(deg),
-				Institution: strings.TrimSpace(inst),
-				Notes:       sec.content,
-			})
+		if sec.title == "" {
+			continue
 		}
+		deg, rest, _ := strings.Cut(sec.title, "@")
+		inst := strings.TrimSpace(rest)
+		dates := ""
+		if idx := strings.LastIndex(inst, "("); idx >= 0 && strings.HasSuffix(inst, ")") {
+			dates = strings.TrimSuffix(inst[idx+1:], ")")
+			inst = strings.TrimSpace(inst[:idx])
+		}
+		startDate, endDate := splitDateRange(dates)
+		out = append(out, domain.Education{
+			Degree:      strings.TrimSpace(deg),
+			Institution: inst,
+			StartDate:   startDate,
+			EndDate:     endDate,
+			Notes:       sec.content,
+		})
 	}
-	if len(out) == 0 {
-		for _, line := range parseBulletLines(body) {
-			deg, inst, _ := strings.Cut(line, "@")
+	for _, line := range parseBulletLines(body) {
+		if strings.Contains(line, "|") {
+			parts := strings.Split(line, "|")
+			ed := domain.Education{
+				Institution: strings.TrimSpace(parts[0]),
+			}
+			if len(parts) > 1 {
+				ed.Degree = strings.TrimSpace(parts[1])
+			}
+			if len(parts) > 2 {
+				ed.Field = strings.TrimSpace(parts[2])
+			}
+			if len(parts) > 3 {
+				ed.StartDate = strings.TrimSpace(parts[3])
+			}
+			if len(parts) > 4 {
+				ed.EndDate = strings.TrimSpace(parts[4])
+			}
+			if ed.Institution != "" || ed.Degree != "" {
+				out = append(out, ed)
+			}
+			continue
+		}
+		if len(out) == 0 || strings.Contains(line, "@") {
+			deg, rest, _ := strings.Cut(line, "@")
+			inst := strings.TrimSpace(rest)
+			dates := ""
+			if idx := strings.LastIndex(inst, "("); idx >= 0 && strings.HasSuffix(inst, ")") {
+				dates = strings.TrimSuffix(inst[idx+1:], ")")
+				inst = strings.TrimSpace(inst[:idx])
+			}
+			startDate, endDate := splitDateRange(dates)
 			out = append(out, domain.Education{
 				Degree:      strings.TrimSpace(deg),
-				Institution: strings.TrimSpace(inst),
+				Institution: inst,
+				StartDate:   startDate,
+				EndDate:     endDate,
 			})
 		}
 	}
@@ -785,15 +903,31 @@ func parseEducation(body string) []domain.Education {
 func parseNeverClaims(body string) []domain.NeverClaim {
 	out := make([]domain.NeverClaim, 0)
 	for i, line := range parseBulletLines(body) {
-		pattern, reason, _ := strings.Cut(line, "|")
+		parts := strings.Split(line, "|")
+		pattern := strings.TrimSpace(parts[0])
+		if pattern == "" {
+			continue
+		}
+		reason := ""
 		sev := "hard"
+		if len(parts) > 1 {
+			reason = strings.TrimSpace(parts[1])
+		}
+		if len(parts) > 2 {
+			switch strings.ToLower(strings.TrimSpace(parts[2])) {
+			case "warn", "warning":
+				sev = "warn"
+			case "hard", "error":
+				sev = "hard"
+			}
+		}
 		if strings.Contains(strings.ToLower(reason), "[warn]") {
 			sev = "warn"
 		}
 		out = append(out, domain.NeverClaim{
 			ID:               fmt.Sprintf("nc-%d", i+1),
-			PatternOrConcept: strings.TrimSpace(pattern),
-			Reason:           strings.TrimSpace(reason),
+			PatternOrConcept: pattern,
+			Reason:           reason,
 			Severity:         sev,
 		})
 	}

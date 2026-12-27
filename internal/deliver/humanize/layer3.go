@@ -47,6 +47,8 @@ var deterministicReplacements = []struct {
 	{regexp.MustCompile(`(?i)\btestament to\b`), "proof of"},
 }
 
+var rewriteNumTokenRE = regexp.MustCompile(`\d+(?:[.,]\d+)?\s*(?:%|x\b|ms\b|s\b|k\b|m\b|b\b|\+)?`)
+
 // RewriteLayer3 applies surgical single-line rewrites strictly to flagged lines,
 // using the VoiceProfile-guided LLM router when available and deterministic
 // plain-English substitutions offline.
@@ -64,7 +66,8 @@ func RewriteLayer3(ctx context.Context, text string, findings []Finding, opts Op
 		}
 		updated := line
 		if opts.Router != nil {
-			if aiLine, ok := rewriteLineWithAI(ctx, line, flagged, opts); ok {
+			prevErrs := countBlockingFindings(flagged)
+			if aiLine, ok := rewriteLineWithAI(ctx, line, flagged, prevErrs, opts); ok {
 				updated = aiLine
 			}
 		}
@@ -101,7 +104,7 @@ func applyDeterministicRewrites(line string) string {
 	return out
 }
 
-func rewriteLineWithAI(ctx context.Context, line string, flagged []Finding, opts Options) (string, bool) {
+func rewriteLineWithAI(ctx context.Context, line string, flagged []Finding, prevErrors int, opts Options) (string, bool) {
 	reasons := make([]string, 0, len(flagged))
 	for _, f := range flagged {
 		reasons = append(reasons, f.RuleID+":"+f.Snippet)
@@ -126,5 +129,64 @@ func rewriteLineWithAI(ctx context.Context, line string, flagged []Finding, opts
 	if candidate == "" || strings.Contains(candidate, "\n") {
 		return "", false
 	}
-	return candidate, true
+	return validateAIRewrite(line, candidate, prevErrors, opts)
+}
+
+func validateAIRewrite(origLine, candidate string, prevErrors int, opts Options) (string, bool) {
+	if !sameNumericTokens(origLine, candidate) {
+		return "", false
+	}
+	lowerCand := strings.ToLower(candidate)
+	for _, nc := range opts.NeverClaims {
+		if strings.EqualFold(nc.Severity, "warn") {
+			continue
+		}
+		pat := strings.ToLower(strings.TrimSpace(nc.PatternOrConcept))
+		if pat != "" && strings.Contains(lowerCand, pat) {
+			return "", false
+		}
+	}
+	cleaned := applyDeterministicRewrites(candidate)
+	post := Inspect(cleaned, Options{
+		SanitizeUnicode: opts.SanitizeUnicode,
+		BannedPhrases:   opts.BannedPhrases,
+		LearnedTells:    opts.LearnedTells,
+		VoiceProfile:    opts.VoiceProfile,
+	})
+	postErrs := countBlockingFindings(post.Findings)
+	if postErrs > 0 || (prevErrors > 0 && postErrs >= prevErrors) {
+		return "", false
+	}
+	return cleaned, true
+}
+
+func countBlockingFindings(findings []Finding) int {
+	n := 0
+	for _, f := range findings {
+		if f.Sev == SeverityError {
+			n++
+		}
+	}
+	return n
+}
+
+func sameNumericTokens(a, b string) bool {
+	counts := func(s string) map[string]int {
+		m := make(map[string]int)
+		for _, tok := range rewriteNumTokenRE.FindAllString(strings.ToLower(s), -1) {
+			norm := strings.ReplaceAll(strings.ReplaceAll(tok, ",", ""), " ", "")
+			m[norm]++
+		}
+		return m
+	}
+	ma, mb := counts(a), counts(b)
+	if len(ma) != len(mb) {
+		return false
+	}
+	for k, v := range ma {
+		if mb[k] != v {
+			return false
+		}
+	}
+	return true
 }

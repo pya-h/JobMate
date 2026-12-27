@@ -103,3 +103,47 @@ func FuzzDecodeStructuredJSON(f *testing.F) {
 		_, _ = provider.DecodeStructuredJSON[map[string]any](raw)
 	})
 }
+
+func TestOpenAICompatLazyAutoModelDiscovery(t *testing.T) {
+	var seenModel string
+	var listHits int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			listHits++
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"paid-big","pricing":{"prompt":"0.01","completion":"0.02"}},{"id":"vendor/free-fast","pricing":{"prompt":"0","completion":"0"}}]}`))
+		case "/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			if m, ok := body["model"].(string); ok {
+				seenModel = m
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"vendor/free-fast","choices":[{"message":{"content":"ok"}}],"usage":{"prompt_tokens":3,"completion_tokens":1}}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	p := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		Name:     "auto-or",
+		BaseURL:  srv.URL + "/v1",
+		Dialect:  provider.DialectOpenRouter,
+		AutoFree: true,
+	})
+	resp, err := p.Generate(context.Background(), provider.GenerateRequest{Prompt: "hi"})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if listHits != 1 {
+		t.Fatalf("expected 1 lazy ListModels call, got %d", listHits)
+	}
+	if seenModel != "vendor/free-fast" {
+		t.Fatalf("expected discovered free model vendor/free-fast, got %q", seenModel)
+	}
+	if resp.Text != "ok" {
+		t.Fatalf("unexpected response text: %q", resp.Text)
+	}
+}

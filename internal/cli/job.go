@@ -125,6 +125,24 @@ func newAuditCmd(r *Runner) *cobra.Command {
 					return fmt.Errorf("write audit issue: %w", err)
 				}
 			}
+			if len(res.Provenance) > 0 {
+				if _, err := fmt.Fprintf(r.Out, "Provenance (%d ref(s)):\n", len(res.Provenance)); err != nil {
+					return fmt.Errorf("write provenance header: %w", err)
+				}
+				for _, p := range res.Provenance {
+					status := "ok"
+					if !p.Verified {
+						status = "unverified"
+					}
+					loc := p.SourceFile
+					if p.LineStart > 0 {
+						loc = fmt.Sprintf("%s:%d-%d", p.SourceFile, p.LineStart, p.LineEnd)
+					}
+					if _, err := fmt.Fprintf(r.Out, "  - [%s] %s (%s): %s\n", status, p.KBRef, loc, p.Preview); err != nil {
+						return fmt.Errorf("write provenance entry: %w", err)
+					}
+				}
+			}
 			if !res.Passed {
 				return domain.NewError(domain.ErrKindValidationFailed, "audit", "bundle audit failed", domain.ErrValidationFailed)
 			}

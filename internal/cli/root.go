@@ -58,6 +58,7 @@ func NewRootCmd(svc *app.Service, out, errOut io.Writer) *cobra.Command {
 		PersistentPreRun: func(_ *cobra.Command, _ []string) {
 			if r.Service != nil {
 				r.Service.SetWorkspacesRoot(r.Flags.WorkspacesRoot)
+				r.Service.SetInteractor(CLIInteractor{JSON: r.Flags.JSON})
 			}
 		},
 	}
@@ -230,10 +231,22 @@ func newStatusCmd(r *Runner) *cobra.Command {
 				}
 			}
 			if res.WorkspaceExists {
+				if err := renderStatusLine(r.Out, "Jobs Discovered", fmt.Sprintf("%d", res.DiscoveredJobsCount), styleDim); err != nil {
+					return err
+				}
 				if err := renderStatusLine(r.Out, "Pending", fmt.Sprintf("%d", res.PendingCount), styleDim); err != nil {
 					return err
 				}
 				if err := renderStatusLine(r.Out, "Applied", fmt.Sprintf("%d", res.AppliedCount), styleDim); err != nil {
+					return err
+				}
+				if err := renderStatusLine(r.Out, "Awaiting Approval", fmt.Sprintf("%d", res.AwaitingApprovalCount), styleDim); err != nil {
+					return err
+				}
+				if err := renderStatusLine(r.Out, "Pending Questions", fmt.Sprintf("%d", res.PendingQuestionsCount), styleDim); err != nil {
+					return err
+				}
+				if err := renderStatusLine(r.Out, "Active Providers", fmt.Sprintf("%d", res.ActiveProvidersCount), styleDim); err != nil {
 					return err
 				}
 			}

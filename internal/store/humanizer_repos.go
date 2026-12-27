@@ -25,7 +25,7 @@ func (s *PostgresStore) UpsertLearnedAITell(ctx context.Context, userID int64, t
 			kind = EXCLUDED.kind,
 			source_model = CASE WHEN EXCLUDED.source_model <> '' THEN EXCLUDED.source_model ELSE learned_ai_tells.source_model END,
 			hit_count = learned_ai_tells.hit_count + EXCLUDED.hit_count,
-			active = learned_ai_tells.active OR EXCLUDED.active,
+			active = learned_ai_tells.active OR EXCLUDED.active OR (learned_ai_tells.hit_count + EXCLUDED.hit_count >= 2),
 			updated_at = now()
 	`, tell.ID, userID, tell.Pattern, kind, tell.SourceModel, hitInc, tell.Active)
 	if err != nil {

@@ -1,11 +1,15 @@
 package cli
 
 import (
+	"context"
 	"fmt"
 	"io"
+	"os"
 
 	"github.com/charmbracelet/huh"
 	"github.com/charmbracelet/lipgloss"
+
+	"github.com/pya-h/JobMate/internal/app"
 )
 
 var (
@@ -39,3 +43,53 @@ func ConfirmInline(title, description string) (bool, error) {
 	}
 	return accepted, nil
 }
+
+// CLIInteractor prompts synchronously on interactive TTYs and falls back to
+// non-blocking queueing when stdin is piped or --json output is requested.
+type CLIInteractor struct {
+	JSON bool
+}
+
+func isInteractiveTTY() bool {
+	fi, err := os.Stdin.Stat()
+	if err != nil {
+		return false
+	}
+	return fi.Mode()&os.ModeCharDevice != 0
+}
+
+func (c CLIInteractor) AskQuestion(_ context.Context, prompt app.QuestionPrompt) (string, bool, error) {
+	if c.JSON || !isInteractiveTTY() {
+		return "", false, nil
+	}
+	var answer string
+	form := huh.NewForm(
+		huh.NewGroup(
+			huh.NewInput().
+				Title(prompt.Question).
+				Description(prompt.Context).
+				Value(&answer),
+		),
+	)
+	if err := form.Run(); err != nil {
+		return "", false, fmt.Errorf("prompt question: %w", err)
+	}
+	if answer == "" {
+		return "", false, nil
+	}
+	return answer, true, nil
+}
+
+func (c CLIInteractor) RequestApproval(_ context.Context, req app.ApprovalRequest) (bool, bool, error) {
+	if c.JSON || !isInteractiveTTY() {
+		return false, false, nil
+	}
+	title := fmt.Sprintf("Submit application for %s @ %s?", req.Role, req.Company)
+	accepted, err := ConfirmInline(title, req.Summary)
+	if err != nil {
+		return false, false, err
+	}
+	return accepted, true, nil
+}
+
+var _ app.Interactor = CLIInteractor{}

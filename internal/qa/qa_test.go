@@ -373,3 +373,70 @@ func FuzzVerifyResumeHTML(f *testing.F) {
 		_ = qa.VerifyNeverClaims(s, qaKB().NeverClaims, "resume.html")
 	})
 }
+
+func TestAnswersEmployerQuestionIgnoredAndProvenanceMapping(t *testing.T) {
+	kb := qaKB()
+	kb.Experiences[0].Bullets[0].Provenance = domain.Provenance{File: "profile.md", LineStart: 12, LineEnd: 12}
+
+	cleanResume := `<!DOCTYPE html><html><body><main>
+	<h1>Alex Doe</h1>
+	<h2>Summary</h2><p>Go backend engineer.</p>
+	<h2>Skills</h2><p>Go (Golang)</p>
+	<h2>Experience</h2>
+	<article data-kb-ref="exp:exp-a"><ul>
+	  <li data-kb-ref="bullet:exp-a:a1">Cut API latency by 42% using PostgreSQL pooling.</li>
+	</ul></article>
+	<h2>Education</h2><p>BSc CS</p>
+	</main></body></html>`
+
+	answersCleanBody := `# Application Answers — Gamma Inc
+
+## Why are you passionate about ZetaCorp — and our mission?
+- **Recommended Answer:**
+  I build reliable Go backend APIs and want to contribute to Gamma Inc.
+`
+	res := qa.VerifyBundle(context.Background(), qa.BundleInput{
+		KB:              kb,
+		Job:             domain.NormalizedJob{Title: "Go Engineer", Company: "Gamma Inc", RequiredSkills: []string{"Go"}},
+		Config:          config.Default(),
+		ResumeHTML:      cleanResume,
+		AnswersMD:       answersCleanBody,
+		MatchedKeywords: []string{"Go (Golang)"},
+		OtherCompanies:  []string{"ZetaCorp"},
+		OfflineLinks:    true,
+		HumanizerOpts:   humanize.Options{SanitizeUnicode: true},
+	})
+	if !res.Passed {
+		t.Fatalf("employer question heading must not trigger false QA failures, got issues: %+v", res.Issues)
+	}
+	foundProv := false
+	for _, pe := range res.Provenance {
+		if pe.KBRef == "bullet:exp-a:a1" && pe.Verified && pe.SourceFile == "profile.md" && pe.LineStart == 12 {
+			foundProv = true
+		}
+	}
+	if !foundProv {
+		t.Fatalf("expected verified bullet provenance entry, got %+v", res.Provenance)
+	}
+
+	// Candidate answer body containing a leak MUST still fail QA.
+	answersLeakyBody := `# Application Answers — Gamma Inc
+
+## Why do you want this role?
+- **Recommended Answer:**
+  I am excited to join ZetaCorp for backend engineering.
+`
+	resBad := qa.VerifyBundle(context.Background(), qa.BundleInput{
+		KB:             kb,
+		Job:            domain.NormalizedJob{Title: "Go Engineer", Company: "Gamma Inc"},
+		Config:         config.Default(),
+		ResumeHTML:     cleanResume,
+		AnswersMD:      answersLeakyBody,
+		OtherCompanies: []string{"ZetaCorp"},
+		OfflineLinks:   true,
+		HumanizerOpts:  humanize.Options{SanitizeUnicode: true},
+	})
+	if resBad.Passed {
+		t.Fatal("expected leak in candidate answer body to fail QA")
+	}
+}

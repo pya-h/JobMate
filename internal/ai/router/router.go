@@ -29,6 +29,7 @@ type Options struct {
 	PinnedProvider         string
 	PinnedModel            string
 	ForceCheapForTrivial   bool
+	AutoDiscoverFreeModels bool
 	AllowTrainingProviders bool
 	RedactPIIForCloud      bool
 	MaxRequestsPerRun      int
@@ -51,6 +52,7 @@ type providerState struct {
 	modelTokens    map[string]int64
 	rpmRemaining   *int
 	models         []provider.ModelInfo
+	modelsFetched  bool
 }
 
 type Router struct {
@@ -203,6 +205,13 @@ func (r *Router) hydrateIfNeeded(ctx context.Context) {
 		if e.CooldownUntil != nil && now.Before(*e.CooldownUntil) && e.CooldownUntil.After(st.cooldownUntil) {
 			st.cooldownUntil = *e.CooldownUntil
 		}
+		if e.DisabledReason != "" && st.disabledReason == "" {
+			st.disabledReason = e.DisabledReason
+		}
+		if e.RPMRemaining != nil {
+			v := *e.RPMRemaining
+			st.rpmRemaining = &v
+		}
 	}
 }
 
@@ -251,12 +260,16 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 		}
 
 		if req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial {
-			if fm := r.firstFreeModel(cand.Name()); fm != "" {
-				dispatchReq.Model = fm
+			if m := r.resolveModelForTier(ctx, cand, req.Tier, true); m != "" {
+				dispatchReq.Model = m
 			}
 		} else if dispatchReq.Model == "" && r.opts.Mode == domain.AIModePinned && r.opts.PinnedModel != "" &&
 			(r.opts.PinnedProvider == "" || cand.Name() == r.opts.PinnedProvider) {
 			dispatchReq.Model = r.opts.PinnedModel
+		} else if dispatchReq.Model == "" {
+			if m := r.resolveModelForTier(ctx, cand, req.Tier, false); m != "" {
+				dispatchReq.Model = m
+			}
 		}
 
 		resp, err := cand.Generate(ctx, dispatchReq)
@@ -358,11 +371,25 @@ func (r *Router) selectCandidates(req provider.GenerateRequest) []provider.Provi
 	}
 
 	sort.SliceStable(out, func(i, j int) bool {
+		// Providers with exhausted remaining RPM sort behind healthy ones.
+		iEmpty := r.isRPMExhaustedLocked(out[i].Name())
+		jEmpty := r.isRPMExhaustedLocked(out[j].Name())
+		if iEmpty != jEmpty {
+			return !iEmpty
+		}
 		ci := costRank(out[i], forceCheap)
 		cj := costRank(out[j], forceCheap)
 		return ci < cj
 	})
 	return out
+}
+
+func (r *Router) isRPMExhaustedLocked(provName string) bool {
+	st, ok := r.states[provName]
+	if !ok || st == nil || st.rpmRemaining == nil {
+		return false
+	}
+	return *st.rpmRemaining <= 0
 }
 
 func costRank(p provider.Provider, forceCheap bool) int {
@@ -387,19 +414,93 @@ func costRank(p provider.Provider, forceCheap bool) int {
 	}
 }
 
-func (r *Router) firstFreeModel(provName string) string {
+func (r *Router) resolveModelForTier(ctx context.Context, cand provider.Provider, tier domain.TaskTier, forceCheap bool) string {
 	r.mu.Lock()
-	defer r.mu.Unlock()
-	st, ok := r.states[provName]
-	if !ok {
+	st, ok := r.states[cand.Name()]
+	if !ok || st == nil {
+		r.mu.Unlock()
 		return ""
 	}
-	for _, m := range st.models {
-		if m.IsFree {
-			return m.ID
+	needFetch := len(st.models) == 0 && !st.modelsFetched && (r.opts.AutoDiscoverFreeModels || forceCheap)
+	models := append([]provider.ModelInfo(nil), st.models...)
+	r.mu.Unlock()
+
+	if needFetch {
+		discovered, err := cand.ListModels(ctx)
+		r.mu.Lock()
+		if cur, exists := r.states[cand.Name()]; exists && cur != nil {
+			cur.modelsFetched = true
+			if err == nil && len(discovered) > 0 {
+				cur.models = append([]provider.ModelInfo(nil), discovered...)
+				models = append([]provider.ModelInfo(nil), discovered...)
+			}
+		}
+		r.mu.Unlock()
+	}
+	if len(models) == 0 {
+		return ""
+	}
+
+	pool := models
+	if forceCheap {
+		freeOnly := make([]provider.ModelInfo, 0, len(models))
+		for _, m := range models {
+			if m.IsFree {
+				freeOnly = append(freeOnly, m)
+			}
+		}
+		if len(freeOnly) > 0 {
+			pool = freeOnly
 		}
 	}
-	return ""
+
+	bestID := ""
+	bestScore := -1
+	for _, m := range pool {
+		if m.ID == "" {
+			continue
+		}
+		score := modelTierAffinity(m.ID, tier)
+		if forceCheap && m.IsFree {
+			score += 5
+		}
+		if score > bestScore {
+			bestScore = score
+			bestID = m.ID
+		}
+	}
+	return bestID
+}
+
+func modelTierAffinity(modelID string, tier domain.TaskTier) int {
+	low := strings.ToLower(modelID)
+	score := 1
+	switch tier {
+	case domain.TierDeterministic:
+		return 0
+	case domain.TierNano:
+		for _, kw := range []string{"nano", "mini", "flash", "instant", "lite", "8b", "3b", "small"} {
+			if strings.Contains(low, kw) {
+				score += 4
+				break
+			}
+		}
+	case domain.TierDeep:
+		for _, kw := range []string{"r1", "reason", "thinking", "pro", "70b", "72b", "large", "opus", "sonnet", "o3", "o1"} {
+			if strings.Contains(low, kw) {
+				score += 4
+				break
+			}
+		}
+	case domain.TierStandard:
+		for _, kw := range []string{"instruct", "chat", "balanced", "plus", "medium", "14b", "24b", "32b"} {
+			if strings.Contains(low, kw) {
+				score += 3
+				break
+			}
+		}
+	}
+	return score
 }
 
 func (r *Router) checkBudget(isLocal bool) error {
@@ -519,7 +620,11 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 	}
 	rpdUsed := st.modelRPD[mKey]
 	tokUsed := st.modelTokens[mKey]
-	rpmRem := st.rpmRemaining
+	var rpmRem *int
+	if st.rpmRemaining != nil {
+		v := *st.rpmRemaining
+		rpmRem = &v
+	}
 	r.mu.Unlock()
 
 	if r.opts.AIStore != nil {

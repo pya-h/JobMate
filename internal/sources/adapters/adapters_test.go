@@ -157,3 +157,45 @@ func FuzzParseWorkdayDate(f *testing.F) {
 		_ = ParseRelativePostedDate(s, now)
 	})
 }
+
+func TestMultilineSectionsATSDomainExclusionAliasesAndNextData(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/gh-rich":
+			_, _ = w.Write([]byte(`{"jobs":[{"id":55,"title":"Go Dev","company_name":"Acme","absolute_url":"https://boards.greenhouse.io/acme/jobs/55","updated_at":"2026-05-01T10:00:00Z","content":"&lt;h2&gt;Requirements&lt;/h2&gt;&lt;ul&gt;&lt;li&gt;Production Go and SQL&lt;/li&gt;&lt;li&gt;Take-home assignment&lt;/li&gt;&lt;/ul&gt;","location":{"name":"Remote"}}]}`))
+		case "/atom":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>e1</id><title>Beta: Go Engineer</title><link href="https://jobs.lever.co/beta/1"/><summary>Build APIs in Go.</summary></entry></feed>`))
+		case "/next":
+			_, _ = w.Write([]byte(`<html><head><script id="__NEXT_DATA__" type="application/json">{"props":{"pageProps":{"job":{"@type":"JobPosting","title":"Next Role","hiringOrganization":{"name":"NextCo"},"url":"https://nextco.example.test/jobs/7","description":"Build Go systems."}}}}</script></head></html>`))
+		}
+	}))
+	defer srv.Close()
+
+	httpc := registry.NewClient(registry.ClientOptions{RespectRobots: false})
+	runner := NewRunner(RunnerOptions{Now: func() time.Time { return time.Date(2026, 5, 4, 12, 0, 0, 0, time.UTC) }})
+
+	ghRes, err := runner.Fetch(context.Background(), registry.Source{ID: "gh-rich", Adapter: "greenhouse", EndpointURL: srv.URL + "/gh-rich"}, httpc)
+	if err != nil || len(ghRes.Jobs) != 1 {
+		t.Fatalf("greenhouse rich fetch failed: len=%d err=%v", len(ghRes.Jobs), err)
+	}
+	job := ghRes.Jobs[0]
+	if job.CompanyDomain != "" {
+		t.Fatalf("ATS host must not populate CompanyDomain, got %q", job.CompanyDomain)
+	}
+	if !strings.Contains(job.DescriptionSections.MustHave, "Production Go") {
+		t.Fatalf("expected MustHave populated from multiline JD, got %+v", job.DescriptionSections)
+	}
+	if len(job.AssessmentSignals) == 0 || job.AssessmentSignals[0] != "take-home" {
+		t.Fatalf("expected take-home assessment signal, got %+v", job.AssessmentSignals)
+	}
+
+	atomRes, err := runner.Fetch(context.Background(), registry.Source{ID: "atom-1", Adapter: "rss_atom", EndpointURL: srv.URL + "/atom"}, httpc)
+	if err != nil || len(atomRes.Jobs) != 1 {
+		t.Fatalf("rss_atom alias fetch failed: len=%d err=%v", len(atomRes.Jobs), err)
+	}
+
+	nextRes, err := runner.Fetch(context.Background(), registry.Source{ID: "next-1", Adapter: "generic", EndpointURL: srv.URL + "/next"}, httpc)
+	if err != nil || len(nextRes.Jobs) != 1 || nextRes.Jobs[0].Title != "Next Role" {
+		t.Fatalf("generic __NEXT_DATA__ fetch failed: jobs=%+v err=%v", nextRes.Jobs, err)
+	}
+}

@@ -35,10 +35,12 @@ type Report struct {
 }
 
 type Options struct {
+	Disabled          bool
 	SanitizeUnicode   bool
 	EnforceBurstiness bool
 	BannedPhrases     []string
 	LearnedTells      []ports.LearnedAITell
+	NeverClaims       []domain.NeverClaim
 	VoiceProfile      domain.VoiceProfile
 	Router            *router.Router
 	NegativeRules     []string
@@ -46,6 +48,9 @@ type Options struct {
 
 // Inspect runs read-only Layer 1 and Layer 2 checks without mutating text.
 func Inspect(text string, opts Options) Report {
+	if opts.Disabled {
+		return Report{CleanedText: text}
+	}
 	_, l1Findings := SanitizeLayer1(text)
 	l2Findings, burst := AnalyzeLayer2(text, opts)
 	all := make([]Finding, 0, len(l1Findings)+len(l2Findings))
@@ -61,6 +66,9 @@ func Inspect(text string, opts Options) Report {
 // Run executes Layers 1, 2, and 3 (surgical 1-line fixes on flagged lines only),
 // returning the cleaned text and any remaining unresolved findings.
 func Run(ctx context.Context, text string, opts Options) Report {
+	if opts.Disabled {
+		return Report{CleanedText: text}
+	}
 	cur := text
 	fixes := 0
 

@@ -17,6 +17,25 @@ var (
 		"have": {}, "has": {}, "had": {}, "was": {}, "were": {}, "are": {}, "but": {},
 		"not": {}, "you": {}, "your": {}, "our": {}, "into": {}, "will": {}, "can": {},
 		"also": {}, "been": {}, "more": {}, "very": {}, "about": {}, "which": {},
+		"would": {}, "could": {}, "should": {}, "their": {}, "there": {}, "they": {},
+		"them": {}, "then": {}, "than": {}, "when": {}, "where": {}, "what": {}, "while": {},
+		"after": {}, "before": {}, "under": {}, "over": {}, "through": {}, "between": {},
+		"built": {}, "using": {}, "used": {}, "made": {}, "worked": {}, "team": {}, "code": {},
+		"system": {}, "systems": {}, "service": {}, "services": {}, "data": {}, "time": {},
+		"year": {}, "years": {}, "month": {}, "months": {}, "production": {}, "backend": {},
+		"frontend": {}, "engineer": {}, "engineering": {}, "project": {}, "projects": {},
+		"connection": {}, "connections": {}, "query": {}, "queries": {}, "request": {}, "requests": {},
+	}
+	immediateAITellWords = map[string]struct{}{
+		"undoubtedly": {}, "effortlessly": {}, "holistic": {}, "ecosystem": {},
+		"paradigm": {}, "empower": {}, "empowered": {}, "empowering": {},
+		"elevate": {}, "elevated": {}, "elevating": {}, "streamline": {},
+		"streamlined": {}, "streamlining": {}, "catalyze": {}, "catalyst": {},
+		"unleash": {}, "unlock": {}, "supercharge": {}, "revolutionize": {},
+		"groundbreaking": {}, "bespoke": {}, "multifaceted": {}, "nuanced": {},
+		"intricate": {}, "unwavering": {}, "orchestrate": {}, "orchestrated": {},
+		"harness": {}, "harnessing": {}, "navigate": {}, "navigating": {},
+		"underscore": {}, "underscores": {}, "cornerstone": {}, "beacon": {},
 	}
 )
 
@@ -25,14 +44,23 @@ type CandidateTell struct {
 	Kind    string
 }
 
-// DiffLearnedTells isolates phrases removed by the user when editing a draft
-// so recurring AI tells promote automatically into learned_ai_tells.
-func DiffLearnedTells(beforeText, afterText string) []CandidateTell {
+// DiffLearnedTells isolates non-technical phrases removed by the user when
+// editing a draft so recurring AI tells promote cleanly into learned_ai_tells.
+func DiffLearnedTells(beforeText, afterText string, ignoreTerms ...string) []CandidateTell {
 	beforeToks := tokenizeLower(beforeText)
 	afterToks := tokenizeLower(afterText)
 	if len(beforeToks) == 0 {
 		return nil
 	}
+	ignore := make(map[string]struct{}, len(ignoreTerms))
+	for _, t := range ignoreTerms {
+		for _, tok := range tokenizeLower(t) {
+			ignore[tok] = struct{}{}
+		}
+	}
+	// Protect canonical technical skills so editing out a skill never bans it globally.
+	defaultLex := compute.DefaultLexiconBundle()
+
 	afterSet := make(map[string]struct{}, len(afterToks))
 	for _, t := range afterToks {
 		afterSet[t] = struct{}{}
@@ -48,7 +76,7 @@ func DiffLearnedTells(beforeText, afterText string) []CandidateTell {
 		if len(t) < 4 {
 			continue
 		}
-		if _, stop := stopwords[t]; stop {
+		if isTechnicalOrCommonToken(t, ignore, defaultLex) {
 			continue
 		}
 		if _, kept := afterSet[t]; kept {
@@ -61,13 +89,12 @@ func DiffLearnedTells(beforeText, afterText string) []CandidateTell {
 		out = append(out, CandidateTell{Pattern: t, Kind: "word"})
 	}
 	for i := 0; i+1 < len(beforeToks); i++ {
-		bg := beforeToks[i] + " " + beforeToks[i+1]
+		t1, t2 := beforeToks[i], beforeToks[i+1]
+		bg := t1 + " " + t2
 		if _, kept := afterBigramSet[bg]; kept {
 			continue
 		}
-		_, s1 := stopwords[beforeToks[i]]
-		_, s2 := stopwords[beforeToks[i+1]]
-		if s1 && s2 {
+		if isTechnicalOrCommonToken(t1, ignore, defaultLex) && isTechnicalOrCommonToken(t2, ignore, defaultLex) {
 			continue
 		}
 		if _, dup := seen[bg]; dup {
@@ -79,16 +106,49 @@ func DiffLearnedTells(beforeText, afterText string) []CandidateTell {
 	return out
 }
 
+func isTechnicalOrCommonToken(tok string, ignore map[string]struct{}, lex *compute.LexiconBundle) bool {
+	if _, stop := stopwords[tok]; stop {
+		return true
+	}
+	if _, skip := ignore[tok]; skip {
+		return true
+	}
+	for i := 0; i < len(tok); i++ {
+		if tok[i] >= '0' && tok[i] <= '9' {
+			return true
+		}
+	}
+	if lex != nil && len(lex.ExtractSkills(tok)) > 0 {
+		return true
+	}
+	return false
+}
+
+func isImmediateAITellShape(cand CandidateTell) bool {
+	low := strings.ToLower(strings.TrimSpace(cand.Pattern))
+	if _, ok := immediateAITellWords[low]; ok {
+		return true
+	}
+	for _, part := range strings.Fields(low) {
+		if _, ok := immediateAITellWords[part]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // RecordEdit persists the edit diff event into humanizer_events and upserts
-// extracted candidate tells into learned_ai_tells.
-func RecordEdit(ctx context.Context, st ports.HumanizerStore, userID int64, docKind, model, beforeText, afterText string) ([]CandidateTell, error) {
+// extracted candidate tells into learned_ai_tells. Only recognized AI-tell
+// shapes activate on the first edit; other removed phrases activate once seen
+// across multiple edits (hit_count >= 2).
+func RecordEdit(ctx context.Context, st ports.HumanizerStore, userID int64, docKind, model, beforeText, afterText string, ignoreTerms ...string) ([]CandidateTell, error) {
 	if st == nil {
-		return DiffLearnedTells(beforeText, afterText), nil
+		return DiffLearnedTells(beforeText, afterText, ignoreTerms...), nil
 	}
 	if strings.TrimSpace(beforeText) == "" || beforeText == afterText {
 		return nil, nil
 	}
-	cands := DiffLearnedTells(beforeText, afterText)
+	cands := DiffLearnedTells(beforeText, afterText, ignoreTerms...)
 	rules := make([]string, 0, len(cands))
 	for _, c := range cands {
 		rules = append(rules, c.Kind+":"+c.Pattern)
@@ -99,7 +159,7 @@ func RecordEdit(ctx context.Context, st ports.HumanizerStore, userID int64, docK
 			Kind:        c.Kind,
 			SourceModel: model,
 			HitCount:    1,
-			Active:      true,
+			Active:      isImmediateAITellShape(c),
 		}); err != nil {
 			return nil, fmt.Errorf("upsert learned ai tell: %w", err)
 		}
@@ -147,6 +207,13 @@ func BuildNegativePromptRules(ctx context.Context, st ports.HumanizerStore, user
 	}
 	for _, rc := range top {
 		add(rc.Rule)
+	}
+	if model != "" && len(out) < limit {
+		if globalTop, gErr := st.TopRulesByModel(ctx, userID, "", limit); gErr == nil {
+			for _, rc := range globalTop {
+				add(rc.Rule)
+			}
+		}
 	}
 	tells, err := st.ListActiveLearnedAITells(ctx, userID)
 	if err != nil {

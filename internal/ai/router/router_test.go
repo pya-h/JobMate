@@ -316,3 +316,81 @@ func TestRetryAfterHydrationAndPinnedModelDownshift(t *testing.T) {
 		t.Fatalf("expected expired ledger entry to be ignored and callable, calls=%d", pExp.calls)
 	}
 }
+
+func TestQuotaHydrationDisabledReasonRPMOrderingAndLazyDiscovery(t *testing.T) {
+	ctx := context.Background()
+	now := testkit.FixedUTC
+	futureReset := now.Add(6 * time.Hour)
+	zeroRPM := 0
+	tenRPM := 10
+
+	store := &memAIStore{
+		ledger: map[string]ports.QuotaLedgerEntry{
+			"blocked-hydrated:m": {
+				Provider:       "blocked-hydrated",
+				Model:          "m",
+				DisabledReason: "region refused earlier",
+				ResetAt:        &futureReset,
+			},
+			"rpm-empty:m": {
+				Provider:     "rpm-empty",
+				Model:        "m",
+				RPMRemaining: &zeroRPM,
+				ResetAt:      &futureReset,
+			},
+			"rpm-healthy:m": {
+				Provider:     "rpm-healthy",
+				Model:        "m",
+				RPMRemaining: &tenRPM,
+				ResetAt:      &futureReset,
+			},
+		},
+	}
+
+	pBlocked := &mockProv{
+		name: "blocked-hydrated", costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "bad"}, nil
+		},
+	}
+	pEmpty := &mockProv{
+		name: "rpm-empty", costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "empty"}, nil
+		},
+	}
+	pHealthy := &mockProv{
+		name: "rpm-healthy", costTier: "cloud_free",
+		fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "healthy:" + req.Model, Provider: "rpm-healthy", Model: req.Model}, nil
+		},
+	}
+
+	rt := router.New(router.Options{
+		Mode:                   domain.AIModeAuto,
+		AutoDiscoverFreeModels: true,
+		AIStore:                store,
+		UserID:                 1,
+		Now:                    func() time.Time { return now },
+	}, pBlocked, pEmpty, pHealthy)
+
+	resp, err := rt.Generate(ctx, provider.GenerateRequest{
+		Tier:   domain.TierStandard,
+		Prompt: "pick healthy model",
+	})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if resp.Provider != "rpm-healthy" {
+		t.Fatalf("expected rpm-healthy selected before rpm-empty, got %q", resp.Provider)
+	}
+	if resp.Model != "rpm-healthy-free" {
+		t.Fatalf("expected lazily discovered model rpm-healthy-free, got %q", resp.Model)
+	}
+	if pBlocked.calls != 0 || pEmpty.calls != 0 {
+		t.Fatalf("expected blocked=%d empty=%d calls to be 0", pBlocked.calls, pEmpty.calls)
+	}
+	if reason, dis := rt.IsDisabled("blocked-hydrated"); !dis || reason != "region refused earlier" {
+		t.Fatalf("expected hydrated disabledReason, got dis=%v reason=%q", dis, reason)
+	}
+}

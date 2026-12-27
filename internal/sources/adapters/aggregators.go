@@ -104,7 +104,7 @@ func (a remoteOKAdapter) Fetch(ctx context.Context, src registry.Source, httpc *
 		}
 		var comp *domain.CompensationRange
 		if lo, hi := asFloat(m["salary_min"]), asFloat(m["salary_max"]); lo > 0 || hi > 0 {
-			comp = &domain.CompensationRange{Min: lo, Max: hi, Currency: "USD", Period: "year"}
+			comp = &domain.CompensationRange{Min: lo, Max: hi, Currency: "USD", Period: "annual"}
 		}
 		var tags []string
 		if rawTags, ok := m["tags"].([]any); ok {
@@ -181,7 +181,7 @@ func (a himalayasAdapter) Fetch(ctx context.Context, src registry.Source, httpc 
 		}
 		var comp *domain.CompensationRange
 		if j.MinSalary > 0 || j.MaxSalary > 0 {
-			comp = &domain.CompensationRange{Min: j.MinSalary, Max: j.MaxSalary, Currency: j.Currency, Period: "year"}
+			comp = &domain.CompensationRange{Min: j.MinSalary, Max: j.MaxSalary, Currency: j.Currency, Period: "annual"}
 		}
 		var posted *time.Time
 		switch v := j.PubDate.(type) {
@@ -251,7 +251,7 @@ func (a jobicyAdapter) Fetch(ctx context.Context, src registry.Source, httpc *re
 		var comp *domain.CompensationRange
 		lo, hi := asFloat(j.AnnualSalaryMin), asFloat(j.AnnualSalaryMax)
 		if lo > 0 || hi > 0 {
-			comp = &domain.CompensationRange{Min: lo, Max: hi, Currency: j.SalaryCurrency, Period: "year"}
+			comp = &domain.CompensationRange{Min: lo, Max: hi, Currency: j.SalaryCurrency, Period: "annual"}
 		}
 		desc := firstNonEmpty(j.JobDescription, j.JobExcerpt)
 		job, ok := buildNormalizedJob(src, "jobicy", asStr(j.ID), j.JobTitle, j.CompanyName, j.URL, firstNonEmpty(j.JobGeo, "Remote"), desc, parseDateValue(j.PubDate), comp, j.JobIndustry, now)

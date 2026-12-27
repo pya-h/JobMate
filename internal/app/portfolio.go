@@ -9,7 +9,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pya-h/JobMate/internal/ai/redact"
 	"github.com/pya-h/JobMate/internal/ai/router"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
@@ -66,10 +65,6 @@ type ProblemPatch struct {
 }
 
 func (s *Service) buildRouter(ws workspace.Paths, cfg config.Config, st ports.Store, userID int64) *router.Router {
-	provs, _, _ := s.BuildProviders(cfg)
-	if len(provs) == 0 {
-		return nil
-	}
 	var identity domain.Identity
 	if data, err := os.ReadFile(filepath.Join(ws.StateDir, "compiled_kb.json")); err == nil {
 		var compiled domain.CompiledKB
@@ -77,25 +72,7 @@ func (s *Service) buildRouter(ws workspace.Paths, cfg config.Config, st ports.St
 			identity = compiled.Identity
 		}
 	}
-	var aiStore ports.AIStore
-	if as, ok := st.(ports.AIStore); ok {
-		aiStore = as
-	}
-	return router.New(router.Options{
-		Mode:                   domain.AIMode(cfg.AI.Mode),
-		PinnedModel:            cfg.AI.PinnedModel,
-		ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
-		AllowTrainingProviders: cfg.Privacy.AllowTrainingProviders,
-		RedactPIIForCloud:      cfg.Privacy.RedactPIIForCloud,
-		MaxRequestsPerRun:      cfg.Limits.MaxAIRequestsPerRun,
-		DailyCloudTokenBudget:  cfg.Limits.DailyCloudTokenBudget,
-		Redactor:               redact.New(identity),
-		AIStore:                aiStore,
-		OnStoreError: func(err error) {
-			s.emitWarning("ai", ws.UserSlug, fmt.Sprintf("ai store error: %v", err))
-		},
-		UserID: userID,
-	}, provs...)
+	return s.newAIRouter(ws.UserSlug, cfg, identity, st, userID, "")
 }
 
 // AddFact classifies free-form text, routes it to the matching KB artifact,

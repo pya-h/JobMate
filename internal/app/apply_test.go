@@ -154,6 +154,13 @@ func TestRunBatchFourLocalFormsAndApproveAndPrep(t *testing.T) {
 	if autoRep.DiscoveredCount != 1 || len(autoRep.AppliedSlugs) != 1 {
 		t.Fatalf("expected 1 stored candidate applied, got %+v", autoRep)
 	}
+	// RunBatch must tailor full deliverable bundles before submitting stored discovered jobs.
+	appliedBundleDir := filepath.Join(ws.OutputDir, "applied", autoRep.AppliedSlugs[0])
+	for _, fn := range []string{"resume.html", "application-answers.md", "notes.md"} {
+		if _, err := os.Stat(filepath.Join(appliedBundleDir, fn)); err != nil {
+			t.Fatalf("expected tailored deliverable %s in %s: %v", fn, appliedBundleDir, err)
+		}
+	}
 	if autoRep.RejectedCount != 1 || autoRep.RejectedByReason["disqualifier:us_citizens_only"] != 1 {
 		t.Fatalf("expected offline rejected summary populated, got %+v", autoRep.RejectedByReason)
 	}

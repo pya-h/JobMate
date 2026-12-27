@@ -12,6 +12,7 @@ import (
 
 	"github.com/pya-h/JobMate/internal/sources/packs"
 	"github.com/pya-h/JobMate/internal/sources/registry"
+	"github.com/pya-h/JobMate/internal/workspace"
 )
 
 func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
@@ -142,5 +143,86 @@ func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 	}
 	if len(merged) != 2 {
 		t.Fatalf("expected incremental offline merge to retain 2 jobs, got %d", len(merged))
+	}
+}
+
+func TestConfigCustomSourcesAndFullPackExtensions(t *testing.T) {
+	tmp := t.TempDir()
+	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }})
+	ws, err := workspace.Resolve(tmp, "cfg-src")
+	if err != nil {
+		t.Fatalf("workspace.Resolve: %v", err)
+	}
+	if _, err := svc.InitWorkspace(context.Background(), "cfg-src"); err != nil {
+		t.Fatalf("InitWorkspace: %v", err)
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/atom.xml":
+			_, _ = w.Write([]byte(`<?xml version="1.0" encoding="utf-8"?><feed xmlns="http://www.w3.org/2005/Atom"><entry><id>a1</id><title>CustomCo: Go Dev</title><link href="https://custom.example.test/jobs/1"/><summary>Remote Go API work.</summary></entry></feed>`))
+		case "/ext-pack.json":
+			payload := []byte(`{"skill_lexicon":["ZigLang"],"staffing_agencies":["FakeStaff"],"eor_providers":["DeelTest"],"disqualifiers":["no remote"],"ai_tell_patterns":["unparalleled"]}`)
+			sum, _ := packs.ComputeChecksum("sha256", payload)
+			env, _ := json.Marshal(packs.PackEnvelope{
+				PackID:    "ext-pack",
+				Version:   "1.0.0",
+				Kind:      "catalog",
+				Algorithm: "sha256",
+				Checksum:  sum,
+				Payload:   payload,
+			})
+			_, _ = w.Write(env)
+		}
+	}))
+	defer srv.Close()
+
+	cfgTOML := "\n[[sources.custom]]\nname = \"Custom Atom\"\nadapter = \"rss_atom\"\nurl = \"" + srv.URL + "/atom.xml\"\n"
+	origCfg, err := os.ReadFile(ws.ConfigFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(ws.ConfigFile, append(origCfg, []byte(cfgTOML)...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	listed, err := svc.ListSources(context.Background(), "cfg-src", "")
+	if err != nil {
+		t.Fatalf("ListSources: %v", err)
+	}
+	customID := ""
+	for _, sr := range listed {
+		if len(sr.ID) > len("config:rss_atom:") && sr.ID[:len("config:rss_atom:")] == "config:rss_atom:" {
+			customID = sr.ID
+			break
+		}
+	}
+	if customID == "" {
+		t.Fatalf("expected config:rss_atom:* source in ListSources, got %+v", listed)
+	}
+
+	res, err := svc.DiscoverJobs(context.Background(), "cfg-src", DiscoverOptions{
+		SourceIDs: []string{customID},
+		NoRefresh: true,
+	})
+	if err != nil {
+		t.Fatalf("DiscoverJobs custom rss_atom: %v", err)
+	}
+	if res.RawJobsFetched != 1 || res.UniqueJobsSaved != 1 {
+		t.Fatalf("expected 1 custom rss_atom job discovered, got %+v", res)
+	}
+
+	if _, err := svc.PullRegistryPacks(context.Background(), "cfg-src", PullPacksOptions{URL: srv.URL + "/ext-pack.json"}); err != nil {
+		t.Fatalf("PullRegistryPacks ext-pack: %v", err)
+	}
+	ext := loadLocalPackExtensions(ws)
+	if len(ext.EORProviders) != 1 || ext.EORProviders[0] != "DeelTest" {
+		t.Fatalf("expected EORProviders=[DeelTest], got %+v", ext.EORProviders)
+	}
+	if len(ext.Disqualifiers) != 1 || ext.Disqualifiers[0] != "no remote" {
+		t.Fatalf("expected Disqualifiers=[no remote], got %+v", ext.Disqualifiers)
+	}
+	if len(ext.AITells) != 1 || ext.AITells[0] != "unparalleled" {
+		t.Fatalf("expected AITells=[unparalleled], got %+v", ext.AITells)
 	}
 }

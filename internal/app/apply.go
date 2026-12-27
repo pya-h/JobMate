@@ -16,6 +16,7 @@ import (
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/fetch"
 	"github.com/pya-h/JobMate/internal/form"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/prep"
@@ -109,9 +110,17 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			s.emitWarning("run", ws.UserSlug, fmt.Sprintf("load stored jobs: %v", sjErr))
 		}
 		jobCompanySlug := make(map[string]string, len(storedJobs))
+		storedByID := make(map[string]domain.NormalizedJob, len(storedJobs))
+		storedByURL := make(map[string]domain.NormalizedJob, len(storedJobs))
 		for _, j := range storedJobs {
-			if j.CanonicalID != "" && j.CompanySlug != "" {
-				jobCompanySlug[j.CanonicalID] = j.CompanySlug
+			if j.CanonicalID != "" {
+				storedByID[j.CanonicalID] = j
+				if j.CompanySlug != "" {
+					jobCompanySlug[j.CanonicalID] = j.CompanySlug
+				}
+			}
+			if j.ApplyURL != "" {
+				storedByURL[j.ApplyURL] = j
 			}
 		}
 
@@ -179,6 +188,37 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			})
 
 			resumePDF, coverPDF := existingBundlePDFs(ws, slug)
+			hasBundle := false
+			if pDir, cErr := workspace.Confine(ws.PendingDir, slug); cErr == nil {
+				if info, sErr := os.Stat(filepath.Join(pDir, "resume.html")); sErr == nil && !info.IsDir() {
+					hasBundle = true
+				}
+			}
+
+			var job domain.NormalizedJob
+			hasJob := false
+			if j, ok := storedByID[tgt.JobID]; ok {
+				job, hasJob = j, true
+			} else if j, ok := storedByURL[tgt.ApplyURL]; ok {
+				job, hasJob = j, true
+			} else if strings.TrimSpace(tgt.Title) != "" {
+				job = domain.NormalizedJob{
+					CanonicalID:    firstNonEmptyStr(tgt.JobID, slug),
+					Title:          tgt.Title,
+					Company:        firstNonEmptyStr(tgt.Company, "Company"),
+					CompanySlug:    slugifyCompany(firstNonEmptyStr(tgt.Company, slug)),
+					ApplyURL:       tgt.ApplyURL,
+					RequiredSkills: tgt.RequiredSkills,
+					FirstSeenAt:    nowFn().UTC(),
+					LastSeenAt:     nowFn().UTC(),
+				}
+				hasJob = true
+			} else if !hasBundle && tgt.ApplyURL != "" {
+				f := fetch.NewFetcher(fetch.Options{HTTPClient: opts.HTTPClient, Now: nowFn})
+				if fetched, found, fErr := f.FetchJob(ctx, tgt.ApplyURL); fErr == nil && found {
+					job, hasJob = fetched, true
+				}
+			}
 
 			capRes, capErr := form.CaptureForm(ctx, tgt.ApplyURL, form.CaptureOptions{
 				JobID:      tgt.JobID,
@@ -206,6 +246,59 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 					if wErr := atomicWriteFile(cachePath, raw, 0o600); wErr != nil {
 						s.emitWarning("run", ws.UserSlug, fmt.Sprintf("persist form cache failed: %v", wErr))
 					}
+				}
+			}
+
+			var bulletIDs []string
+			if !hasBundle && hasJob {
+				canaryExcluded := capRes.Schema.CountryDropdownHasUsr != nil && !*capRes.Schema.CountryDropdownHasUsr
+				var brief *domain.CompanyIntelBrief
+				if !canaryExcluded && job.CompanySlug != "" {
+					if b, ok := s.resolveBriefForJob(ctx, ws, cfg, st, userID, compiled.Identity, job, opts.Unattended && s.resolveSearchProvider(cfg) == nil, nowFn); ok {
+						brief = &b
+					}
+				}
+				var printEng cdp.PrintEngine
+				if pe, ok := submitter.(cdp.PrintEngine); ok {
+					printEng = pe
+				}
+				blockerHint := capRes.PrimaryBlocker
+				blockerDetail := capRes.PrimaryBlockerNotes
+				if blockerHint == domain.BlockerNone {
+					blockerHint = domain.BlockerPrepareOnly
+				}
+				prepOut, pErr := s.prepareTailoredBundle(ctx, bundlePrepInput{
+					WS:                ws,
+					Cfg:               cfg,
+					Compiled:          compiled,
+					Store:             st,
+					UserID:            userID,
+					Slug:              slug,
+					Job:               job,
+					Brief:             brief,
+					Form:              &capRes,
+					OfflineLinks:      true,
+					DeterministicOnly: canaryExcluded,
+					PrintEngine:       printEng,
+					Blocker:           blockerHint,
+					BlockerDetail:     blockerDetail,
+					Now:               nowFn().UTC(),
+				})
+				if pErr != nil {
+					s.emitWarning("run", ws.UserSlug, fmt.Sprintf("prepare bundle for %s failed: %v", slug, pErr))
+				} else {
+					if prepOut.ResumePDFPath != "" {
+						resumePDF = prepOut.ResumePDFPath
+					}
+					if prepOut.CoverPDFPath != "" {
+						coverPDF = prepOut.CoverPDFPath
+					}
+					tgt.QAClean = prepOut.QAPassed
+					tgt.ATSScore = prepOut.ATSScore.Total
+					tgt.HumanHits = prepOut.HumanizerFixes
+					bulletIDs = prepOut.BulletIDs
+					// Refresh form file upload suggestions after PDFs are rendered.
+					s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF)
 				}
 			}
 
@@ -277,6 +370,7 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 				Slug:         slug,
 				State:        out.State,
 				Channel:      out.Channel,
+				BulletIDs:    bulletIDs,
 				DiscoveredAt: now,
 				UpdatedAt:    now,
 				Blocker:      out.Blocker,
@@ -960,11 +1054,13 @@ func (s *Service) selectStoredBatchTargets(
 		s.emitWarning("run", ws.UserSlug, fmt.Sprintf("load stored evaluations: %v", evErr))
 	}
 	if len(evals) == 0 {
-		packSkills, packAgencies := loadLocalPackExtensions(ws)
+		packExt := loadLocalPackExtensions(ws)
 		var bErr error
 		evals, _, bErr = EvaluateBatch(ctx, jobs, compiled, cfg, EvaluateOptions{
-			ExtraSkills:   packSkills,
-			ExtraAgencies: packAgencies,
+			ExtraSkills:   packExt.Skills,
+			ExtraAgencies: packExt.Agencies,
+			ExtraEOR:      packExt.EORProviders,
+			ExtraDisq:     packExt.Disqualifiers,
 			StateDir:      ws.StateDir,
 			HTMLCleaner:   s.seams.HTMLCleaner,
 			Ranker:        s.seams.Ranker,
