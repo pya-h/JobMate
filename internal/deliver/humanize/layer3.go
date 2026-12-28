@@ -64,15 +64,29 @@ func RewriteLayer3(ctx context.Context, text string, findings []Finding, opts Op
 		if len(flagged) == 0 {
 			continue
 		}
-		updated := line
+		// Try zero-token deterministic cleanup first; only escalate to the AI
+		// router when blocking tells still remain afterward.
+		detLine := applyDeterministicRewrites(line)
+		updated := detLine
 		if opts.Router != nil {
 			prevErrs := countBlockingFindings(flagged)
-			if aiLine, ok := rewriteLineWithAI(ctx, line, flagged, prevErrs, opts); ok {
-				updated = aiLine
+			detErrs := 0
+			if detLine != line {
+				postDet := Inspect(detLine, Options{
+					SanitizeUnicode: opts.SanitizeUnicode,
+					BannedPhrases:   opts.BannedPhrases,
+					LearnedTells:    opts.LearnedTells,
+					VoiceProfile:    opts.VoiceProfile,
+				})
+				detErrs = countBlockingFindings(postDet.Findings)
+			} else {
+				detErrs = prevErrs
 			}
-		}
-		if updated == line {
-			updated = applyDeterministicRewrites(line)
+			if detLine == line || detErrs > 0 {
+				if aiLine, ok := rewriteLineWithAI(ctx, detLine, flagged, prevErrs, opts); ok {
+					updated = aiLine
+				}
+			}
 		}
 		if updated != line {
 			lines[i] = updated

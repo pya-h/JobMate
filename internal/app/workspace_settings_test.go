@@ -60,7 +60,7 @@ func TestUpdateWorkspaceSettingsRejectsInvalidPatches(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if _, err := svc.UpdateWorkspaceSettings("alice", tc.patch); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+			if _, err := svc.UpdateWorkspaceSettings(context.Background(), "alice", tc.patch); !domain.IsKind(err, domain.ErrKindValidationFailed) {
 				t.Fatalf("got err %v, want ValidationFailed", err)
 			}
 			after, err := os.ReadFile(ws.ConfigFile)
@@ -78,7 +78,7 @@ func TestUpdateWorkspaceSettingsInitializesPersistsAndAllowsZeroValues(t *testin
 	root := t.TempDir()
 	svc := newSettingsTestService(root)
 
-	view, err := svc.UpdateWorkspaceSettings("alice", app.WorkspaceSettingsPatch{
+	view, err := svc.UpdateWorkspaceSettings(context.Background(), "alice", app.WorkspaceSettingsPatch{
 		ApplyMode:                  settingsStringPtr(string(domain.ApplyModeConfirmEach)),
 		CoverLetterPolicy:          settingsStringPtr(string(domain.CoverLetterNever)),
 		AIMode:                     settingsStringPtr(string(domain.AIModePinned)),
@@ -133,7 +133,7 @@ func TestUpdateWorkspaceSettingsInitializesPersistsAndAllowsZeroValues(t *testin
 		t.Fatalf("unpatched defaults not preserved: %+v", loaded.Limits)
 	}
 
-	updated, err := svc.UpdateWorkspaceSettings("alice", app.WorkspaceSettingsPatch{
+	updated, err := svc.UpdateWorkspaceSettings(context.Background(), "alice", app.WorkspaceSettingsPatch{
 		MaxAIRequestsPerRun: settingsIntPtr(12),
 	})
 	if err != nil {

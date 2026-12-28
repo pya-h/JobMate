@@ -94,6 +94,7 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/catalog", s.handleCatalog)
 	apiMux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	apiMux.HandleFunc("GET /api/v1/providers", s.handleListProviders)
+	apiMux.HandleFunc("GET /api/v1/ai/stats", s.handleAIStats)
 	apiMux.HandleFunc("POST /api/v1/providers/test", s.handleTestProviders)
 	apiMux.HandleFunc("POST /api/v1/providers/bench", s.handleBenchProviders)
 
@@ -102,6 +103,7 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("POST /api/v1/kb/init", s.handleKBInit)
 	apiMux.HandleFunc("POST /api/v1/kb/collect", s.handleKBCollect)
 	apiMux.HandleFunc("GET /api/v1/kb/lint", s.handleKBLint)
+	apiMux.HandleFunc("GET /api/v1/kb/files", s.handleKBListFiles)
 	apiMux.HandleFunc("GET /api/v1/kb/identity-summary", s.handleKBIdentitySummary)
 	apiMux.HandleFunc("GET /api/v1/workspace/settings", s.handleWorkspaceSettings)
 	apiMux.HandleFunc("PUT /api/v1/workspace/settings", s.handleUpdateWorkspaceSettings)
@@ -142,6 +144,8 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/jobs", s.handleListJobs)
 	apiMux.HandleFunc("GET /api/v1/jobs/why", s.handleWhyJob)
 	apiMux.HandleFunc("GET /api/v1/digest", s.handleDigest)
+	apiMux.HandleFunc("POST /api/v1/research", s.handleResearchCompany)
+	apiMux.HandleFunc("POST /api/v1/form/inspect", s.handleInspectForm)
 	apiMux.HandleFunc("POST /api/v1/job", s.handleProcessJob)
 
 	// Runs, deliverables, approvals, feedback, prep & reports.

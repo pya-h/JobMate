@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
@@ -447,6 +448,10 @@ func (s *Service) discoverWebSourcesUnlocked(
 	if searchProv == nil {
 		searchProv = s.resolveSearchProvider(cfg)
 	}
+	if searchProv == nil && !opts.PruneOnly && cfg.AI.Mode != domain.AIModeOfflineLocalOnly && !s.disableAIProviders {
+		// Fall back to keyless search backends (Jina Search / HN Algolia) on explicit web-source refresh.
+		searchProv = s.buildSearchRouter(cfg)
+	}
 	httpc := opts.HTTPClient
 	if httpc == nil {
 		httpc = registry.NewClient(registry.ClientOptions{
@@ -640,22 +645,66 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 			deadThreshold = 5
 		}
 
+		// Select eligible sources first so bounded parallel polling preserves deterministic ordering.
+		dueSources := make([]registry.Source, 0, len(ordered))
 		for _, src := range ordered {
 			if len(filterSet) > 0 {
 				if _, ok := filterSet[src.ID]; !ok {
 					continue
 				}
 			}
-			if opts.MaxSources > 0 && res.SourcesPolled >= opts.MaxSources {
+			if opts.MaxSources > 0 && len(dueSources) >= opts.MaxSources {
 				break
 			}
 			if len(filterSet) == 0 && !src.IsDue(now) {
 				res.SourcesSkipped++
 				continue
 			}
+			dueSources = append(dueSources, src)
+		}
 
+		type pollJobResult struct {
+			src registry.Source
+			fr  adapters.FetchResult
+			err error
+		}
+		pollResults := make([]pollJobResult, len(dueSources))
+		const maxConcurrentSourcePolls = 6
+		if opts.Limit > 0 || len(dueSources) <= 1 {
+			for i, src := range dueSources {
+				fr, fErr := runner.Fetch(ctx, src, httpc)
+				pollResults[i] = pollJobResult{src: src, fr: fr, err: fErr}
+				if opts.Limit > 0 && fErr == nil && len(fr.Jobs) >= opts.Limit {
+					pollResults = pollResults[:i+1]
+					break
+				}
+			}
+		} else {
+			sem := make(chan struct{}, min(maxConcurrentSourcePolls, len(dueSources)))
+			var wg sync.WaitGroup
+			for i, src := range dueSources {
+				wg.Add(1)
+				go func(idx int, s registry.Source) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-ctx.Done():
+						pollResults[idx] = pollJobResult{src: s, err: ctx.Err()}
+						return
+					}
+					fr, fErr := runner.Fetch(ctx, s, httpc)
+					pollResults[idx] = pollJobResult{src: s, fr: fr, err: fErr}
+				}(i, src)
+			}
+			wg.Wait()
+		}
+
+		for _, pr := range pollResults {
+			src := pr.src
+			fr := pr.fr
+			fErr := pr.err
 			res.SourcesPolled++
-			fr, fErr := runner.Fetch(ctx, src, httpc)
 			if fr.SelectorCache != nil {
 				src.Selectors = *fr.SelectorCache
 			}

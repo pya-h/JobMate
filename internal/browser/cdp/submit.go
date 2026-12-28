@@ -147,10 +147,11 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 				const want = cfg.value === 'true' || cfg.value === '1';
 				el.checked = want;
 			} else if (el.tagName === 'SELECT') {
-				const lower = cfg.value.toLowerCase();
+				const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+				const want = norm(cfg.value);
 				let found = false;
 				for (const opt of el.options) {
-					if (opt.value.toLowerCase() === lower || opt.text.trim().toLowerCase() === lower) {
+					if (norm(opt.value) === want || norm(opt.text) === want) {
 						el.value = opt.value;
 						found = true;
 						break;
@@ -158,12 +159,16 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 				}
 				if (!found) el.value = cfg.value;
 			} else {
+				const prev = el.value;
 				const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
 				const desc = Object.getOwnPropertyDescriptor(proto, 'value');
 				if (desc && desc.set) {
 					desc.set.call(el, cfg.value);
 				} else {
 					el.value = cfg.value;
+				}
+				if (el._valueTracker && typeof el._valueTracker.setValue === 'function') {
+					el._valueTracker.setValue(prev);
 				}
 			}
 			el.dispatchEvent(new Event('input', { bubbles: true }));
@@ -222,10 +227,11 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 					const want = c.value === 'true' || c.value === '1';
 					if (el.checked !== want) return 'checkbox mismatch: ' + (c.label || sel);
 				} else if (el.tagName === 'SELECT') {
-					const want = c.value.trim().toLowerCase();
+					const norm = (s) => (s || '').replace(/\s+/g, ' ').trim().toLowerCase();
+					const want = norm(c.value);
 					const opt = el.selectedOptions && el.selectedOptions[0];
-					const curVal = (el.value || '').trim().toLowerCase();
-					const curTxt = opt ? opt.text.trim().toLowerCase() : '';
+					const curVal = norm(el.value);
+					const curTxt = opt ? norm(opt.text) : '';
 					if (!curVal || (curVal !== want && curTxt !== want)) return 'select value mismatch: ' + (c.label || sel);
 				} else if (!el.value || el.value.trim() === '') {
 					return 'empty required value: ' + (c.label || sel);
@@ -263,23 +269,39 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		return SubmitResult{AssertionError: "submit button not found"}, nil
 	}
 
-	// Wait briefly (context-aware) for navigation or DOM confirmation state.
-	select {
-	case <-opCtx.Done():
-		return SubmitResult{}, fmt.Errorf("wait after submit: %w", opCtx.Err())
-	case <-time.After(400 * time.Millisecond):
-	}
-	if wErr := page.WaitLoad(); wErr != nil {
-		_ = wErr
-	}
-
-	finalURL := applyURL
-	if info, infoErr := page.Info(); infoErr == nil && info != nil && info.URL != "" {
-		finalURL = info.URL
-	}
-	bodyText := ""
-	if txtRes, tErr := page.Eval(`() => (document.body && document.body.innerText) ? document.body.innerText : ''`); tErr == nil {
-		bodyText = txtRes.Value.Str()
+	// Poll briefly (context-aware) for SPA or navigation confirmation states.
+	var (
+		finalURL = applyURL
+		bodyText string
+		lower    string
+		lowerURL string
+	)
+	deadline := time.Now().Add(2400 * time.Millisecond)
+	for {
+		select {
+		case <-opCtx.Done():
+			return SubmitResult{}, fmt.Errorf("wait after submit: %w", opCtx.Err())
+		case <-time.After(200 * time.Millisecond):
+		}
+		if wErr := page.WaitLoad(); wErr != nil {
+			_ = wErr
+		}
+		finalURL = applyURL
+		if info, infoErr := page.Info(); infoErr == nil && info != nil && info.URL != "" {
+			finalURL = info.URL
+		}
+		bodyText = ""
+		if txtRes, tErr := page.Eval(`() => (document.body && document.body.innerText) ? document.body.innerText : ''`); tErr == nil {
+			bodyText = txtRes.Value.Str()
+		}
+		lower = strings.ToLower(bodyText)
+		lowerURL = strings.ToLower(finalURL)
+		if isEmailCodeState(lower) || isNegativeSubmitState(lowerURL, lower) || isConfirmedSubmitState(lowerURL, lower) {
+			break
+		}
+		if !time.Now().Before(deadline) {
+			break
+		}
 	}
 
 	var pngBytes []byte
@@ -287,8 +309,7 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		pngBytes = shot
 	}
 
-	lower := strings.ToLower(bodyText)
-	if strings.Contains(lower, "verification code") || strings.Contains(lower, "security code") || strings.Contains(lower, "sent a code to your email") {
+	if isEmailCodeState(lower) {
 		return SubmitResult{
 			Submitted:           false,
 			ConfirmationURL:     finalURL,
@@ -298,22 +319,7 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		}, nil
 	}
 
-	lowerURL := strings.ToLower(finalURL)
-	negativeState := strings.Contains(lowerURL, "error") ||
-		strings.Contains(lowerURL, "not-submitted") ||
-		strings.Contains(lower, "please complete the captcha") ||
-		strings.Contains(lower, "verify you are human") ||
-		strings.Contains(lower, "submission failed") ||
-		strings.Contains(lower, "not submitted")
-	confirmed := !negativeState && (strings.Contains(lowerURL, "confirm") ||
-		strings.Contains(lowerURL, "thank") ||
-		strings.Contains(lowerURL, "submitted") ||
-		strings.Contains(lower, "thank you for applying") ||
-		strings.Contains(lower, "thank you for your application") ||
-		strings.Contains(lower, "thank you") ||
-		strings.Contains(lower, "application received") ||
-		strings.Contains(lower, "application submitted") ||
-		strings.Contains(lower, "successfully submitted"))
+	confirmed := !isNegativeSubmitState(lowerURL, lower) && isConfirmedSubmitState(lowerURL, lower)
 
 	msg := strings.TrimSpace(bodyText)
 	if len([]rune(msg)) > 200 {
@@ -334,6 +340,33 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		ConfirmationMessage: msg,
 		ReceiptPNG:          pngBytes,
 	}, nil
+}
+
+func isEmailCodeState(lowerBody string) bool {
+	return strings.Contains(lowerBody, "verification code") ||
+		strings.Contains(lowerBody, "security code") ||
+		strings.Contains(lowerBody, "sent a code to your email")
+}
+
+func isNegativeSubmitState(lowerURL, lowerBody string) bool {
+	return strings.Contains(lowerURL, "error") ||
+		strings.Contains(lowerURL, "not-submitted") ||
+		strings.Contains(lowerBody, "please complete the captcha") ||
+		strings.Contains(lowerBody, "verify you are human") ||
+		strings.Contains(lowerBody, "submission failed") ||
+		strings.Contains(lowerBody, "not submitted")
+}
+
+func isConfirmedSubmitState(lowerURL, lowerBody string) bool {
+	return strings.Contains(lowerURL, "confirm") ||
+		strings.Contains(lowerURL, "thank") ||
+		strings.Contains(lowerURL, "submitted") ||
+		strings.Contains(lowerBody, "thank you for applying") ||
+		strings.Contains(lowerBody, "thank you for your application") ||
+		strings.Contains(lowerBody, "thank you") ||
+		strings.Contains(lowerBody, "application received") ||
+		strings.Contains(lowerBody, "application submitted") ||
+		strings.Contains(lowerBody, "successfully submitted")
 }
 
 func resolveSelector(f SubmitField) string {

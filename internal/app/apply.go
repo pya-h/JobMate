@@ -40,14 +40,15 @@ type BatchTarget struct {
 
 // RunBatchOptions configures jobmate run.
 type RunBatchOptions struct {
-	Targets    []BatchTarget
-	Unattended bool
-	ApplyMode  domain.ApplyMode
-	HTTPClient *http.Client
-	Browser    form.BrowserCapturer
-	Submitter  cdp.FormSubmitter
-	Events     EventSink
-	Now        func() time.Time
+	Targets     []BatchTarget
+	Unattended  bool
+	ApplyMode   domain.ApplyMode
+	HTTPClient  *http.Client
+	Browser     form.BrowserCapturer
+	Submitter   cdp.FormSubmitter
+	PrintEngine cdp.PrintEngine
+	Events      EventSink
+	Now         func() time.Time
 }
 
 // RunReportPayload extends domain.RunReport with detailed metrics and markdown path.
@@ -128,15 +129,22 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			targets = s.selectStoredBatchTargets(ctx, ws, st, userID, compiled, cfg, storedJobs, ledger, nowFn().UTC())
 		}
 
-		// Open plain-CDP browser lazily only when no custom submitter is provided
-		// and at least one target could actually auto-submit.
+		// Open plain-CDP browser lazily only when no custom submitter/print engine
+		// is provided and at least one target needs PDF rendering or could auto-submit.
 		submitter := opts.Submitter
 		browserCap := opts.Browser
+		printEng := opts.PrintEngine
+		if printEng == nil {
+			if pe, ok := submitter.(cdp.PrintEngine); ok {
+				printEng = pe
+			}
+		}
 		defaultMode := opts.ApplyMode
 		if defaultMode == "" {
 			defaultMode = cfg.Automation.ApplyMode
 		}
-		if submitter == nil && anyAutoEligibleMode(targets, defaultMode) {
+		needsCDP := len(targets) > 0 && (anyAutoEligibleMode(targets, defaultMode) || (printEng == nil && opts.Submitter == nil))
+		if submitter == nil && needsCDP {
 			if eng, cErr := cdp.Open(ctx, cdp.Options{
 				ChromiumPath: cfg.Browser.ChromiumPath,
 				Headless:     cfg.Browser.Headless,
@@ -145,6 +153,9 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 				submitter = eng
 				if browserCap == nil {
 					browserCap = eng
+				}
+				if printEng == nil {
+					printEng = eng
 				}
 				defer func() {
 					if closeErr := eng.Close(); closeErr != nil {
@@ -217,6 +228,15 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 				f := fetch.NewFetcher(fetch.Options{HTTPClient: opts.HTTPClient, Now: nowFn})
 				if fetched, found, fErr := f.FetchJob(ctx, tgt.ApplyURL); fErr == nil && found {
 					job, hasJob = fetched, true
+					tgt.JobID = firstNonEmptyStr(tgt.JobID, fetched.CanonicalID)
+					tgt.Title = firstNonEmptyStr(tgt.Title, fetched.Title)
+					tgt.Company = firstNonEmptyStr(tgt.Company, fetched.Company)
+					if len(tgt.RequiredSkills) == 0 && len(fetched.RequiredSkills) > 0 {
+						tgt.RequiredSkills = fetched.RequiredSkills
+					}
+					if strings.TrimSpace(tgt.Slug) == "" {
+						slug = buildBundleSlug(fetched)
+					}
 				}
 			}
 
@@ -274,10 +294,6 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 					if b, ok := s.resolveBriefForJob(ctx, ws, cfg, st, userID, compiled.Identity, job, opts.Unattended && s.resolveSearchProvider(cfg) == nil, nowFn); ok {
 						brief = &b
 					}
-				}
-				var printEng cdp.PrintEngine
-				if pe, ok := submitter.(cdp.PrintEngine); ok {
-					printEng = pe
 				}
 				blockerHint := capRes.PrimaryBlocker
 				blockerDetail := capRes.PrimaryBlockerNotes
@@ -382,7 +398,7 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			if tgt.ATSScore > 0 {
 				report.ATSScores[slug] = tgt.ATSScore
 			}
-			if prepModelUsed == "" {
+			if prepModelUsed == "" || prepModelUsed == "deterministic" {
 				report.DeterministicSaved++
 			}
 

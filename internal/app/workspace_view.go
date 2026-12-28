@@ -31,24 +31,25 @@ type JobListItem struct {
 }
 
 type ApplicationBundleSummary struct {
-	Slug         string                   `json:"slug"`
-	Bucket       string                   `json:"bucket"` // pending, applied, archive
-	State        domain.ApplicationState  `json:"state"`
-	JobID        string                   `json:"job_id,omitempty"`
-	Company      string                   `json:"company,omitempty"`
-	Role         string                   `json:"role,omitempty"`
-	ApplyURL     string                   `json:"apply_url,omitempty"`
-	Blocker      domain.BlockerCode       `json:"blocker,omitempty"`
-	BlockerNote  string                   `json:"blocker_note,omitempty"`
-	ATSScore     int                      `json:"ats_score,omitempty"`
-	QAPassed     bool                     `json:"qa_passed,omitempty"`
-	HasResumePDF bool                     `json:"has_resume_pdf"`
-	HasCoverPDF  bool                     `json:"has_cover_pdf"`
-	HasPrepApp   bool                     `json:"has_prep_app"`
-	HasReceipt   bool                     `json:"has_receipt"`
-	Files        []string                 `json:"files"`
-	UpdatedAt    time.Time                `json:"updated_at"`
-	Record       domain.ApplicationRecord `json:"record"`
+	Slug                 string                   `json:"slug"`
+	Bucket               string                   `json:"bucket"` // pending, applied, archive
+	State                domain.ApplicationState  `json:"state"`
+	JobID                string                   `json:"job_id,omitempty"`
+	Company              string                   `json:"company,omitempty"`
+	Role                 string                   `json:"role,omitempty"`
+	ApplyURL             string                   `json:"apply_url,omitempty"`
+	Blocker              domain.BlockerCode       `json:"blocker,omitempty"`
+	BlockerNote          string                   `json:"blocker_note,omitempty"`
+	ATSScore             int                      `json:"ats_score,omitempty"`
+	QAPassed             bool                     `json:"qa_passed,omitempty"`
+	HasResumePDF         bool                     `json:"has_resume_pdf"`
+	HasCoverPDF          bool                     `json:"has_cover_pdf"`
+	HasPrepApp           bool                     `json:"has_prep_app"`
+	HasReceipt           bool                     `json:"has_receipt"`
+	HasAttemptScreenshot bool                     `json:"has_attempt_screenshot"`
+	Files                []string                 `json:"files"`
+	UpdatedAt            time.Time                `json:"updated_at"`
+	Record               domain.ApplicationRecord `json:"record"`
 }
 
 type BundleDetails struct {
@@ -451,6 +452,8 @@ func buildBundleSummary(bucket, slug, dir string, modTime time.Time, rec domain.
 					sum.HasCoverPDF = true
 				case "submission-receipt.png":
 					sum.HasReceipt = true
+				case "submission-attempt.png":
+					sum.HasAttemptScreenshot = true
 				}
 			}
 		}

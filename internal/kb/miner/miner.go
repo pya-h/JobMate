@@ -637,7 +637,7 @@ func buildCommitEvidence(repo ghRepo, detail ghCommitDetail, tags []string) Comm
 		}
 		patch := ""
 		if strings.TrimSpace(file.Patch) != "" && patchFiles < maxPatchFilesForAI {
-			patch = truncateClean(strings.Join(strings.Fields(file.Patch), " "), maxPatchRunesForAI)
+			patch = compactPatch(file.Patch, maxPatchRunesForAI)
 			patchFiles++
 		}
 		files = append(files, ChangedFile{
@@ -1051,8 +1051,38 @@ func projectRepoEvidence(r ghRepo, readme string) string {
 		"Description: " + r.Description,
 		"Primary language: " + r.Language,
 		"Topics: " + strings.Join(r.Topics, ", "),
-		"README excerpt: " + truncateClean(strings.TrimSpace(readme), 6000),
+		"README excerpt: " + truncateClean(stripReadmeNoise(readme), 3800),
 	}, "\n")
+}
+
+var (
+	readmeBadgeLinkRe = regexp.MustCompile(`\[!\[[^\]]*\]\([^)]*\)\]\([^)]*\)`)
+	readmeImageRe     = regexp.MustCompile(`!\[[^\]]*\]\([^)]*\)`)
+	readmeCommentRe   = regexp.MustCompile(`(?s)<!--.*?-->`)
+)
+
+// stripReadmeNoise removes badge images and HTML comments so token budget goes
+// strictly to substantive project documentation.
+func stripReadmeNoise(readme string) string {
+	s := readmeCommentRe.ReplaceAllString(readme, " ")
+	s = readmeBadgeLinkRe.ReplaceAllString(s, " ")
+	s = readmeImageRe.ReplaceAllString(s, " ")
+	return strings.Join(strings.Fields(s), " ")
+}
+
+// compactPatch retains hunk headers and changed lines (+/-) while dropping
+// unchanged context lines to cut commit-mining prompt tokens without losing intent.
+func compactPatch(patch string, maxRunes int) string {
+	var kept []string
+	for _, raw := range strings.Split(patch, "\n") {
+		if strings.HasPrefix(raw, "@@") || strings.HasPrefix(raw, "+") || strings.HasPrefix(raw, "-") {
+			kept = append(kept, raw)
+		}
+	}
+	if len(kept) == 0 {
+		return truncateClean(strings.Join(strings.Fields(patch), " "), maxRunes)
+	}
+	return truncateClean(strings.Join(kept, "\n"), maxRunes)
 }
 
 func projectKBEvidence(p domain.Project) string {

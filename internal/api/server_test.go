@@ -416,6 +416,18 @@ func TestWorkspaceSettingsAndKBIdentitySummaryEndpoints(t *testing.T) {
 		len(summary.TopSkills) != 2 || summary.CompiledAt.IsZero() {
 		t.Fatalf("unexpected identity summary: %+v", summary)
 	}
+
+	// Verify new KB files, AI stats, and validation on research / form-inspect endpoints.
+	filesRec := doJSONRequest(t, srv, http.MethodGet, "/api/v1/kb/files?user=alice", nil, http.StatusOK)
+	if !strings.Contains(filesRec.Body.String(), "profile.md") {
+		t.Fatalf("expected profile.md in /api/v1/kb/files: %s", filesRec.Body.String())
+	}
+	statsRec := doJSONRequest(t, srv, http.MethodGet, "/api/v1/ai/stats?user=alice", nil, http.StatusOK)
+	if !strings.Contains(statsRec.Body.String(), `"ai_mode": "pinned"`) {
+		t.Fatalf("expected pinned ai_mode in /api/v1/ai/stats: %s", statsRec.Body.String())
+	}
+	doJSONRequest(t, srv, http.MethodPost, "/api/v1/research?user=alice", map[string]any{"company": ""}, http.StatusBadRequest)
+	doJSONRequest(t, srv, http.MethodPost, "/api/v1/form/inspect?user=alice", map[string]any{"url": ""}, http.StatusBadRequest)
 }
 
 func TestSSEEventFanOut(t *testing.T) {

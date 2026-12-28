@@ -382,7 +382,7 @@ func mapFactualField(f *domain.FormField, text string, kb domain.CompiledKB, res
 	case strings.Contains(text, "salary") || strings.Contains(text, "compensation") || strings.Contains(text, "expected pay") || strings.Contains(text, "hourly rate") || strings.Contains(text, "day rate"):
 		f.MappedKBKey, f.SuggestedValue, f.Confidence = "compensation.suggestion", opts.SalarySuggestion, 0.85
 	case strings.Contains(text, "how did you hear") || strings.Contains(text, "referral source"):
-		f.MappedKBKey, f.SuggestedValue, f.Confidence = "answers.how_did_you_hear", opts.HowDidYouHear, 0.85
+		f.MappedKBKey, f.SuggestedValue, f.Confidence = "answers.how_did_you_hear", formatHowDidYouHear(opts.HowDidYouHear), 0.85
 	case strings.Contains(text, "gender") || (reEEORace.MatchString(text) && !strings.Contains(text, "race condition")) || strings.Contains(text, "ethnicity") || strings.Contains(text, "veteran") || strings.Contains(text, "disability"):
 		f.MappedKBKey = "answers.eeo"
 		if strings.EqualFold(opts.EEOPolicy, "decline") {
@@ -827,6 +827,22 @@ func JaroWinkler(a, b string) float64 {
 		}
 	}
 	return jaro + float64(prefix)*0.1*(1.0-jaro)
+}
+
+func formatHowDidYouHear(policy string) string {
+	p := strings.TrimSpace(policy)
+	switch strings.ToLower(p) {
+	case "", "leave_blank":
+		return ""
+	case "source_board":
+		return "Job board"
+	case "company_site":
+		return "Company careers page"
+	case "referral":
+		return "Referral"
+	default:
+		return p
+	}
 }
 
 func splitName(full string) (first, last string) {

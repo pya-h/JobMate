@@ -15,6 +15,7 @@ import (
 	"github.com/pya-h/JobMate/internal/browser/cdp"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
+	"github.com/pya-h/JobMate/internal/deliver/plan"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/form"
 	"github.com/pya-h/JobMate/internal/osint"
@@ -99,6 +100,11 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 		}
 	}
 
+	compiled, kbErr := s.loadOrCompileKB(ctx, ws)
+	if kbErr != nil && !opts.DisableAI {
+		s.emitWarning("research", ws.UserSlug, fmt.Sprintf("continuing without compiled kb for redaction: %v", kbErr))
+	}
+
 	sr := opts.Router
 	if sr == nil {
 		sr = s.buildSearchRouter(cfg)
@@ -106,15 +112,11 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 	req := osint.ResearchRequest{
 		CompanyName:   company,
 		CompanySlug:   slug,
-		ResidenceHint: cfg.Filters.Location.ResidenceCountry,
+		ResidenceHint: firstNonEmptyStr(cfg.Filters.Location.ResidenceCountry, compiled.Identity.ResidenceCountry),
 		AmbiguousElig: opts.AmbiguousElig,
 		Now:           nowFn,
 	}
 	if !opts.DisableAI {
-		compiled, kbErr := s.loadOrCompileKB(ctx, ws)
-		if kbErr != nil {
-			s.emitWarning("research", ws.UserSlug, fmt.Sprintf("continuing without compiled kb for redaction: %v", kbErr))
-		}
 		provs, _, _ := s.BuildProviders(cfg)
 		if len(provs) > 0 {
 			aiRouter := s.newAIRouter(ws.UserSlug, cfg, compiled.Identity, st, userID, "research:"+slug, provs...)
@@ -433,31 +435,13 @@ func (s *Service) classifyCapturedForm(
 		SolvedProblems:    solved,
 		MemoryStore:       st,
 		UserID:            userID,
-		SalarySuggestion:  formatSalarySuggestion(cfg.Compensation),
-		HowDidYouHear:     cfg.Answers.HowDidYouHear,
+		SalarySuggestion:  plan.RecommendCompensation(cfg.Compensation, cfg.Answers, nil, ""),
+		HowDidYouHear:     plan.FormatHowDidYouHear(cfg.Answers.HowDidYouHear),
 		EEOPolicy:         cfg.Answers.EEOPolicy,
 		ResumePDFPath:     resumePDF,
 		CoverLetterPath:   coverPDF,
-		ResidenceOverride: cfg.Filters.Location.ResidenceCountry,
+		ResidenceOverride: firstNonEmptyStr(cfg.Filters.Location.ResidenceCountry, compiled.Identity.ResidenceCountry),
 	})
-}
-
-func formatSalarySuggestion(c config.CompensationConfig) string {
-	if c.TargetAsk <= 0 {
-		return ""
-	}
-	cur := strings.TrimSpace(c.Currency)
-	if cur == "" {
-		cur = "USD"
-	}
-	period := strings.TrimSpace(c.Period)
-	if period == "" {
-		period = "annual"
-	}
-	if c.MinFloor > 0 && c.MinFloor < c.TargetAsk {
-		return fmt.Sprintf("%.0f-%.0f %s (%s)", c.MinFloor, c.TargetAsk, cur, period)
-	}
-	return fmt.Sprintf("%.0f %s (%s)", c.TargetAsk, cur, period)
 }
 
 func formCacheKey(jobID, applyURL string) string {

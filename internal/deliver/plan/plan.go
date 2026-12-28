@@ -209,60 +209,80 @@ func buildDeterministic(in Input) SelectionPlan {
 }
 
 func refineWithLLM(ctx context.Context, in Input, base SelectionPlan) (SelectionPlan, string, bool) {
+	validProjects := make(map[string]ProjectSelection, len(base.SelectedProjects))
+	type projSnippet struct {
+		ID      string `json:"id"`
+		Name    string `json:"n"`
+		Summary string `json:"s,omitempty"`
+	}
+	projSnippets := make([]projSnippet, 0, len(base.SelectedProjects))
+	for _, pr := range base.SelectedProjects {
+		validProjects[pr.ID] = pr
+		projSnippets = append(projSnippets, projSnippet{
+			ID:      pr.ID,
+			Name:    pr.Name,
+			Summary: clipRunes(pr.Summary, 110),
+		})
+	}
+
+	type bulletSnippet struct {
+		ID   string `json:"id"`
+		Text string `json:"t"`
+	}
 	type expMeta struct {
-		ID      string   `json:"id"`
-		Role    string   `json:"role"`
-		Bullets []string `json:"bullet_ids"`
+		ID      string          `json:"id"`
+		Role    string          `json:"role"`
+		Bullets []bulletSnippet `json:"bullets"`
 	}
 	exps := make([]expMeta, 0, len(in.KB.Experiences))
 	validBullets := make(map[string]map[string]domain.BulletFact, len(in.KB.Experiences))
 	for _, e := range in.KB.Experiences {
 		m := make(map[string]domain.BulletFact, len(e.Bullets))
-		ids := make([]string, 0, len(e.Bullets))
+		items := make([]bulletSnippet, 0, min(len(e.Bullets), 10))
 		for _, b := range e.Bullets {
 			if b.Confidentiality == domain.ConfidentialityPrivate || containsNeverClaim(b.Text, in.KB.NeverClaims) {
 				continue
 			}
 			m[b.ID] = b
-			ids = append(ids, b.ID)
+			if len(items) < 10 {
+				items = append(items, bulletSnippet{ID: b.ID, Text: clipRunes(b.Text, 110)})
+			}
 		}
 		validBullets[e.ID] = m
-		exps = append(exps, expMeta{ID: e.ID, Role: e.RoleTitle, Bullets: ids})
-	}
-	validProjects := make(map[string]ProjectSelection, len(base.SelectedProjects))
-	for _, pr := range base.SelectedProjects {
-		validProjects[pr.ID] = pr
+		exps = append(exps, expMeta{ID: e.ID, Role: e.RoleTitle, Bullets: items})
 	}
 
+	jdExcerpt := strings.TrimSpace(in.Job.DescriptionSections.MustHave)
+	if jdExcerpt == "" {
+		jdExcerpt = strings.TrimSpace(in.Job.RawDescription)
+	}
 	promptPayload := map[string]any{
-		"target_role": in.Job.Title,
-		"company":     in.Job.Company,
-		"skills":      base.MatchedKeywords,
-		"experiences": exps,
-		"project_ids": func() []string {
-			ids := make([]string, 0, len(base.SelectedProjects))
-			for _, pr := range base.SelectedProjects {
-				ids = append(ids, pr.ID)
-			}
-			return ids
-		}(),
+		"target_role":     in.Job.Title,
+		"company":         in.Job.Company,
+		"required_skills": in.Job.RequiredSkills,
+		"matched_skills":  base.MatchedKeywords,
+		"jd_excerpt":      clipRunes(jdExcerpt, 450),
+		"experiences":     exps,
+		"projects":        projSnippets,
 	}
 	rawPayload, err := json.Marshal(promptPayload)
 	if err != nil {
 		return base, "", false
 	}
 
-	sys := "Return ONLY compact JSON matching {target_role_title, focus_line, summary_lines, experience_bullets:{exp_id:[bullet_id]}, selected_project_ids:[id]}. Use ONLY the provided IDs. Never invent skills, metrics, or claims. Keep prose concise and concrete."
+	sys := "Return ONLY compact JSON matching {target_role_title, focus_line, summary_lines, experience_bullets:{exp_id:[bullet_id]}, selected_project_ids:[id]}. Pick the most relevant bullet IDs and project IDs using their snippets (t/s) against jd_excerpt and required_skills. Use ONLY provided IDs. Never invent skills, metrics, or claims."
 	if len(in.NegativeConstraints) > 0 {
-		sys += " Avoid these patterns: " + strings.Join(in.NegativeConstraints, "; ") + "."
+		sys += " Avoid: " + strings.Join(in.NegativeConstraints, "; ") + "."
 	}
 	sys += voiceGuidanceSuffix(in.KB)
 
+	schema := []byte(`{"type":"object","properties":{"target_role_title":{"type":"string"},"focus_line":{"type":"string"},"summary_lines":{"type":"array","items":{"type":"string"}},"experience_bullets":{"type":"object"},"selected_project_ids":{"type":"array","items":{"type":"string"}}}}`)
 	resp, err := in.Router.Generate(ctx, provider.GenerateRequest{
-		Tier:      domain.TierStandard,
-		System:    sys,
-		Prompt:    string(rawPayload),
-		MaxTokens: 450,
+		Tier:       domain.TierStandard,
+		System:     sys,
+		Prompt:     string(rawPayload),
+		JSONSchema: schema,
+		MaxTokens:  400,
 	})
 	if err != nil {
 		return base, "", false
@@ -884,10 +904,43 @@ func buildAnswers(kb domain.CompiledKB, job domain.NormalizedJob, form *domain.C
 	return out
 }
 
+func clipRunes(s string, maxRunes int) string {
+	clean := strings.Join(strings.Fields(s), " ")
+	r := []rune(clean)
+	if len(r) <= maxRunes {
+		return clean
+	}
+	if maxRunes <= 3 {
+		return string(r[:maxRunes])
+	}
+	return strings.TrimSpace(string(r[:maxRunes-3])) + "..."
+}
+
+// FormatHowDidYouHear translates config policy enum tokens into human-friendly
+// form values so enum names like "source_board" are never typed into employer forms.
+func FormatHowDidYouHear(policy string) string {
+	p := strings.TrimSpace(policy)
+	switch strings.ToLower(p) {
+	case "", "leave_blank":
+		return ""
+	case "source_board":
+		return "Job board"
+	case "company_site":
+		return "Company careers page"
+	case "referral":
+		return "Referral"
+	default:
+		return p
+	}
+}
+
 // RecommendCompensation formats a grounded salary answer converted to the
 // requested period (annual, monthly, or hourly) and answer style.
 func RecommendCompensation(compCfg config.CompensationConfig, ansCfg config.AnswersConfig, jobComp *domain.CompensationRange, question string) string {
 	style := strings.ToLower(strings.TrimSpace(ansCfg.SalaryAnswerStyle))
+	if style == "leave_blank" {
+		return ""
+	}
 	if style == "negotiable_text" {
 		return "Open to discussing compensation based on full role scope and contract structure."
 	}
@@ -933,8 +986,14 @@ func RecommendCompensation(compCfg config.CompensationConfig, ansCfg config.Answ
 	if ask == 0 {
 		ask = floor
 	}
-	if style == "single_ask" {
+	if style == "single_ask" || style == "ask_only" {
 		return fmt.Sprintf("%.0f %s/%s", ask, cur, periodShort(targetPeriod))
+	}
+	if style == "range_only" {
+		if marketMin > 0 && marketMax > 0 {
+			return fmt.Sprintf("%.0f-%.0f %s/%s", marketMin, marketMax, cur, periodShort(targetPeriod))
+		}
+		return fmt.Sprintf("%.0f-%.0f %s/%s", ask*0.90, ask*1.10, cur, periodShort(targetPeriod))
 	}
 	// Never expose private MinFloor as a public "Market range".
 	if marketMin > 0 && marketMax > 0 {
@@ -1091,8 +1150,8 @@ func resolveAnswerFromKB(kb domain.CompiledKB, job domain.NormalizedJob, questio
 			return v, "identity:links.portfolio", true
 		}
 	case strings.Contains(ql, "how did you hear"):
-		if cfg.Answers.HowDidYouHear != "" {
-			return cfg.Answers.HowDidYouHear, "config:answers.how_did_you_hear", true
+		if v := FormatHowDidYouHear(cfg.Answers.HowDidYouHear); v != "" {
+			return v, "config:answers.how_did_you_hear", true
 		}
 	case strings.Contains(ql, "gender") || (planEEORaceRE.MatchString(ql) && !strings.Contains(ql, "race condition")) || strings.Contains(ql, "ethnicity") || strings.Contains(ql, "veteran") || strings.Contains(ql, "disability"):
 		if strings.EqualFold(cfg.Answers.EEOPolicy, "decline") {

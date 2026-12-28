@@ -214,12 +214,16 @@ func TestHandoffPreservesMetadataAndAwaitingStatus(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := WriteHandoff(dir, HandoffPayload{
-		Slug:           "acme-1",
-		JobID:          "job-meta-1",
-		Title:          "Senior Go Engineer",
-		Company:        "Acme Corp",
-		ATSScore:       91,
-		RequiredSkills: []string{"Go", "PostgreSQL"},
+		Slug:              "acme-1",
+		JobID:             "job-meta-1",
+		Title:             "Senior Go Engineer",
+		Company:           "Acme Corp",
+		ATSType:           "greenhouse",
+		HasOwnWordsClause: true,
+		ATSScore:          91,
+		MatchedKeywords:   []string{"Go (Golang)"},
+		RequiredSkills:    []string{"Go", "PostgreSQL"},
+		Answers:           json.RawMessage(`[{"field_id":"q1","answer":"yes"}]`),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +257,7 @@ func TestHandoffPreservesMetadataAndAwaitingStatus(t *testing.T) {
 	if hp.Status != "AWAITING_APPROVAL" {
 		t.Fatalf("expected Status=AWAITING_APPROVAL, got %q", hp.Status)
 	}
-	if hp.JobID != "job-meta-1" || hp.Company != "Acme Corp" || hp.ATSScore != 91 || len(hp.RequiredSkills) != 2 {
+	if hp.JobID != "job-meta-1" || hp.Company != "Acme Corp" || hp.ATSType != "greenhouse" || hp.ATSScore != 91 || len(hp.RequiredSkills) != 2 || len(hp.MatchedKeywords) != 1 || len(hp.Answers) == 0 || len(hp.Fields) == 0 {
 		t.Fatalf("expected existing handoff metadata preserved, got %+v", hp)
 	}
 	if len(hp.PrefillFields) != 1 || hp.PrefillFields[0].Selector != `[id=":r1:"]` {

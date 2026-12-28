@@ -17,6 +17,7 @@ import (
 
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/pdfextract"
 	"github.com/pya-h/JobMate/internal/ports"
 )
 
@@ -50,7 +51,7 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 	compiledPath := filepath.Join(stateDir, "compiled_kb.json")
 	prev, hasPrev := loadCompiledIfPresent(compiledPath)
 
-	rawFiles, fileHashes, err := walkKBFiles(kbDir)
+	rawFiles, fileHashes, err := walkKBFiles(ctx, kbDir)
 	if err != nil {
 		return CompileResult{}, err
 	}
@@ -196,14 +197,19 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 }
 
 // WalkKBFiles exposes the same traversal Compile uses: KB source documents
-// (.md/.html/.htm/.txt) with imports/, templates/, dotfiles, and symlinks
+// (.md/.html/.htm/.txt/.pdf) with imports/, templates/, dotfiles, and symlinks
 // excluded. It returns file contents keyed by slash-relative path plus a
 // BLAKE3 hash per file.
 func WalkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
-	return walkKBFiles(kbDir)
+	return walkKBFiles(context.Background(), kbDir)
 }
 
-func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
+// WalkKBFilesContext is the context-aware variant of WalkKBFiles.
+func WalkKBFilesContext(ctx context.Context, kbDir string) ([]ports.RawKBFile, map[string]string, error) {
+	return walkKBFiles(ctx, kbDir)
+}
+
+func walkKBFiles(ctx context.Context, kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 	files := make([]ports.RawKBFile, 0)
 	hashes := make(map[string]string)
 
@@ -235,7 +241,8 @@ func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 			return nil
 		}
 		lower := strings.ToLower(d.Name())
-		if !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") && !strings.HasSuffix(lower, ".txt") {
+		isPDF := strings.HasSuffix(lower, ".pdf")
+		if !isPDF && !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") && !strings.HasSuffix(lower, ".txt") {
 			return nil
 		}
 		data, err := os.ReadFile(path)
@@ -243,10 +250,21 @@ func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 			return fmt.Errorf("read kb file %s: %w", rel, err)
 		}
 		relSlash := filepath.ToSlash(rel)
-		hashes[relSlash] = compute.HashBLAKE3Hex(data)
+		rawHash := compute.HashBLAKE3Hex(data)
+		content := data
+		if isPDF {
+			ext, pErr := pdfextract.Extract(ctx, data)
+			if pErr != nil || strings.TrimSpace(ext.Text) == "" {
+				// Record the hash so unreadable or scanned PDFs do not trigger repeated parsing on warm runs.
+				hashes[relSlash] = rawHash
+				return nil //nolint:nilerr // unreadable/scanned PDFs are skipped gracefully after hashing
+			}
+			content = []byte(ext.Text)
+		}
+		hashes[relSlash] = rawHash
 		files = append(files, ports.RawKBFile{
 			RelPath: relSlash,
-			Content: data,
+			Content: content,
 		})
 		return nil
 	})

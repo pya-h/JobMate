@@ -133,10 +133,10 @@ func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummar
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
 		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("skipping postgres KB sync: %v", dbErr))
-		return s.collectKBWithStore(ctx, userSlug, true, nil, 0, true)
+		return s.collectKBWithStore(ctx, userSlug, true, true, nil, 0, true)
 	}
 	if st == nil {
-		return s.collectKBWithStore(ctx, userSlug, true, nil, 0, true)
+		return s.collectKBWithStore(ctx, userSlug, true, true, nil, 0, true)
 	}
 	if owned {
 		defer st.Close()
@@ -148,17 +148,17 @@ func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummar
 	var out CollectSummary
 	err = s.withWorkspaceLock(ctx, st, user.ID, ws.UserSlug, func() error {
 		var cErr error
-		out, cErr = s.collectKBWithStore(ctx, userSlug, true, st, user.ID, true)
+		out, cErr = s.collectKBWithStore(ctx, userSlug, true, true, st, user.ID, true)
 		return cErr
 	})
 	return out, err
 }
 
 func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowAutoMine bool, st ports.Store, userID int64) (CollectSummary, error) {
-	return s.collectKBWithStore(ctx, userSlug, allowAutoMine, st, userID, false)
+	return s.collectKBWithStore(ctx, userSlug, allowAutoMine, false, st, userID, false)
 }
 
-func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allowAutoMine bool, st ports.Store, userID int64, dbChecked bool) (CollectSummary, error) {
+func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allowAutoMine, runAIFinalize bool, st ports.Store, userID int64, dbChecked bool) (CollectSummary, error) {
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return CollectSummary{}, err
@@ -172,19 +172,19 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 		return CollectSummary{}, fmt.Errorf("compile kb: %w", err)
 	}
 
-	// AI final-analysis phase: review the parsed data and raw files, extract
-	// identity/project facts the parser missed, and queue gap questions.
-	// Applied changes are folded back through a recompile so DB sync and
-	// auto-mine see finalized data. AI problems never fail the collect.
-	applied, aErr := s.finalizeKBWithAI(ctx, ws, cfg, st, userID, res)
-	if aErr != nil {
-		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("ai kb finalize incomplete: %v", aErr))
-	}
-	if applied {
-		if res2, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr != nil {
-			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("recompile after ai kb finalize: %v", cErr))
-		} else {
-			res = res2
+	// AI final-analysis phase runs only on explicit collection/upload passes,
+	// never during incremental post-mutation syncs like add-fact or project edits.
+	if runAIFinalize {
+		applied, aErr := s.finalizeKBWithAI(ctx, ws, cfg, st, userID, res)
+		if aErr != nil {
+			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("ai kb finalize incomplete: %v", aErr))
+		}
+		if applied {
+			if res2, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr != nil {
+				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("recompile after ai kb finalize: %v", cErr))
+			} else {
+				res = res2
+			}
 		}
 	}
 
@@ -346,6 +346,31 @@ func hasImportableFile(paths []string) bool {
 	return false
 }
 
+// KBFileInfo describes one document in the workspace KB source tree.
+type KBFileInfo struct {
+	Path      string `json:"path"`
+	SizeBytes int    `json:"size_bytes"`
+}
+
+func (s *Service) ListKBFiles(ctx context.Context, userSlug string) ([]KBFileInfo, error) {
+	ws, _, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return nil, err
+	}
+	rawFiles, _, err := kb.WalkKBFilesContext(ctx, ws.KBDir)
+	if err != nil {
+		return nil, fmt.Errorf("list kb files: %w", err)
+	}
+	out := make([]KBFileInfo, 0, len(rawFiles))
+	for _, f := range rawFiles {
+		out = append(out, KBFileInfo{
+			Path:      f.RelPath,
+			SizeBytes: len(f.Content),
+		})
+	}
+	return out, nil
+}
+
 func (s *Service) LintKB(ctx context.Context, userSlug string) (kb.LintReport, error) {
 	ws, _, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
@@ -460,7 +485,7 @@ func (s *Service) ResetKB(ctx context.Context, userSlug string, wipeKB bool) err
 		if err := kb.Reset(ws, wipeKB); err != nil {
 			return fmt.Errorf("reset kb: %w", err)
 		}
-		for _, marker := range []string{"miner_state.json", dbSyncMarkerFile} {
+		for _, marker := range []string{"miner_state.json", dbSyncMarkerFile, kbFinalizeStateFile} {
 			if err := os.Remove(filepath.Join(ws.StateDir, marker)); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("remove %s: %w", marker, err)
 			}
@@ -485,7 +510,7 @@ func (s *Service) ResetKB(ctx context.Context, userSlug string, wipeKB bool) err
 	})
 }
 
-func (s *Service) StageKBFile(userSlug, relName string, r io.Reader) (string, error) {
+func (s *Service) StageKBFile(ctx context.Context, userSlug, relName string, r io.Reader) (string, error) {
 	ws, _, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return "", err
@@ -493,7 +518,7 @@ func (s *Service) StageKBFile(userSlug, relName string, r io.Reader) (string, er
 	if err := ws.EnsureDirs(); err != nil {
 		return "", fmt.Errorf("ensure dirs: %w", err)
 	}
-	rel, err := kb.StageFile(ws.StagingDir, relName, r, kb.DefaultUploadLimits())
+	rel, err := kb.StageFileContext(ctx, ws.StagingDir, relName, r, kb.DefaultUploadLimits())
 	if err != nil {
 		return "", fmt.Errorf("stage kb file: %w", err)
 	}
@@ -560,7 +585,7 @@ func (s *Service) CommitStagedKB(ctx context.Context, userSlug string) ([]string
 				return fmt.Errorf("auto-import staged files: %w", impErr)
 			}
 		}
-		summary, cErr = s.collectKBWithStore(ctx, userSlug, true, st, userID, true)
+		summary, cErr = s.collectKBWithStore(ctx, userSlug, true, true, st, userID, true)
 		return cErr
 	})
 	return moved, summary, err
@@ -597,7 +622,7 @@ func (s *Service) UploadKBZip(ctx context.Context, userSlug, zipPath string) ([]
 	)
 	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
 		var zErr error
-		written, zErr = kb.ExtractZipUpload(zipPath, ws.KBDir, kb.DefaultUploadLimits())
+		written, zErr = kb.ExtractZipUploadContext(ctx, zipPath, ws.KBDir, kb.DefaultUploadLimits())
 		if zErr != nil {
 			return fmt.Errorf("extract zip kb: %w", zErr)
 		}
@@ -606,7 +631,7 @@ func (s *Service) UploadKBZip(ctx context.Context, userSlug, zipPath string) ([]
 				return fmt.Errorf("auto-import uploaded archive files: %w", impErr)
 			}
 		}
-		summary, zErr = s.collectKBWithStore(ctx, userSlug, true, st, userID, true)
+		summary, zErr = s.collectKBWithStore(ctx, userSlug, true, true, st, userID, true)
 		return zErr
 	})
 	return written, summary, err
@@ -719,7 +744,7 @@ func (s *Service) AnswerQuestion(ctx context.Context, userSlug, id, answer strin
 			if err := kb.AppendLearnedFact(ws.KBDir, fact, confirmed, time.Now().UTC()); err != nil {
 				return fmt.Errorf("append learned fact: %w", err)
 			}
-			if _, err := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); err != nil {
+			if _, err := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); err != nil {
 				return fmt.Errorf("sync kb after answer: %w", err)
 			}
 		}

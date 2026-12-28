@@ -688,7 +688,7 @@ func (s *Service) resolveBriefForJob(
 	req := osint.ResearchRequest{
 		CompanyName:   job.Company,
 		CompanySlug:   job.CompanySlug,
-		ResidenceHint: cfg.Filters.Location.ResidenceCountry,
+		ResidenceHint: firstNonEmptyStr(cfg.Filters.Location.ResidenceCountry, identity.ResidenceCountry),
 		Now:           nowFn,
 	}
 	if rt := s.newAIRouter(ws.UserSlug, cfg, identity, st, userID, "osint:"+job.CompanySlug); rt != nil {

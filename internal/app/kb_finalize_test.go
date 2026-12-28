@@ -344,3 +344,62 @@ func TestUpsertPendingQuestionJSONAppendsDistinct(t *testing.T) {
 		t.Fatalf("entries = %d, want 3", len(qs))
 	}
 }
+
+func TestKBClipIsUTF8SafeAndUsesASCIIEllipsis(t *testing.T) {
+	// Multi-byte runes must never be split mid-sequence, and ellipsis must stay ASCII.
+	src := "αβγδεζηθικλμνξοπ"
+	got := kbClip(src, 5)
+	if got != "αβγδε..." {
+		t.Fatalf("kbClip(%q, 5) = %q, want %q", src, got, "αβγδε...")
+	}
+	if strings.Contains(got, "…") {
+		t.Fatalf("kbClip must not emit U+2026 ellipsis: %q", got)
+	}
+}
+
+func TestRunKBFinalizeIncrementalSkipsUnchangedFiles(t *testing.T) {
+	root := t.TempDir()
+	svc := NewService(Options{WorkspacesRoot: root, Getenv: func(string) string { return "" }})
+	ws, err := workspace.Resolve(root, "inc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ws.KBDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ws.StateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws.KBDir, "profile.md"), []byte("## Identity\nFull Name: Jordan Inc\nEmail: j@example.test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(ws.KBDir, "learned-facts.md"), []byte("- auto fact\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	compiled := domain.CompiledKB{Identity: domain.Identity{FullName: "Jordan Inc", Email: "j@example.test"}}
+	stub := &kbFinalizeStubRouter{responses: []string{
+		`{}`,
+		`{}`,
+		`{}`,
+	}}
+	st := loadKBFinalizeState(ws.StateDir)
+	if _, err := svc.runKBFinalizeIncremental(context.Background(), ws, compiled, stub, &st, true); err != nil {
+		t.Fatalf("first incremental run: %v", err)
+	}
+	// Pass 1 reviews profile.md (skipping generated learned-facts.md), Pass 2 reviews compiled JSON.
+	if len(stub.requests) != 2 {
+		t.Fatalf("first run calls = %d, want 2", len(stub.requests))
+	}
+	if strings.Contains(stub.requests[0].Prompt, "learned-facts.md") {
+		t.Fatalf("generated file learned-facts.md should be skipped in raw file review")
+	}
+
+	// Second run with unchanged files must skip Pass 1 completely (only 1 call if invoked directly).
+	st2 := loadKBFinalizeState(ws.StateDir)
+	if _, err := svc.runKBFinalizeIncremental(context.Background(), ws, compiled, stub, &st2, true); err != nil {
+		t.Fatalf("second incremental run: %v", err)
+	}
+	if len(stub.requests) != 3 {
+		t.Fatalf("second run calls = %d, want 3 (only compiled pass, 0 raw-file batches)", len(stub.requests))
+	}
+}

@@ -3,6 +3,7 @@ package kb
 import (
 	"archive/zip"
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/pdfextract"
 	"github.com/pya-h/JobMate/internal/workspace"
 )
 
@@ -39,6 +41,27 @@ var allowedKBExts = map[string]bool{
 	".txt":  true,
 	".csv":  true,
 	".json": true,
+	".pdf":  true,
+}
+
+func validateKBContent(ctx context.Context, relName string, data []byte, op string) error {
+	if strings.EqualFold(filepath.Ext(relName), ".pdf") {
+		if !pdfextract.IsPDFHeader(data) {
+			return domain.NewError(domain.ErrKindValidationFailed, op, fmt.Sprintf("invalid PDF header: %s", relName), domain.ErrValidationFailed)
+		}
+		ext, err := pdfextract.Extract(ctx, data)
+		if err != nil {
+			return domain.NewError(domain.ErrKindValidationFailed, op, fmt.Sprintf("unreadable PDF %s: %v", relName, err), domain.ErrValidationFailed)
+		}
+		if strings.TrimSpace(ext.Text) == "" {
+			return domain.NewError(domain.ErrKindValidationFailed, op, fmt.Sprintf("PDF contains no selectable text: %s", relName), domain.ErrValidationFailed)
+		}
+		return nil
+	}
+	if !utf8.Valid(data) {
+		return domain.NewError(domain.ErrKindValidationFailed, op, fmt.Sprintf("file must be valid UTF-8: %s", relName), domain.ErrValidationFailed)
+	}
+	return nil
 }
 
 // KBExtAllowed reports whether relPath carries an extension the KB pipeline can
@@ -64,6 +87,10 @@ func ValidateKBRelPath(relPath string) error {
 // extensions are silently skipped (empty rel path, nil error) so one bad upload
 // never fails the batch.
 func StageFile(stagingDir, relName string, r io.Reader, limits UploadLimits) (string, error) {
+	return StageFileContext(context.Background(), stagingDir, relName, r, limits)
+}
+
+func StageFileContext(ctx context.Context, stagingDir, relName string, r io.Reader, limits UploadLimits) (string, error) {
 	if limits.MaxFileBytes <= 0 {
 		limits = DefaultUploadLimits()
 	}
@@ -84,8 +111,8 @@ func StageFile(stagingDir, relName string, r io.Reader, limits UploadLimits) (st
 	if int64(len(data)) > limits.MaxFileBytes {
 		return "", domain.NewError(domain.ErrKindValidationFailed, "kb.StageFile", "file exceeds max size limit", domain.ErrValidationFailed)
 	}
-	if !utf8.Valid(data) {
-		return "", domain.NewError(domain.ErrKindValidationFailed, "kb.StageFile", "file must be valid UTF-8", domain.ErrValidationFailed)
+	if err := validateKBContent(ctx, relName, data, "kb.StageFile"); err != nil {
+		return "", err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 		return "", fmt.Errorf("create staging dir: %w", err)
@@ -261,6 +288,10 @@ const maxZipCompressionRatio = 100
 // ExtractZipUpload safely unpacks a KB archive into kbDir with zip-slip,
 // symlink, extension-allowlist, UTF-8, and zip-bomb protections.
 func ExtractZipUpload(zipPath, kbDir string, limits UploadLimits) (paths []string, retErr error) {
+	return ExtractZipUploadContext(context.Background(), zipPath, kbDir, limits)
+}
+
+func ExtractZipUploadContext(ctx context.Context, zipPath, kbDir string, limits UploadLimits) (paths []string, retErr error) {
 	if limits.MaxFiles <= 0 || limits.MaxFileBytes <= 0 || limits.MaxTotalBytes <= 0 {
 		limits = DefaultUploadLimits()
 	}
@@ -280,7 +311,7 @@ func ExtractZipUpload(zipPath, kbDir string, limits UploadLimits) (paths []strin
 			retErr = fmt.Errorf("close zip archive: %w", closeErr)
 		}
 	}()
-	return extractZipReader(&zr.Reader, kbDir, limits)
+	return extractZipReader(ctx, &zr.Reader, kbDir, limits)
 }
 
 func ExtractZipBytes(data []byte, kbDir string, limits UploadLimits) ([]string, error) {
@@ -294,10 +325,10 @@ func ExtractZipBytes(data []byte, kbDir string, limits UploadLimits) ([]string, 
 	if err != nil {
 		return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "invalid zip archive", err)
 	}
-	return extractZipReader(zr, kbDir, limits)
+	return extractZipReader(context.Background(), zr, kbDir, limits)
 }
 
-func extractZipReader(zr *zip.Reader, kbDir string, limits UploadLimits) ([]string, error) {
+func extractZipReader(ctx context.Context, zr *zip.Reader, kbDir string, limits UploadLimits) ([]string, error) {
 	// Validate the entire archive before writing any file so malicious entries
 	// leave kbDir completely untouched.
 	type plannedFile struct {
@@ -354,8 +385,8 @@ func extractZipReader(zr *zip.Reader, kbDir string, limits UploadLimits) ([]stri
 		if totalBytes > limits.MaxTotalBytes {
 			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "archive exceeds max total decompressed size", domain.ErrValidationFailed)
 		}
-		if !utf8.Valid(content) {
-			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", fmt.Sprintf("entry is not valid UTF-8: %s", f.Name), domain.ErrValidationFailed)
+		if err := validateKBContent(ctx, f.Name, content, "kb.ExtractZip"); err != nil {
+			return nil, err
 		}
 
 		targetRel := filepath.ToSlash(filepath.Clean(f.Name))

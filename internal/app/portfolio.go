@@ -291,7 +291,7 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 
 	if sum.ProjectsAdded > 0 || sum.ProblemsAdded > 0 {
 		// Recompile without re-triggering recursive auto-mining.
-		if _, err := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); err != nil {
+		if _, err := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); err != nil {
 			return sum, err
 		}
 	}
@@ -442,7 +442,7 @@ func (s *Service) AddProudProject(ctx context.Context, userSlug string, p domain
 				return fmt.Errorf("upsert proud project db: %w", dErr)
 			}
 		}
-		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); cErr != nil {
+		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); cErr != nil {
 			return cErr
 		}
 		return nil
@@ -521,7 +521,7 @@ func (s *Service) EditProudProject(ctx context.Context, userSlug, idOrTitle stri
 				return fmt.Errorf("upsert proud project db: %w", dErr)
 			}
 		}
-		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); cErr != nil {
+		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); cErr != nil {
 			return cErr
 		}
 		return nil
@@ -563,7 +563,7 @@ func (s *Service) RemoveProudProject(ctx context.Context, userSlug, idOrTitle st
 				return fmt.Errorf("delete proud project db: %w", dErr)
 			}
 		}
-		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); cErr != nil {
+		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); cErr != nil {
 			return cErr
 		}
 		return nil
@@ -634,7 +634,7 @@ func (s *Service) AddSolvedProblem(ctx context.Context, userSlug string, p domai
 				return fmt.Errorf("upsert solved problem db: %w", dErr)
 			}
 		}
-		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); cErr != nil {
+		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); cErr != nil {
 			return cErr
 		}
 		return nil
@@ -719,7 +719,7 @@ func (s *Service) EditSolvedProblem(ctx context.Context, userSlug, idOrTitle str
 				return fmt.Errorf("upsert solved problem db: %w", dErr)
 			}
 		}
-		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); cErr != nil {
+		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); cErr != nil {
 			return cErr
 		}
 		return nil
@@ -761,7 +761,7 @@ func (s *Service) RemoveSolvedProblem(ctx context.Context, userSlug, idOrTitle s
 				return fmt.Errorf("delete solved problem db: %w", dErr)
 			}
 		}
-		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, st, userID, true); cErr != nil {
+		if _, cErr := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); cErr != nil {
 			return cErr
 		}
 		return nil

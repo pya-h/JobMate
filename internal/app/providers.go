@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/bench"
 	"github.com/pya-h/JobMate/internal/ai/cli_agent"
@@ -325,6 +326,71 @@ func (s *Service) BenchProviders(ctx context.Context, userSlug string) ([]bench.
 	out := make([]bench.ProviderBenchResult, 0, len(provs))
 	for _, p := range provs {
 		out = append(out, bench.RunSuite(ctx, p))
+	}
+	return out, nil
+}
+
+// AIStatsSummary aggregates provider readiness, today's token ledger, and humanizer learning counts.
+type AIStatsSummary struct {
+	UserSlug         string `json:"user_slug"`
+	AIMode           string `json:"ai_mode"`
+	PinnedModel      string `json:"pinned_model,omitempty"`
+	CouncilEnabled   bool   `json:"council_enabled"`
+	CouncilTrigger   string `json:"council_trigger"`
+	ActiveProviders  int    `json:"active_providers"`
+	TotalProviders   int    `json:"total_providers"`
+	CallsToday       int    `json:"calls_today"`
+	CloudTokensToday int64  `json:"cloud_tokens_today"`
+	LocalTokensToday int64  `json:"local_tokens_today"`
+	LearnedTells     int    `json:"learned_tells"`
+	DBConnected      bool   `json:"db_connected"`
+}
+
+func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSummary, error) {
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return AIStatsSummary{}, err
+	}
+	_, infos, _ := s.BuildProviders(cfg)
+	activeCnt := 0
+	for _, info := range infos {
+		if info.Active {
+			activeCnt++
+		}
+	}
+	out := AIStatsSummary{
+		UserSlug:        ws.UserSlug,
+		AIMode:          string(cfg.AI.Mode),
+		PinnedModel:     cfg.AI.PinnedModel,
+		CouncilEnabled:  cfg.AI.Council.Enabled,
+		CouncilTrigger:  string(cfg.AI.Council.Trigger),
+		ActiveProviders: activeCnt,
+		TotalProviders:  len(infos),
+	}
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil || st == nil {
+		return out, nil
+	}
+	if owned {
+		defer st.Close()
+	}
+	user, found, fErr := st.FindUser(ctx, ws.UserSlug)
+	if fErr != nil || !found {
+		return out, nil
+	}
+	out.DBConnected = true
+	dayStart := time.Now().UTC().Truncate(24 * time.Hour)
+	if ais, ok := st.(ports.AIStore); ok {
+		if sum, sErr := ais.SummarizeAICallsSince(ctx, user.ID, dayStart); sErr == nil {
+			out.CallsToday = sum.Calls
+			out.CloudTokensToday = sum.CloudTokens
+			out.LocalTokensToday = sum.LocalTokens
+		}
+	}
+	if hs, ok := st.(ports.HumanizerStore); ok {
+		if tells, tErr := hs.ListActiveLearnedAITells(ctx, user.ID); tErr == nil {
+			out.LearnedTells = len(tells)
+		}
 	}
 	return out, nil
 }

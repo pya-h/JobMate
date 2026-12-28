@@ -106,6 +106,15 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) handleAIStats(w http.ResponseWriter, r *http.Request) {
+	stats, err := s.svc.GetAIStats(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, stats)
+}
+
 func (s *Server) handleTestProviders(w http.ResponseWriter, r *http.Request) {
 	res, err := s.svc.TestProviders(r.Context(), s.userSlug(r))
 	if err != nil {
@@ -160,6 +169,15 @@ func (s *Server) handleKBLint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
+func (s *Server) handleKBListFiles(w http.ResponseWriter, r *http.Request) {
+	files, err := s.svc.ListKBFiles(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
 func (s *Server) handleKBIdentitySummary(w http.ResponseWriter, r *http.Request) {
 	sum, err := s.svc.GetKBIdentitySummary(r.Context(), s.userSlug(r))
 	if err != nil {
@@ -183,7 +201,7 @@ func (s *Server) handleUpdateWorkspaceSettings(w http.ResponseWriter, r *http.Re
 	if !ok {
 		return
 	}
-	view, err := s.svc.UpdateWorkspaceSettings(s.userSlug(r), patch)
+	view, err := s.svc.UpdateWorkspaceSettings(r.Context(), s.userSlug(r), patch)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -266,7 +284,7 @@ func (s *Server) handleKBStageFile(w http.ResponseWriter, r *http.Request) {
 		}
 		reader = r.Body
 	}
-	saved, err := s.svc.StageKBFile(s.userSlug(r), relName, reader)
+	saved, err := s.svc.StageKBFile(r.Context(), s.userSlug(r), relName, reader)
 	if err != nil {
 		if isMaxBytesErr(err) {
 			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds maximum allowed size")
@@ -840,6 +858,55 @@ func (s *Server) handleDigest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, dig)
+}
+
+func (s *Server) handleResearchCompany(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Company       string `json:"company"`
+		ForceRefresh  bool   `json:"force_refresh"`
+		AmbiguousElig bool   `json:"ambiguous_elig"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(body.Company) == "" {
+		writeError(w, http.StatusBadRequest, "missing_company", "company name is required")
+		return
+	}
+	res, err := s.svc.ResearchCompany(r.Context(), s.userSlug(r), strings.TrimSpace(body.Company), app.ResearchOptions{
+		ForceRefresh:  body.ForceRefresh,
+		AmbiguousElig: body.AmbiguousElig,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}
+
+func (s *Server) handleInspectForm(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		URL          string `json:"url"`
+		ForceRefresh bool   `json:"force_refresh"`
+		CanaryOnly   bool   `json:"canary_only"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(body.URL) == "" {
+		writeError(w, http.StatusBadRequest, "missing_url", "form url is required")
+		return
+	}
+	res, err := s.svc.InspectForm(r.Context(), s.userSlug(r), strings.TrimSpace(body.URL), app.FormInspectOptions{
+		ForceRefresh: body.ForceRefresh,
+		CanaryOnly:   body.CanaryOnly,
+		NoBrowser:    true,
+	})
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleProcessJob(w http.ResponseWriter, r *http.Request) {

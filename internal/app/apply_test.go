@@ -164,6 +164,9 @@ func TestRunBatchFourLocalFormsAndApproveAndPrep(t *testing.T) {
 	if autoRep.RejectedCount != 1 || autoRep.RejectedByReason["disqualifier:us_citizens_only"] != 1 {
 		t.Fatalf("expected offline rejected summary populated, got %+v", autoRep.RejectedByReason)
 	}
+	if autoRep.DeterministicSaved != 1 {
+		t.Fatalf("expected DeterministicSaved=1 for deterministic-prepared bundle, got %d", autoRep.DeterministicSaved)
+	}
 
 	// Calibrated GeneratePrep pulls stored role skills and assessment hints.
 	calPrep, err := svc.GeneratePrep(context.Background(), "batcher", autoRep.AppliedSlugs[0])

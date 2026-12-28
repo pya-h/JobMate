@@ -43,17 +43,24 @@ type HandoffPayload struct {
 	JobID                    string             `json:"job_id,omitempty"`
 	Title                    string             `json:"title,omitempty"`
 	Company                  string             `json:"company,omitempty"`
+	ATSType                  string             `json:"ats_type,omitempty"`
 	ApplyURL                 string             `json:"apply_url"`
 	CompanyURL               string             `json:"company_url,omitempty"`
 	Status                   string             `json:"status"`
 	Blocker                  domain.BlockerCode `json:"blocker"`
 	BlockerDetail            string             `json:"blocker_detail"`
+	HasOwnWordsClause        bool               `json:"has_own_words_clause,omitempty"`
 	HasAIDirectedInstruction bool               `json:"has_ai_directed_instruction,omitempty"`
+	IncludeCoverLetter       bool               `json:"include_cover_letter,omitempty"`
 	ATSScore                 int                `json:"ats_score,omitempty"`
 	QAPassed                 *bool              `json:"qa_passed,omitempty"`
+	MatchedKeywords          []string           `json:"matched_keywords,omitempty"`
 	RequiredSkills           []string           `json:"required_skills,omitempty"`
 	Files                    HandoffFiles       `json:"files"`
 	PrefillFields            []PrefillField     `json:"prefill_fields,omitempty"`
+	Fields                   json.RawMessage    `json:"fields,omitempty"`
+	Answers                  json.RawMessage    `json:"answers,omitempty"`
+	GeneratedAt              *time.Time         `json:"generated_at,omitempty"`
 }
 
 // Policy configures execution guards.
@@ -541,14 +548,18 @@ func makeHandoff(bundleDir string, req Request, status string, blocker domain.Bl
 		JobID:                    firstNonEmpty(req.JobID, existing.JobID),
 		Title:                    firstNonEmpty(req.Title, existing.Title),
 		Company:                  firstNonEmpty(req.Company, existing.Company),
+		ATSType:                  existing.ATSType,
 		ApplyURL:                 firstNonEmpty(req.ApplyURL, existing.ApplyURL),
 		CompanyURL:               firstNonEmpty(req.CompanyURL, existing.CompanyURL),
 		Status:                   status,
 		Blocker:                  blocker,
 		BlockerDetail:            detail,
+		HasOwnWordsClause:        req.Capture.Schema.HasOwnWordsClause || existing.HasOwnWordsClause,
 		HasAIDirectedInstruction: req.Capture.Schema.HasAIDirectedInstruction || existing.HasAIDirectedInstruction,
+		IncludeCoverLetter:       existing.IncludeCoverLetter || req.CoverPDFPath != "",
 		ATSScore:                 req.ATSScore,
 		QAPassed:                 existing.QAPassed,
+		MatchedKeywords:          existing.MatchedKeywords,
 		RequiredSkills:           req.RequiredSkills,
 		Files: HandoffFiles{
 			ResumePDF:      resumeName,
@@ -557,6 +568,14 @@ func makeHandoff(bundleDir string, req Request, status string, blocker domain.Bl
 			NotesMD:        "notes.md",
 		},
 		PrefillFields: prefill,
+		Fields:        existing.Fields,
+		Answers:       existing.Answers,
+		GeneratedAt:   existing.GeneratedAt,
+	}
+	if len(req.Capture.Schema.Fields) > 0 {
+		if rawFields, mErr := json.Marshal(req.Capture.Schema.Fields); mErr == nil {
+			hp.Fields = rawFields
+		}
 	}
 	if hp.ATSScore == 0 {
 		hp.ATSScore = existing.ATSScore

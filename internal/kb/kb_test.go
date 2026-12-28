@@ -3,10 +3,13 @@ package kb_test
 import (
 	"archive/zip"
 	"bytes"
+	"compress/zlib"
 	"context"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -202,19 +205,19 @@ func TestStagingAndHardenedZipUpload(t *testing.T) {
 		t.Fatalf("committed .txt missing: %v", err)
 	}
 	// A disallowed file that predates the allowlist is ignored, not committed.
-	if err := os.WriteFile(filepath.Join(staging, "legacy.pdf"), []byte("%PDF-1.4"), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(staging, "legacy.docx"), []byte("PK\x03\x04"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	moved, err = kb.CommitStaged(staging, kbDir)
 	if err != nil || len(moved) != 0 {
-		t.Fatalf("CommitStaged with legacy.pdf: moved=%v err=%v", moved, err)
+		t.Fatalf("CommitStaged with legacy.docx: moved=%v err=%v", moved, err)
 	}
 
 	validZip := buildZip(t, []zipSpec{
 		{name: "extra.md", body: "## Skills\n- Go | production\n", mode: 0o600},
 		{name: "Positions.csv", body: "Company Name,Title\nBeta,Dev\n", mode: 0o600},
 		{name: "bio.txt", body: "## Identity\nFull Name: Alex Example\n", mode: 0o600},
-		{name: "slide-deck.pdf", body: "%PDF-unsupported", mode: 0o600},
+		{name: "slide-deck.pptx", body: "PK\x03\x04unsupported", mode: 0o600},
 	})
 	written, err := kb.ExtractZipBytes(validZip, kbDir, kb.DefaultUploadLimits())
 	if err != nil || len(written) != 3 {
@@ -680,5 +683,156 @@ func TestIsStarterIdentityValue(t *testing.T) {
 	}
 	if kb.IsStarterIdentityValue("full name", "") {
 		t.Error("empty values must not match")
+	}
+}
+
+func makeSyntheticPDFForKB(lines []string) []byte {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make([]int, 7)
+	writeObj := func(id int, body string) {
+		offsets[id] = buf.Len()
+		fmt.Fprintf(&buf, "%d 0 obj\n%s\nendobj\n", id, body)
+	}
+	var stream strings.Builder
+	for i, line := range lines {
+		var hexBuf strings.Builder
+		for _, r := range line {
+			fmt.Fprintf(&hexBuf, "%04X", uint16(r))
+		}
+		fmt.Fprintf(&stream, "BT /F1 11 Tf 40 %d Td <%s> Tj ET\n", 760-i*16, hexBuf.String())
+	}
+	cmap := "/CIDInit /ProcSet findresource begin\n12 dict begin\nbegincmap\n1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n1 beginbfrange\n<0020> <007E> <0020>\nendbfrange\nendcmap\n"
+	var zbuf bytes.Buffer
+	zw := zlib.NewWriter(&zbuf)
+	_, _ = zw.Write([]byte(cmap))
+	_ = zw.Close()
+
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>")
+	writeObj(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>")
+	writeObj(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>")
+	offsets[4] = buf.Len()
+	fmt.Fprintf(&buf, "4 0 obj\n<< /Type /Font /Subtype /Type0 /BaseFont /Helvetica /Encoding /Identity-H /ToUnicode 6 0 R >>\nendobj\n")
+	s := stream.String()
+	writeObj(5, fmt.Sprintf("<< /Length %d >>\nstream\n%s\nendstream", len(s), s))
+	offsets[6] = buf.Len()
+	fmt.Fprintf(&buf, "6 0 obj\n<< /Filter /FlateDecode /Length %d >>\nstream\n", zbuf.Len())
+	buf.Write(zbuf.Bytes())
+	buf.WriteString("\nendstream\nendobj\n")
+
+	xref := buf.Len()
+	fmt.Fprintf(&buf, "xref\n0 %d\n0000000000 65535 f \n", len(offsets))
+	for i := 1; i < len(offsets); i++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", len(offsets), xref)
+	return buf.Bytes()
+}
+
+func TestPDFStageZipCompileAndWarmCache(t *testing.T) {
+	root := t.TempDir()
+	stagingDir := filepath.Join(root, "staging")
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+
+	pdfBytes := makeSyntheticPDFForKB([]string{
+		"## Identity",
+		"Full Name: Morgan PDF",
+		"Email: morgan@example.test",
+		"## Skills",
+		"- Go | Languages | production | 4",
+	})
+
+	// Reject non-PDF payload disguised with .pdf extension.
+	if _, err := kb.StageFile(stagingDir, "fake.pdf", bytes.NewReader([]byte("not a pdf")), kb.DefaultUploadLimits()); err == nil {
+		t.Fatal("expected fake PDF to be rejected")
+	}
+
+	// Stage valid PDF and commit into kb/.
+	rel, err := kb.StageFile(stagingDir, "resume.pdf", bytes.NewReader(pdfBytes), kb.DefaultUploadLimits())
+	if err != nil || rel != "resume.pdf" {
+		t.Fatalf("StageFile pdf: rel=%q err=%v", rel, err)
+	}
+	moved, err := kb.CommitStaged(stagingDir, kbDir)
+	if err != nil || len(moved) != 1 || moved[0] != "resume.pdf" {
+		t.Fatalf("CommitStaged pdf: moved=%v err=%v", moved, err)
+	}
+
+	// Cold compile extracts PDF text and populates CompiledKB.
+	res1, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("Compile cold pdf: %v", err)
+	}
+	if res1.WarmLoad || res1.Compiled.Identity.FullName != "Morgan PDF" || len(res1.Compiled.Skills) != 1 {
+		t.Fatalf("unexpected PDF compile result: warm=%t id=%+v skills=%+v", res1.WarmLoad, res1.Compiled.Identity, res1.Compiled.Skills)
+	}
+
+	// Second compile hits warm cache via raw PDF BLAKE3 hash.
+	res2, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("Compile warm pdf: %v", err)
+	}
+	if !res2.WarmLoad || res2.ChunksReparsed != 0 {
+		t.Fatalf("expected warm cache hit on unchanged PDF, got warm=%t reparsed=%d", res2.WarmLoad, res2.ChunksReparsed)
+	}
+
+	// Zip upload accepts valid PDF and rejects fake PDF.
+	var zbuf bytes.Buffer
+	zw := zip.NewWriter(&zbuf)
+	fw, err := zw.Create("docs/cv.pdf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(pdfBytes); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	kbZipDir := filepath.Join(root, "kb-zip")
+	written, err := kb.ExtractZipBytes(zbuf.Bytes(), kbZipDir, kb.DefaultUploadLimits())
+	if err != nil || len(written) != 1 || written[0] != "docs/cv.pdf" {
+		t.Fatalf("ExtractZipBytes pdf: written=%v err=%v", written, err)
+	}
+
+	var badZip bytes.Buffer
+	bzw := zip.NewWriter(&badZip)
+	bfw, _ := bzw.Create("evil.pdf")
+	_, _ = bfw.Write([]byte("plain text pretending to be pdf"))
+	_ = bzw.Close()
+	if _, err := kb.ExtractZipBytes(badZip.Bytes(), filepath.Join(root, "kb-bad"), kb.DefaultUploadLimits()); err == nil {
+		t.Fatal("expected zip with fake PDF to be rejected")
+	}
+}
+
+func TestSyncProfileIdentityRoundTripsCommasAndSemicolons(t *testing.T) {
+	root := t.TempDir()
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(kbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	orig := "## Identity\nFull Name: Jordan Roundtrip\nWork Authorization: Remote B2B contractor, no US visa; EU remote OK\n\n## Links\n"
+	if err := os.WriteFile(filepath.Join(kbDir, "profile.md"), []byte(orig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res1, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"Remote B2B contractor, no US visa", "EU remote OK"}
+	if !reflect.DeepEqual(res1.Compiled.Identity.WorkAuthorizationFacts, want) {
+		t.Fatalf("initial WorkAuthorizationFacts = %#v, want %#v", res1.Compiled.Identity.WorkAuthorizationFacts, want)
+	}
+	res1.Compiled.Identity.Email = "jordan@example.test"
+	if _, err := kb.SyncProfileIdentity(kbDir, res1.Compiled.Identity); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(res2.Compiled.Identity.WorkAuthorizationFacts, want) {
+		t.Fatalf("round-tripped WorkAuthorizationFacts = %#v, want %#v", res2.Compiled.Identity.WorkAuthorizationFacts, want)
 	}
 }

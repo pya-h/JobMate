@@ -178,7 +178,7 @@ func newKBCmd(r *Runner) *cobra.Command {
 			if name == "" {
 				name = filepath.Base(args[0])
 			}
-			rel, err := r.serviceForFlags().StageKBFile(r.Flags.UserSlug, name, f)
+			rel, err := r.serviceForFlags().StageKBFile(cmd.Context(), r.Flags.UserSlug, name, f)
 			if err != nil {
 				return fmt.Errorf("kb stage: %w", err)
 			}

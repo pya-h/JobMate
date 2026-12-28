@@ -275,3 +275,51 @@ func TestLayer4ProtectsTechnicalSkillsAndPromotesRepeatedTells(t *testing.T) {
 		t.Fatalf("expected thoughtfully hit_count=2 after two edits, got %d", seenThoughtfully)
 	}
 }
+
+type countingRewriteProvider struct {
+	calls int
+	text  string
+}
+
+func (p *countingRewriteProvider) Name() string           { return "count" }
+func (p *countingRewriteProvider) IsLocal() bool          { return true }
+func (p *countingRewriteProvider) TrainsOnFreeTier() bool { return false }
+func (p *countingRewriteProvider) CostTier() string       { return "local_free" }
+func (p *countingRewriteProvider) ListModels(_ context.Context) ([]provider.ModelInfo, error) {
+	return nil, nil
+}
+func (p *countingRewriteProvider) HealthCheck(_ context.Context) provider.HealthStatus {
+	return provider.HealthStatus{Provider: "count", OK: true}
+}
+func (p *countingRewriteProvider) Generate(_ context.Context, _ provider.GenerateRequest) (provider.GenerateResponse, error) {
+	p.calls++
+	return provider.GenerateResponse{Text: p.text, Provider: "count", Model: "m1"}, nil
+}
+
+func TestLayer3PrefersDeterministicFixBeforeAIRouter(t *testing.T) {
+	cp := &countingRewriteProvider{text: "Built reliable Go services."}
+	rt := router.New(router.Options{Mode: domain.AIModeAuto}, cp)
+
+	// Known banned words resolved deterministically must burn 0 LLM calls.
+	rep := humanize.Run(context.Background(), "Leveraged robust Go services.", humanize.Options{Router: rt})
+	if cp.calls != 0 {
+		t.Fatalf("expected 0 AI calls for deterministic-fixable line, got %d", cp.calls)
+	}
+	if strings.Contains(strings.ToLower(rep.CleanedText), "leverag") || strings.Contains(strings.ToLower(rep.CleanedText), "robust") {
+		t.Fatalf("expected deterministic cleanup, got %q", rep.CleanedText)
+	}
+
+	// Custom unmatched banned phrase must still escalate to the AI router.
+	cp2 := &countingRewriteProvider{text: "Built fast Go services."}
+	rt2 := router.New(router.Options{Mode: domain.AIModeAuto}, cp2)
+	rep2 := humanize.Run(context.Background(), "Built bespoke quantum synergy services.", humanize.Options{
+		Router:        rt2,
+		BannedPhrases: []string{"bespoke quantum"},
+	})
+	if cp2.calls == 0 {
+		t.Fatal("expected AI router call for unmatched custom banned phrase")
+	}
+	if strings.Contains(strings.ToLower(rep2.CleanedText), "bespoke quantum") {
+		t.Fatalf("expected AI rewrite to remove custom banned phrase, got %q", rep2.CleanedText)
+	}
+}

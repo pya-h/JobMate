@@ -600,7 +600,7 @@ func (c Config) Validate() error {
 		return invalid("answers.how_did_you_hear", c.Answers.HowDidYouHear)
 	}
 	switch c.Answers.SalaryAnswerStyle {
-	case "", "range_plus_ask", "ask_only", "range_only", "leave_blank":
+	case "", "range_plus_ask", "ask_only", "single_ask", "range_only", "negotiable_text", "leave_blank":
 	default:
 		return invalid("answers.salary_answer_style", c.Answers.SalaryAnswerStyle)
 	}

@@ -103,9 +103,9 @@ func profileIdentityUpdates(id domain.Identity) map[string]string {
 	setIfNonEmpty("email", id.Email)
 	setIfNonEmpty("phone", id.Phone)
 	setIfNonEmpty("residence country", id.ResidenceCountry)
-	setIfNonEmpty("citizenship", strings.Join(id.CitizenshipCountries, ", "))
+	setIfNonEmpty("citizenship", formatProfileList(id.CitizenshipCountries))
 	setIfNonEmpty("timezone", id.Timezone)
-	setIfNonEmpty("work authorization", strings.Join(id.WorkAuthorizationFacts, ", "))
+	setIfNonEmpty("work authorization", formatProfileList(id.WorkAuthorizationFacts))
 	setIfNonEmpty("relocation", id.RelocationWillingness)
 	setIfNonEmpty("notice period", id.NoticePeriod)
 	setIfNonEmpty("languages", formatProfileLanguages(id.Languages))
@@ -125,6 +125,28 @@ func profileLinkUpdates(links domain.IdentityLinks) map[string]string {
 	setIfNonEmpty("website", links.Website)
 	setIfNonEmpty("x", links.X)
 	return updates
+}
+
+func formatProfileList(items []string) string {
+	hasDelim := false
+	clean := make([]string, 0, len(items))
+	for _, it := range items {
+		t := strings.TrimSpace(it)
+		if t == "" {
+			continue
+		}
+		if strings.ContainsAny(t, ",;") {
+			hasDelim = true
+		}
+		clean = append(clean, t)
+	}
+	if len(clean) == 0 {
+		return ""
+	}
+	if hasDelim {
+		return joinListField(clean)
+	}
+	return strings.Join(clean, ", ")
 }
 
 func formatProfileLanguages(langs []domain.LanguageSkill) string {

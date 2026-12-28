@@ -247,7 +247,7 @@ func EvaluateBatch(
 		targetLangs = []string{"en"}
 	}
 	triageCfg := filter.TriageConfig{
-		ResidenceCountry:            cfg.Filters.Location.ResidenceCountry,
+		ResidenceCountry:            firstNonEmptyStr(cfg.Filters.Location.ResidenceCountry, kb.Identity.ResidenceCountry),
 		CitizenshipCountries:        kb.Identity.CitizenshipCountries,
 		RequiresEOROrContractor:     cfg.Filters.Location.RequiresEOROrContractor,
 		PrimaryTitles:               cfg.Filters.PrimaryTitles,

@@ -256,3 +256,38 @@ func TestFallbackWritingDoesNotInventPersonalClaims(t *testing.T) {
 		}
 	}
 }
+
+func TestCompensationStylesAndHowDidYouHear(t *testing.T) {
+	cfg := config.Default()
+	cfg.Compensation = config.CompensationConfig{
+		Currency:  "USD",
+		Period:    "annual",
+		TargetAsk: 120000,
+		TaxBasis:  "b2b_contractor",
+	}
+	cfg.Answers.SalaryAnswerStyle = "leave_blank"
+	if got := plan.RecommendCompensation(cfg.Compensation, cfg.Answers, nil, "Expected salary?"); got != "" {
+		t.Fatalf("leave_blank must return empty, got %q", got)
+	}
+	cfg.Answers.SalaryAnswerStyle = "ask_only"
+	if got := plan.RecommendCompensation(cfg.Compensation, cfg.Answers, nil, "Expected salary?"); got != "120000 USD/yr" {
+		t.Fatalf("ask_only got %q, want 120000 USD/yr", got)
+	}
+	cfg.Answers.SalaryAnswerStyle = "range_only"
+	if got := plan.RecommendCompensation(cfg.Compensation, cfg.Answers, nil, "Expected salary?"); got != "108000-132000 USD/yr" {
+		t.Fatalf("range_only got %q, want 108000-132000 USD/yr", got)
+	}
+
+	if got := plan.FormatHowDidYouHear("source_board"); got != "Job board" {
+		t.Fatalf("source_board -> %q", got)
+	}
+	if got := plan.FormatHowDidYouHear("company_site"); got != "Company careers page" {
+		t.Fatalf("company_site -> %q", got)
+	}
+	if got := plan.FormatHowDidYouHear("leave_blank"); got != "" {
+		t.Fatalf("leave_blank -> %q", got)
+	}
+	if got := plan.FormatHowDidYouHear("Friend referral"); got != "Friend referral" {
+		t.Fatalf("custom -> %q", got)
+	}
+}

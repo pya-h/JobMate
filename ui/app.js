@@ -12,6 +12,11 @@
     selectedBundle: null,
     catalog: { version: "", commands: [] },
     sseAbort: null,
+    sseEvents: [],
+    sseFilter: "all",
+    lastWhy: null,
+    whyRaw: false,
+    qaRaw: false,
     objectURLs: [],
     busyCount: 0,
     workspaceSeq: 0,
@@ -69,34 +74,101 @@
   }
 
   const THEME_KEY = "jobmate_theme";
+  const THEME_PREF_KEY = "jobmate_theme_pref";
+  const ACCENT_KEY = "jobmate_accent";
+  const DENSITY_KEY = "jobmate_density";
+  const MOTION_KEY = "jobmate_motion";
+  const RADIUS_KEY = "jobmate_radius";
+
+  function readPref(key, fallback) {
+    try { return localStorage.getItem(key) || fallback; } catch { return fallback; }
+  }
+  function writePref(key, val) {
+    try { localStorage.setItem(key, val); } catch {}
+  }
 
   function currentTheme() {
     return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
   }
 
+  function resolveThemePref(pref) {
+    if (pref === "dark" || pref === "light") return pref;
+    return window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  }
+
   function applyTheme(theme, persist = true) {
     document.documentElement.setAttribute("data-theme", theme);
     if (persist) {
-      try { localStorage.setItem(THEME_KEY, theme); } catch {}
+      writePref(THEME_KEY, theme);
+      writePref(THEME_PREF_KEY, theme);
     }
     const btn = $("theme-toggle-btn");
     if (btn) {
       const next = theme === "dark" ? "light" : "dark";
       btn.setAttribute("aria-label", `Switch to ${next} theme`);
-      btn.title = `Switch to ${next} theme`;
+      btn.title = `Switch to ${next} theme (t)`;
     }
+    syncAppearanceControls();
+  }
+
+  function applyAppearancePref(kind, val) {
+    const root = document.documentElement;
+    if (kind === "theme") {
+      writePref(THEME_PREF_KEY, val);
+      if (val === "dark" || val === "light") writePref(THEME_KEY, val);
+      else { try { localStorage.removeItem(THEME_KEY); } catch {} }
+      applyTheme(resolveThemePref(val), false);
+    } else if (kind === "accent") {
+      const ok = /^(indigo|emerald|ocean|amber|rose)$/.test(val) ? val : "indigo";
+      root.setAttribute("data-accent", ok);
+      writePref(ACCENT_KEY, ok);
+    } else if (kind === "density") {
+      const ok = val === "compact" ? "compact" : "comfortable";
+      root.setAttribute("data-density", ok);
+      writePref(DENSITY_KEY, ok);
+    } else if (kind === "motion") {
+      const ok = val === "reduced" ? "reduced" : "full";
+      root.setAttribute("data-motion", ok);
+      writePref(MOTION_KEY, ok);
+    } else if (kind === "radius") {
+      const ok = val === "sharp" ? "sharp" : "rounded";
+      root.setAttribute("data-radius", ok);
+      writePref(RADIUS_KEY, ok);
+    }
+    syncAppearanceControls();
+  }
+
+  function syncAppearanceControls() {
+    const root = document.documentElement;
+    const themePref = readPref(THEME_PREF_KEY, readPref(THEME_KEY, "system"));
+    const cur = {
+      theme: themePref,
+      density: root.getAttribute("data-density") || "comfortable",
+      motion: root.getAttribute("data-motion") || "full",
+      radius: root.getAttribute("data-radius") || "rounded",
+    };
+    document.querySelectorAll(".segmented[data-pref]").forEach((grp) => {
+      const pref = grp.dataset.pref;
+      grp.querySelectorAll("button[data-val]").forEach((btn) => {
+        btn.classList.toggle("active", btn.dataset.val === cur[pref]);
+      });
+    });
+    const accent = root.getAttribute("data-accent") || "indigo";
+    document.querySelectorAll("#accent-swatches .swatch").forEach((sw) => {
+      sw.classList.toggle("active", sw.dataset.accent === accent);
+    });
   }
 
   function initTheme() {
     applyTheme(currentTheme(), false);
+    syncAppearanceControls();
     const btn = $("theme-toggle-btn");
     if (btn) btn.addEventListener("click", () => applyTheme(currentTheme() === "dark" ? "light" : "dark"));
     if (window.matchMedia) {
       const mq = window.matchMedia("(prefers-color-scheme: dark)");
       const followSystem = (e) => {
-        let saved = null;
-        try { saved = localStorage.getItem(THEME_KEY); } catch {}
-        if (!saved) applyTheme(e.matches ? "dark" : "light", false);
+        const pref = readPref(THEME_PREF_KEY, "system");
+        if (pref === "system") applyTheme(e.matches ? "dark" : "light", false);
       };
       if (mq.addEventListener) mq.addEventListener("change", followSystem);
     }
@@ -319,13 +391,37 @@
     }
   }
 
-  function appendSSELog(ev) {
+  function sseCategory(ev) {
+    const k = String(ev.kind || "").toLowerCase();
+    if (k.includes("warn") || k.includes("err") || k.includes("fail")) return "warning";
+    if (k.includes("job") || k.includes("run_summary")) return "job";
+    return "progress";
+  }
+
+  function renderSSELog() {
     const box = $("sse-log");
-    const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : "";
-    const line = `[${ts}] [${ev.kind || "event"}${ev.stage ? ":" + ev.stage : ""}] ${ev.message || ""}\n`;
-    if (box.textContent === "Waiting for pipeline events...") box.textContent = "";
-    box.textContent += line;
+    clear(box);
+    const filtered = state.sseEvents.filter((ev) => state.sseFilter === "all" || sseCategory(ev) === state.sseFilter);
+    if (!filtered.length) {
+      box.textContent = state.sseEvents.length ? `No events matching "${state.sseFilter}".` : "Waiting for pipeline events...";
+      return;
+    }
+    for (const ev of filtered) {
+      const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : "";
+      const cat = sseCategory(ev);
+      const cls = cat === "warning" ? "log-line warn" : (ev.kind === "run_summary" || ev.kind === "job_completed" ? "log-line ok" : "log-line info");
+      box.appendChild(el("span", {
+        class: cls,
+        text: `[${ts}] [${ev.kind || "event"}${ev.stage ? ":" + ev.stage : ""}] ${ev.message || ""}`,
+      }));
+    }
     box.scrollTop = box.scrollHeight;
+  }
+
+  function appendSSELog(ev) {
+    state.sseEvents.push(ev);
+    if (state.sseEvents.length > 300) state.sseEvents.shift();
+    renderSSELog();
   }
 
   // --- VIEW 1: WORKSPACE, KB & MEMORY ---
@@ -339,14 +435,18 @@
       apiFetch("/api/v1/projects"),
       apiFetch("/api/v1/problems"),
       apiFetch("/api/v1/providers"),
+      apiFetch("/api/v1/kb/files").catch(() => ({ files: [] })),
+      apiFetch("/api/v1/ai/stats").catch(() => null),
     ]).catch((err) => {
       if (state.user !== user || seq !== state.workspaceSeq) return null;
       throw err;
     });
     if (!results || state.user !== user || seq !== state.workspaceSeq) return;
-    const [status, staged, questions, projects, problems, providers] = results;
+    const [status, staged, questions, projects, problems, providers, kbFiles, aiStats] = results;
     renderIdentitySummary().catch(() => {});
     loadWorkspaceSettings();
+    renderKBFiles(kbFiles?.files || []);
+    renderAIStats(aiStats);
 
     const kpis = $("status-kpis");
     clear(kpis);
@@ -476,7 +576,7 @@
       box.appendChild(tbl);
     }
 
-    const counts = el("div", { class: "inline-row" }, [
+    const counts = el("div", { class: "inline-row wrap" }, [
       el("span", { class: "badge info", text: `${sum.skills_count || 0} skills` }),
       el("span", { class: "badge info", text: `${sum.experience_count || 0} experiences` }),
       el("span", { class: "badge info", text: `${sum.education_count || 0} education` }),
@@ -484,6 +584,11 @@
       el("span", { class: "badge info", text: `${sum.solved_problems_count || 0} problems` }),
     ]);
     box.appendChild(counts);
+
+    if ((sum.top_skills || []).length) {
+      box.appendChild(el("h3", { text: "Top Skills" }));
+      box.appendChild(el("div", { class: "chip-wrap" }, sum.top_skills.map((sk) => el("span", { class: "chip skill", text: sk }))));
+    }
 
     const voiceRows = [];
     if (sum.voice_avg_sentence_len > 0) voiceRows.push(["Avg sentence", `${sum.voice_avg_sentence_len} words`]);
@@ -541,16 +646,66 @@
     return value;
   }
 
+  function renderKBFiles(files) {
+    const box = $("kb-files-list");
+    const cnt = $("kb-files-count");
+    if (!box || !cnt) return;
+    clear(box);
+    cnt.textContent = `${files.length} file${files.length === 1 ? "" : "s"}`;
+    if (!files.length) {
+      box.appendChild(el("span", { class: "muted small", text: "No KB documents yet. Upload files or initialize starter templates." }));
+      return;
+    }
+    for (const f of files) {
+      const kbSize = f.size_bytes >= 1024 ? `${(f.size_bytes / 1024).toFixed(1)} KB` : `${f.size_bytes} B`;
+      box.appendChild(el("span", { class: "chip", text: `${f.path} (${kbSize})` }));
+    }
+  }
+
+  function renderAIStats(stats) {
+    const box = $("ai-stats-strip");
+    if (!box) return;
+    clear(box);
+    if (!stats) return;
+    const items = [
+      ["Mode", stats.ai_mode || "auto"],
+      ["Council", stats.council_enabled ? (stats.council_trigger || "on") : "off"],
+      ["Calls Today", stats.db_connected ? String(stats.calls_today || 0) : "n/a"],
+      ["Cloud Tokens", stats.db_connected ? String(stats.cloud_tokens_today || 0) : "n/a"],
+      ["Local Tokens", stats.db_connected ? String(stats.local_tokens_today || 0) : "n/a"],
+      ["Learned Tells", stats.db_connected ? String(stats.learned_tells || 0) : "n/a"],
+    ];
+    for (const [label, val] of items) {
+      box.appendChild(el("div", { class: "stat-pill" }, [
+        el("div", { class: "stat-pill-label", text: label }),
+        el("div", { class: "stat-pill-value", text: val }),
+      ]));
+    }
+  }
+
   function renderWorkspaceSettings(s) {
     $("ws-apply-mode").value = s.apply_mode ?? "prepare_only";
     $("ws-cover-letter-policy").value = s.cover_letter_policy ?? "when_asked_or_unknown";
     $("ws-ai-mode").value = s.ai_mode ?? "auto";
     setInputValue("ws-pinned-model", s.pinned_model);
+    $("ws-council-trigger").value = s.council_trigger ?? "auto_complex";
+    $("ws-council-enabled").checked = s.council_enabled ?? true;
     setInputValue("ws-max-candidates", s.max_candidates_per_run ?? 15);
     setInputValue("ws-daily-apply-cap", s.daily_apply_cap ?? 10);
     setInputValue("ws-kb-refresh-hours", s.kb_refresh_interval_hours ?? 24);
     setInputValue("ws-source-refresh-hours", s.source_refresh_interval_hours ?? 12);
     setInputValue("ws-max-ai-requests", s.max_ai_requests_per_run ?? 100);
+    setInputValue("ws-primary-titles", (s.primary_titles || []).join(", "));
+    setInputValue("ws-work-modes", (s.work_modes || []).join(", "));
+    setInputValue("ws-residence-country", s.residence_country ?? "");
+    setInputValue("ws-min-score", s.min_score ?? 55);
+    setInputValue("ws-freshness-days", s.freshness_max_days ?? 14);
+    $("ws-salary-style").value = s.salary_answer_style || "range_plus_ask";
+    setInputValue("ws-comp-currency", s.comp_currency ?? "USD");
+    $("ws-comp-period").value = s.comp_period || "annual";
+    setInputValue("ws-comp-target", s.comp_target_ask ?? 0);
+    $("ws-humanizer-enabled").checked = s.humanizer_enabled ?? true;
+    $("ws-learn-edits").checked = s.learn_from_edits ?? true;
     $("ws-redact-pii").checked = s.redact_pii_for_cloud ?? true;
     $("ws-allow-training").checked = !!s.allow_training_providers;
     $("ws-respect-robots").checked = s.respect_robots ?? true;
@@ -601,16 +756,39 @@
     if (aiMode === "pinned" && !pinnedModel) {
       throw new Error("Pinned Model is required when AI Mode is pinned");
     }
+    const readFloatField = (id, label, min, max) => {
+      const raw = $(id).value.trim();
+      if (raw === "") return 0;
+      const v = Number(raw);
+      if (!Number.isFinite(v) || v < min || (max !== undefined && v > max)) {
+        throw new Error(`${label} must be between ${min}${max !== undefined ? " and " + max : ""}`);
+      }
+      return v;
+    };
+    const splitCommaList = (id) => $(id).value.split(",").map((x) => x.trim()).filter(Boolean);
     const patch = {
       apply_mode: $("ws-apply-mode").value,
       cover_letter_policy: $("ws-cover-letter-policy").value,
       ai_mode: aiMode,
       pinned_model: pinnedModel,
+      council_enabled: $("ws-council-enabled").checked,
+      council_trigger: $("ws-council-trigger").value,
       max_candidates_per_run: readIntField("ws-max-candidates", "Max Candidates/Run", 1),
       daily_apply_cap: readIntField("ws-daily-apply-cap", "Daily Apply Cap", 0),
       kb_refresh_interval_hours: readIntField("ws-kb-refresh-hours", "KB Refresh", 0),
       source_refresh_interval_hours: readIntField("ws-source-refresh-hours", "Source Refresh", 0),
       max_ai_requests_per_run: readIntField("ws-max-ai-requests", "Max AI Requests/Run", 0),
+      primary_titles: splitCommaList("ws-primary-titles"),
+      work_modes: splitCommaList("ws-work-modes"),
+      residence_country: $("ws-residence-country").value.trim(),
+      min_score: readFloatField("ws-min-score", "Min Score", 0, 100),
+      freshness_max_days: readIntField("ws-freshness-days", "Freshness Max Days", 0),
+      salary_answer_style: $("ws-salary-style").value,
+      comp_currency: $("ws-comp-currency").value.trim().toUpperCase(),
+      comp_period: $("ws-comp-period").value,
+      comp_target_ask: readFloatField("ws-comp-target", "Target Ask", 0),
+      humanizer_enabled: $("ws-humanizer-enabled").checked,
+      learn_from_edits: $("ws-learn-edits").checked,
       redact_pii_for_cloud: $("ws-redact-pii").checked,
       allow_training_providers: $("ws-allow-training").checked,
       respect_robots: $("ws-respect-robots").checked,
@@ -885,25 +1063,226 @@
         el("td", {}, [ev ? el("span", { class: badgeClass(ev.eligibility_status), text: ev.eligibility_status }) : el("span", { class: "badge", text: "UNSCORED" })]),
         el("td", {}, flags.length ? flags : [el("span", { class: "muted", text: "-" })]),
         el("td", {}, [
-          el("button", {
-            class: "btn btn-sm",
-            text: "Why",
-            onclick: () => loadWhy(j.canonical_id || j.apply_url),
-          }),
+          el("div", { class: "btn-group" }, [
+            el("button", {
+              class: "btn btn-sm",
+              text: "Why",
+              onclick: () => loadWhy(j.canonical_id || j.apply_url),
+            }),
+            j.apply_url ? el("button", {
+              class: "btn btn-sm btn-primary",
+              text: "Tailor",
+              onclick: uiAction(async () => {
+                const res = await apiFetch("/api/v1/job", {
+                  method: "POST",
+                  json: {
+                    url: j.apply_url,
+                    deterministic: $("single-job-deterministic").checked,
+                    offline_links: $("single-job-offline").checked,
+                  },
+                });
+                const out = $("discover-output");
+                out.classList.remove("hidden");
+                out.textContent = JSON.stringify(res, null, 2);
+                toast(`Tailored bundle ${res.slug || ""} ready`);
+              }),
+            }) : null,
+          ]),
         ]),
       ]));
     }
   }
 
+  function renderMeterRow(label, value, maxVal, tone = "") {
+    const num = typeof value === "number" && Number.isFinite(value) ? value : 0;
+    const pct = maxVal > 0 ? Math.max(0, Math.min(100, (num / maxVal) * 100)) : 0;
+    const fillCls = tone ? `meter-fill ${tone}` : "meter-fill";
+    return el("div", { class: "meter-row" }, [
+      el("span", { text: label }),
+      el("div", { class: "meter-track" }, [el("div", { class: fillCls, style: `width:${pct.toFixed(1)}%` })]),
+      el("span", { class: "meter-val", text: num.toFixed(maxVal > 1 ? 0 : 2) }),
+    ]);
+  }
+
+  function renderWhyPanel() {
+    const panel = $("why-panel");
+    clear(panel);
+    const data = state.lastWhy;
+    if (!data) {
+      panel.appendChild(el("div", { class: "muted small", text: "Select a job to inspect score components, matched skills, disqualifiers, and flags." }));
+      return;
+    }
+    if (state.whyRaw) {
+      panel.appendChild(el("div", { class: "output-box", text: JSON.stringify(data, null, 2) }));
+      return;
+    }
+    const j = data.job || {};
+    const ev = data.evaluation || {};
+    const br = ev.score_breakdown || {};
+    panel.appendChild(el("div", { class: "inline-row space-between" }, [
+      el("div", {}, [
+        el("strong", { text: j.title || j.canonical_id || "Job" }),
+        el("div", { class: "muted small", text: `${j.company || "Company"} • ${j.work_mode || j.location_raw || "remote"}` }),
+      ]),
+      el("span", { class: badgeClass(ev.eligibility_status), text: ev.eligibility_status || "UNSCORED" }),
+    ]));
+
+    const actions = el("div", { class: "btn-group" });
+    if (j.apply_url) {
+      actions.appendChild(el("button", {
+        class: "btn btn-sm btn-primary",
+        text: "Tailor Role",
+        onclick: uiAction(async () => {
+          const res = await apiFetch("/api/v1/job", { method: "POST", json: { url: j.apply_url, offline_links: true } });
+          toast(`Bundle ready: ${res.slug || ""}`);
+        }),
+      }));
+      actions.appendChild(el("button", {
+        class: "btn btn-sm",
+        text: "Inspect Form",
+        onclick: () => {
+          $("form-inspect-url").value = j.apply_url;
+          $("btn-inspect-form").click();
+        },
+      }));
+    }
+    if (j.company) {
+      actions.appendChild(el("button", {
+        class: "btn btn-sm",
+        text: "Research Co.",
+        onclick: () => {
+          $("osint-company-input").value = j.company;
+          $("btn-research-company").click();
+        },
+      }));
+    }
+    panel.appendChild(actions);
+
+    panel.appendChild(el("div", { class: "stack-list" }, [
+      renderMeterRow("Total Score", ev.score_total || 0, 100, (ev.score_total || 0) >= 70 ? "ok" : ((ev.score_total || 0) >= 50 ? "warn" : "err")),
+      renderMeterRow("BM25F Text", br.bm25f_text || 0, 40),
+      renderMeterRow("Skill DAG", br.skill_dag_coverage || 0, 35),
+      renderMeterRow("Seniority", br.seniority_fit || 0, 1),
+      renderMeterRow("Timezone", br.timezone_fit || 0, 1),
+      renderMeterRow("Compensation", br.compensation_fit || 0, 1),
+      renderMeterRow("Freshness", br.freshness_decay || 0, 1),
+    ]));
+
+    if ((data.matched_skills || []).length) {
+      panel.appendChild(el("div", { class: "field-label", text: "Matched Skills" }));
+      panel.appendChild(el("div", { class: "chip-wrap" }, data.matched_skills.map((s) => el("span", { class: "chip skill", text: s }))));
+    }
+    if ((data.gap_flags || []).length) {
+      panel.appendChild(el("div", { class: "field-label", text: "Skill Gaps" }));
+      panel.appendChild(el("div", { class: "chip-wrap" }, data.gap_flags.map((s) => el("span", { class: "chip gap", text: s }))));
+    }
+    if ((ev.disqualifiers || []).length) {
+      panel.appendChild(el("div", { class: "field-label", text: "Disqualifiers" }));
+      panel.appendChild(el("div", { class: "chip-wrap" }, ev.disqualifiers.map((d) => el("span", { class: "badge err", text: d }))));
+    }
+    if ((ev.eligibility_notes || []).length) {
+      panel.appendChild(el("div", { class: "output-box small", text: ev.eligibility_notes.join("\n") }));
+    }
+  }
+
   async function loadWhy(idOrURL) {
     const panel = $("why-panel");
-    panel.textContent = "Loading explanation...";
+    clear(panel);
+    panel.appendChild(el("div", { class: "muted small", text: "Loading explanation..." }));
     try {
-      const res = await apiFetch("/api/v1/jobs/why", { params: { id: idOrURL } });
-      panel.textContent = JSON.stringify(res, null, 2);
+      state.lastWhy = await apiFetch("/api/v1/jobs/why", { params: { id: idOrURL } });
+      renderWhyPanel();
     } catch (err) {
-      panel.textContent = "Error: " + err.message;
+      clear(panel);
+      panel.appendChild(el("div", { class: "error-text", text: "Error: " + err.message }));
     }
+  }
+
+  function renderDigest(dig) {
+    const box = $("digest-panel");
+    clear(box);
+    box.classList.remove("hidden");
+    box.appendChild(el("div", { class: "inline-row space-between" }, [
+      el("h3", { text: `Digest (${dig.total_evaluated || 0} evaluated)` }),
+      el("div", { class: "btn-group" }, [
+        el("span", { class: "badge ok", text: `Top Eligible: ${(dig.top_eligible || []).length}` }),
+        el("span", { class: "badge warn", text: `Needs Research: ${(dig.needs_research || []).length}` }),
+        el("span", { class: "badge err", text: `Scam: ${dig.scam_count || 0}` }),
+        el("span", { class: "badge info", text: `Agency: ${dig.agency_count || 0}` }),
+      ]),
+    ]));
+    const grid = el("div", { class: "card-grid two-col" });
+    const topCol = el("div", { class: "stack-list" }, [el("div", { class: "field-label", text: "Top Eligible" })]);
+    for (const e of (dig.top_eligible || []).slice(0, 5)) {
+      topCol.appendChild(el("div", { class: "list-card clickable", onclick: () => loadWhy(e.job_id) }, [
+        el("div", { class: "inline-row space-between" }, [
+          el("strong", { text: e.title }),
+          el("span", { class: "badge ok", text: Number(e.score || 0).toFixed(1) }),
+        ]),
+        el("div", { class: "muted small", text: `${e.company} • ${e.track || ""}` }),
+      ]));
+    }
+    const rejEntries = Object.entries(dig.rejected_by_reason || {}).sort((a, b) => b[1] - a[1]);
+    const maxRej = rejEntries.length ? rejEntries[0][1] : 1;
+    const rejCol = el("div", { class: "stack-list" }, [el("div", { class: "field-label", text: "Rejection Reasons" })]);
+    if (!rejEntries.length) {
+      rejCol.appendChild(el("div", { class: "muted small", text: "No rejections recorded." }));
+    } else {
+      for (const [reason, count] of rejEntries.slice(0, 6)) {
+        rejCol.appendChild(renderMeterRow(reason, count, maxRej, "err"));
+      }
+    }
+    grid.appendChild(topCol);
+    grid.appendChild(rejCol);
+    box.appendChild(grid);
+  }
+
+  function renderResearchResult(res) {
+    const box = $("inspector-tool-output");
+    clear(box);
+    const b = res.brief || {};
+    const card = el("div", { class: "list-card" }, [
+      el("div", { class: "inline-row space-between" }, [
+        el("strong", { text: b.company_slug || "Company Brief" }),
+        el("span", { class: badgeClass(b.us_eu_nexus_risk === "high" ? "err" : (b.us_eu_nexus_risk === "low" ? "ok" : "info")), text: b.hiring_model_evidence || "unknown" }),
+      ]),
+      b.legal_jurisdiction ? el("div", { class: "small", text: `Jurisdiction: ${b.legal_jurisdiction}` }) : null,
+      b.parent_entity ? el("div", { class: "small", text: `Parent: ${b.parent_entity}` }) : null,
+      b.product_summary ? el("div", { class: "muted small", text: b.product_summary }) : null,
+    ]);
+    if ((b.eor_partners_seen || []).length) {
+      card.appendChild(el("div", { class: "chip-wrap" }, b.eor_partners_seen.map((e) => el("span", { class: "chip skill", text: `EOR: ${e}` }))));
+    }
+    if ((b.assessment_hints || []).length) {
+      card.appendChild(el("div", { class: "chip-wrap" }, b.assessment_hints.map((h) => el("span", { class: "chip gap", text: h }))));
+    }
+    box.appendChild(card);
+  }
+
+  function renderFormInspectResult(res) {
+    const box = $("inspector-tool-output");
+    clear(box);
+    const cap = res.capture || {};
+    const schema = cap.schema || {};
+    const card = el("div", { class: "list-card" }, [
+      el("div", { class: "inline-row space-between" }, [
+        el("strong", { text: `Form (${cap.ats_vendor || "generic"})` }),
+        el("span", { class: badgeClass(cap.primary_blocker ? "warn" : "ok"), text: cap.primary_blocker || "CLEAN" }),
+      ]),
+      el("div", { class: "chip-wrap" }, [
+        el("span", { class: "chip", text: `Layer: ${schema.capture_layer || "none"}` }),
+        el("span", { class: "chip", text: `Fields: ${(schema.fields || []).length}` }),
+        res.canary_passed === true ? el("span", { class: "badge ok", text: "Country Canary OK" }) : null,
+        res.canary_passed === false ? el("span", { class: "badge err", text: "Country Excluded" }) : null,
+        cap.has_antibot_gate ? el("span", { class: "badge err", text: "CAPTCHA Gate" }) : null,
+        schema.has_own_words_clause ? el("span", { class: "badge warn", text: "Own-Words Clause" }) : null,
+        schema.has_ai_directed_instruction ? el("span", { class: "badge warn", text: "AI-Directed Text" }) : null,
+      ]),
+    ]);
+    if (cap.primary_blocker_notes) {
+      card.appendChild(el("div", { class: "muted small", text: cap.primary_blocker_notes }));
+    }
+    box.appendChild(card);
   }
 
   // --- VIEW 3: RUN & DELIVERABLES ---
@@ -923,7 +1302,7 @@
     $("inspector-meta").textContent = "";
     clear($("bundle-score-strip"));
     clear($("preview-pane"));
-    document.querySelectorAll("#bundle-actions button").forEach((b) => b.classList.add("hidden"));
+    document.querySelectorAll("#bundle-actions button, #bundle-actions a, #bundle-actions select").forEach((b) => b.classList.add("hidden"));
   }
 
   async function loadDeliverablesView() {
@@ -1046,9 +1425,18 @@
 
     const isAwaiting = s.state === "awaiting_approval";
     const isApplied = s.bucket === "applied";
+    const postLink = $("link-bundle-posting");
+    if (s.apply_url && /^https?:\/\//i.test(s.apply_url)) {
+      postLink.setAttribute("href", s.apply_url);
+      postLink.classList.remove("hidden");
+    } else {
+      postLink.classList.add("hidden");
+    }
     $("btn-bundle-approve").classList.toggle("hidden", !isAwaiting);
     $("btn-bundle-decline").classList.toggle("hidden", !isAwaiting);
     $("btn-bundle-mark-applied").classList.toggle("hidden", isApplied);
+    $("select-bundle-state").classList.remove("hidden");
+    $("select-bundle-state").value = "";
     $("btn-bundle-archive").classList.toggle("hidden", s.bucket === "archive");
     $("btn-bundle-prep").classList.remove("hidden");
     $("btn-bundle-audit").classList.remove("hidden");
@@ -1186,13 +1574,88 @@
           pane.appendChild(el("div", { class: "muted", text: "Click Audit to compute ATS Scorecard & Humanizer findings." }));
           return;
         }
-        pane.appendChild(el("div", { class: "output-box", text: JSON.stringify({ ats_score: a.ats_score, pdf: a.pdf, humanizer: a.humanizer, issues: a.issues, provenance_count: (a.provenance || []).length }, null, 2) }));
+        const ats = a.ats_score || {};
+        const total = ats.total || 0;
+        const tone = total >= 80 ? "ok" : (total >= 60 ? "warn" : "err");
+        const r = 40;
+        const circ = 2 * Math.PI * r;
+        const offset = circ * (1 - Math.max(0, Math.min(100, total)) / 100);
+        const svgNS = "http://www.w3.org/2000/svg";
+        const svg = document.createElementNS(svgNS, "svg");
+        svg.setAttribute("viewBox", "0 0 96 96");
+        const bgCircle = document.createElementNS(svgNS, "circle");
+        bgCircle.setAttribute("cx", "48");
+        bgCircle.setAttribute("cy", "48");
+        bgCircle.setAttribute("r", String(r));
+        bgCircle.setAttribute("class", "ats-ring-bg");
+        const fgCircle = document.createElementNS(svgNS, "circle");
+        fgCircle.setAttribute("cx", "48");
+        fgCircle.setAttribute("cy", "48");
+        fgCircle.setAttribute("r", String(r));
+        fgCircle.setAttribute("class", `ats-ring-fg ${tone}`);
+        fgCircle.setAttribute("stroke-dasharray", circ.toFixed(1));
+        fgCircle.setAttribute("stroke-dashoffset", offset.toFixed(1));
+        svg.appendChild(bgCircle);
+        svg.appendChild(fgCircle);
+
+        const hero = el("div", { class: "ats-hero" }, [
+          el("div", { class: "ats-ring" }, [svg, el("div", { class: "ats-ring-num", text: String(total) })]),
+          el("div", { class: "ats-breakdown" }, [
+            renderMeterRow("Selectable Text", ats.selectable_text || 0, 20, tone),
+            renderMeterRow("Reading Order", ats.reading_order || 0, 20, tone),
+            renderMeterRow("Headings Hygiene", ats.headings_hygiene || 0, 15, tone),
+            renderMeterRow("Keyword Coverage", ats.keyword_coverage || 0, 30, tone),
+            renderMeterRow("Provenance Safety", ats.provenance_safety || 0, 15, tone),
+          ]),
+        ]);
+        pane.appendChild(hero);
+        const hum = a.humanizer || {};
+        pane.appendChild(el("div", { class: "inline-row space-between wrap" }, [
+          el("div", { class: "chip-wrap" }, [
+            el("span", { class: badgeClass(a.passed ? "ok" : "err"), text: a.passed ? "QA PASS" : "QA FAILED" }),
+            el("span", { class: "chip", text: `Humanizer fixes: ${hum.fixes || 0}` }),
+            el("span", { class: "chip", text: `Burstiness: ${Number(hum.burstiness || 0).toFixed(2)}` }),
+            el("span", { class: "chip", text: `Provenance refs: ${(a.provenance || []).length}` }),
+          ]),
+          el("button", {
+            class: "btn btn-sm",
+            text: state.qaRaw ? "Visual View" : "Raw JSON",
+            onclick: () => {
+              state.qaRaw = !state.qaRaw;
+              renderPreviewTab();
+            },
+          }),
+        ]));
+        if (state.qaRaw) {
+          pane.appendChild(el("div", { class: "output-box", text: JSON.stringify({ ats_score: a.ats_score, pdf: a.pdf, humanizer: a.humanizer, issues: a.issues, provenance_count: (a.provenance || []).length }, null, 2) }));
+        } else if ((a.issues || []).length) {
+          const issBox = el("div", { class: "stack-list" });
+          for (const iss of a.issues) {
+            issBox.appendChild(el("div", { class: "list-card" }, [
+              el("div", { class: "inline-row space-between" }, [
+                el("strong", { text: iss.code || "ISSUE" }),
+                el("span", { class: badgeClass(iss.severity === "error" ? "err" : "warn"), text: iss.severity || "warn" }),
+              ]),
+              el("div", { class: "small", text: iss.message || "" }),
+              iss.snippet ? el("code", { text: iss.snippet }) : null,
+            ]));
+          }
+          pane.appendChild(issBox);
+        } else {
+          pane.appendChild(el("div", { class: "muted small", text: "Zero QA or Humanizer issues detected." }));
+        }
       } else if (state.previewTab === "handoff") {
         if (s.has_receipt) {
           const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/submission-receipt.png`;
           const src = state.token ? await fetchPreviewBlobURL(path, seq) : apiURL(path);
           if (!src) return;
           pane.appendChild(el("img", { class: "preview-image", src, alt: "Submission Receipt" }));
+        } else if (s.has_attempt_screenshot) {
+          const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/submission-attempt.png`;
+          const src = state.token ? await fetchPreviewBlobURL(path, seq) : apiURL(path);
+          if (!src) return;
+          pane.appendChild(el("div", { class: "muted small", text: "Submission attempt screenshot (manual completion required):" }));
+          pane.appendChild(el("img", { class: "preview-image", src, alt: "Submission Attempt Screenshot" }));
         }
         pane.appendChild(el("div", { class: "output-box", text: d.handoff ? JSON.stringify(d.handoff, null, 2) : "No handoff.json present." }));
       }
@@ -1272,7 +1735,10 @@
       state.deliverablesSeq += 1;
       resetWorkspaceUserState();
       resetInspector();
-      $("sse-log").textContent = "Waiting for pipeline events...";
+      state.sseEvents = [];
+      renderSSELog();
+      state.lastWhy = null;
+      renderWhyPanel();
       clear($("staged-kb-list"));
       clear($("pending-questions-list"));
       clear($("projects-list"));
@@ -1280,7 +1746,9 @@
       clear($("sources-tbody"));
       clear($("jobs-tbody"));
       clear($("bundles-list"));
-      $("why-panel").textContent = "Select a job to inspect score components, matched skills, disqualifiers, and flags.";
+      clear($("kb-files-list"));
+      clear($("ai-stats-strip"));
+      $("digest-panel").classList.add("hidden");
       toast(`Switched workspace to ${val}`);
       connectSSE();
       refreshCurrentView();
@@ -1342,6 +1810,44 @@
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("KB lint complete");
     }));
+    $("btn-import-kb").addEventListener("click", uiAction(async () => {
+      const res = await apiFetch("/api/v1/kb/import", { method: "POST" });
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("Imported CSV/JSON files");
+      await loadWorkspaceView();
+    }));
+    $("btn-reset-kb").addEventListener("click", uiAction(async () => {
+      if (!window.confirm("Reset compiled KB cache and mining/finalize state? Your markdown files stay intact.")) return;
+      const res = await apiFetch("/api/v1/kb/reset", { method: "POST", json: { wipe_kb: false } });
+      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      toast("KB cache reset");
+      await loadWorkspaceView();
+    }));
+    const wireDropzone = (zoneId, inputId, onFiles) => {
+      const zone = $(zoneId);
+      const input = $(inputId);
+      if (!zone || !input) return;
+      zone.addEventListener("dragover", (e) => {
+        e.preventDefault();
+        zone.classList.add("drag-over");
+      });
+      zone.addEventListener("dragleave", () => zone.classList.remove("drag-over"));
+      zone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        zone.classList.remove("drag-over");
+        if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
+          onFiles(e.dataTransfer.files);
+        }
+      });
+    };
+    wireDropzone("stage-dropzone", "kb-stage-file", (files) => {
+      $("kb-stage-file").files = files;
+      $("btn-stage-upload").click();
+    });
+    wireDropzone("zip-dropzone", "kb-zip-file", (files) => {
+      $("kb-zip-file").files = files;
+      toast(`Selected ${files[0].name} — click Upload ZIP & Collect`);
+    });
     $("btn-refresh-identity-summary").addEventListener("click", uiAction(async () => {
       if (await renderIdentitySummary()) toast("Identity summary refreshed");
     }));
@@ -1499,6 +2005,36 @@
       return runDiscoverAction("/api/v1/sources/pull-packs", payload, "Registry packs pulled");
     }));
     $("btn-run-evaluate").addEventListener("click", uiAction(() => runDiscoverAction("/api/v1/evaluate", {}, "Evaluation complete")));
+    $("btn-view-digest").addEventListener("click", uiAction(async () => {
+      const dig = await apiFetch("/api/v1/digest", { params: { top: 10 } });
+      renderDigest(dig);
+      toast("Digest refreshed");
+    }));
+    $("btn-why-toggle-raw").addEventListener("click", () => {
+      state.whyRaw = !state.whyRaw;
+      $("btn-why-toggle-raw").textContent = state.whyRaw ? "Visual View" : "Raw JSON";
+      renderWhyPanel();
+    });
+    $("btn-research-company").addEventListener("click", uiAction(async () => {
+      const company = $("osint-company-input").value.trim();
+      if (!company) return toast("Enter a company name", true);
+      const res = await apiFetch("/api/v1/research", {
+        method: "POST",
+        json: { company, force_refresh: $("osint-force-refresh").checked },
+      });
+      renderResearchResult(res);
+      toast(`Researched ${company}`);
+    }));
+    $("btn-inspect-form").addEventListener("click", uiAction(async () => {
+      const url = $("form-inspect-url").value.trim();
+      if (!url) return toast("Enter a form URL", true);
+      const res = await apiFetch("/api/v1/form/inspect", {
+        method: "POST",
+        json: { url, canary_only: $("form-canary-only").checked },
+      });
+      renderFormInspectResult(res);
+      toast("Form inspected");
+    }));
     $("btn-process-single-job").addEventListener("click", uiAction(() => {
       const url = $("single-job-url").value.trim();
       if (!url) {
@@ -1528,6 +2064,28 @@
         json: { apply_mode: $("run-apply-mode").value, unattended: true, async: true },
       });
       toast("Run started (" + res.apply_mode + ")");
+    }));
+    document.querySelectorAll("#sse-filter-chips button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.sseFilter = b.dataset.sseFilter || "all";
+        document.querySelectorAll("#sse-filter-chips button").forEach((x) => x.classList.toggle("active", x === b));
+        renderSSELog();
+      });
+    });
+    $("btn-sse-clear").addEventListener("click", () => {
+      state.sseEvents = [];
+      renderSSELog();
+    });
+    $("select-bundle-state").addEventListener("change", uiAction(async (e) => {
+      const nextState = e.target.value;
+      if (!state.selectedSlug || !nextState) return;
+      await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/mark`, {
+        method: "POST",
+        json: { state: nextState },
+      });
+      e.target.value = "";
+      toast(`Marked ${nextState}`);
+      await loadDeliverablesView();
     }));
     document.querySelectorAll("#bucket-tabs button").forEach((b) => {
       b.addEventListener("click", () => {
@@ -1587,6 +2145,57 @@
 
     // Help search
     $("catalog-search").addEventListener("input", renderCatalog);
+
+    // Appearance customization modal
+    $("customize-ui-btn").addEventListener("click", () => {
+      syncAppearanceControls();
+      $("customize-modal").classList.remove("hidden");
+    });
+    $("customize-close-btn").addEventListener("click", () => $("customize-modal").classList.add("hidden"));
+    $("customize-modal").addEventListener("click", (e) => {
+      if (e.target === $("customize-modal")) $("customize-modal").classList.add("hidden");
+    });
+    document.querySelectorAll(".segmented[data-pref]").forEach((grp) => {
+      const pref = grp.dataset.pref;
+      grp.querySelectorAll("button[data-val]").forEach((btn) => {
+        btn.addEventListener("click", () => applyAppearancePref(pref, btn.dataset.val));
+      });
+    });
+    document.querySelectorAll("#accent-swatches .swatch").forEach((sw) => {
+      sw.addEventListener("click", () => applyAppearancePref("accent", sw.dataset.accent));
+    });
+    $("customize-reset-btn").addEventListener("click", () => {
+      applyAppearancePref("theme", "system");
+      applyAppearancePref("accent", "indigo");
+      applyAppearancePref("density", "comfortable");
+      applyAppearancePref("motion", "full");
+      applyAppearancePref("radius", "rounded");
+      toast("Appearance reset to defaults");
+    });
+
+    // Safe global keyboard shortcuts (ignored when typing in inputs/editors)
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "Escape") {
+        $("customize-modal").classList.add("hidden");
+        return;
+      }
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const t = e.target;
+      const tag = t && t.tagName ? t.tagName.toUpperCase() : "";
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || (t && t.isContentEditable)) return;
+      if (e.key === "1") switchView("workspace");
+      else if (e.key === "2") switchView("discover");
+      else if (e.key === "3") switchView("deliverables");
+      else if (e.key === "4") switchView("help");
+      else if (e.key === "t") applyTheme(currentTheme() === "dark" ? "light" : "dark");
+      else if (e.key === "/") {
+        const searchId = state.view === "discover" ? "job-filter-query" : (state.view === "help" ? "catalog-search" : "");
+        if (searchId && $(searchId)) {
+          e.preventDefault();
+          $(searchId).focus();
+        }
+      }
+    });
   }
 
   async function boot() {
