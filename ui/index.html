@@ -151,46 +151,58 @@
               <button class="btn btn-sm btn-primary" id="btn-save-ws-settings" type="button">Save</button>
             </div>
             <form id="ws-settings-form" class="mini-form">
-              <div class="inline-row">
-                <label class="field-label" for="ws-apply-mode">Apply Mode</label>
-                <select id="ws-apply-mode" class="select select-sm">
-                  <option value="prepare_only">prepare_only</option>
-                  <option value="confirm_each">confirm_each</option>
-                  <option value="full_auto">full_auto</option>
-                </select>
-                <label class="field-label" for="ws-cover-letter-policy">Cover Letter</label>
-                <select id="ws-cover-letter-policy" class="select select-sm">
-                  <option value="always">always</option>
-                  <option value="when_asked">when_asked</option>
-                  <option value="when_asked_or_unknown">when_asked_or_unknown</option>
-                  <option value="never">never</option>
-                </select>
+              <div class="settings-grid">
+                <div class="field-group">
+                  <label class="field-label" for="ws-apply-mode">Apply Mode</label>
+                  <select id="ws-apply-mode" class="select select-sm">
+                    <option value="prepare_only">prepare_only</option>
+                    <option value="confirm_each">confirm_each</option>
+                    <option value="full_auto">full_auto</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-cover-letter-policy">Cover Letter</label>
+                  <select id="ws-cover-letter-policy" class="select select-sm">
+                    <option value="always">always</option>
+                    <option value="when_asked">when_asked</option>
+                    <option value="when_asked_or_unknown">when_asked_or_unknown</option>
+                    <option value="never">never</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-ai-mode">AI Mode</label>
+                  <select id="ws-ai-mode" class="select select-sm">
+                    <option value="auto">auto</option>
+                    <option value="pinned">pinned</option>
+                    <option value="offline_local_only">offline_local_only</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-pinned-model">Pinned Model</label>
+                  <input id="ws-pinned-model" class="input input-sm" placeholder="provider/model (used when AI mode is pinned)">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-max-candidates">Max Candidates/Run</label>
+                  <input id="ws-max-candidates" class="input input-sm" type="number" min="1" step="1">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-daily-apply-cap">Daily Apply Cap</label>
+                  <input id="ws-daily-apply-cap" class="input input-sm" type="number" min="0" step="1">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-kb-refresh-hours">KB Refresh (h)</label>
+                  <input id="ws-kb-refresh-hours" class="input input-sm" type="number" min="0" step="1">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-source-refresh-hours">Source Refresh (h)</label>
+                  <input id="ws-source-refresh-hours" class="input input-sm" type="number" min="0" step="1">
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-max-ai-requests">Max AI Requests/Run</label>
+                  <input id="ws-max-ai-requests" class="input input-sm" type="number" min="0" step="1">
+                </div>
               </div>
-              <div class="inline-row">
-                <label class="field-label" for="ws-ai-mode">AI Mode</label>
-                <select id="ws-ai-mode" class="select select-sm">
-                  <option value="auto">auto</option>
-                  <option value="pinned">pinned</option>
-                  <option value="offline_local_only">offline_local_only</option>
-                </select>
-                <label class="field-label" for="ws-pinned-model">Pinned Model</label>
-                <input id="ws-pinned-model" class="input input-sm" placeholder="provider/model">
-              </div>
-              <div class="inline-row">
-                <label class="field-label" for="ws-max-candidates">Max Candidates/Run</label>
-                <input id="ws-max-candidates" class="input input-sm" type="number" min="1">
-                <label class="field-label" for="ws-daily-apply-cap">Daily Apply Cap</label>
-                <input id="ws-daily-apply-cap" class="input input-sm" type="number" min="0">
-              </div>
-              <div class="inline-row">
-                <label class="field-label" for="ws-kb-refresh-hours">KB Refresh (h)</label>
-                <input id="ws-kb-refresh-hours" class="input input-sm" type="number" min="1">
-                <label class="field-label" for="ws-source-refresh-hours">Source Refresh (h)</label>
-                <input id="ws-source-refresh-hours" class="input input-sm" type="number" min="1">
-                <label class="field-label" for="ws-max-ai-requests">Max AI Requests/Run</label>
-                <input id="ws-max-ai-requests" class="input input-sm" type="number" min="1">
-              </div>
-              <div class="inline-row">
+              <div class="inline-row wrap">
                 <label class="checkbox-label"><input type="checkbox" id="ws-redact-pii"> Redact PII for cloud providers</label>
                 <label class="checkbox-label"><input type="checkbox" id="ws-allow-training"> Allow training providers</label>
                 <label class="checkbox-label"><input type="checkbox" id="ws-respect-robots"> Respect robots.txt</label>

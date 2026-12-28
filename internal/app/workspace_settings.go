@@ -2,6 +2,7 @@ package app
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -68,7 +69,7 @@ func (s *Service) UpdateWorkspaceSettings(userSlug string, patch WorkspaceSettin
 		case domain.ApplyModePrepareOnly, domain.ApplyModeConfirmEach, domain.ApplyModeFullAuto:
 			cfg.Automation.ApplyMode = mode
 		default:
-			return WorkspaceSettingsView{}, fmt.Errorf("invalid apply_mode %q", strings.TrimSpace(*patch.ApplyMode))
+			return WorkspaceSettingsView{}, invalidSetting("apply_mode", *patch.ApplyMode)
 		}
 	}
 	if patch.CoverLetterPolicy != nil {
@@ -77,7 +78,7 @@ func (s *Service) UpdateWorkspaceSettings(userSlug string, patch WorkspaceSettin
 		case domain.CoverLetterAlways, domain.CoverLetterWhenAsked, domain.CoverLetterWhenAskedOrUnknown, domain.CoverLetterNever:
 			cfg.Automation.CoverLetterPolicy = policy
 		default:
-			return WorkspaceSettingsView{}, fmt.Errorf("invalid cover_letter_policy %q", strings.TrimSpace(*patch.CoverLetterPolicy))
+			return WorkspaceSettingsView{}, invalidSetting("cover_letter_policy", *patch.CoverLetterPolicy)
 		}
 	}
 	if patch.AIMode != nil {
@@ -86,28 +87,25 @@ func (s *Service) UpdateWorkspaceSettings(userSlug string, patch WorkspaceSettin
 		case domain.AIModeAuto, domain.AIModePinned, domain.AIModeOfflineLocalOnly:
 			cfg.AI.Mode = mode
 		default:
-			return WorkspaceSettingsView{}, fmt.Errorf("invalid ai.mode %q", strings.TrimSpace(*patch.AIMode))
+			return WorkspaceSettingsView{}, invalidSetting("ai.mode", *patch.AIMode)
 		}
 	}
 	if patch.PinnedModel != nil {
 		cfg.AI.PinnedModel = strings.TrimSpace(*patch.PinnedModel)
 	}
-	if err := applyPositiveIntPatch("max_candidates_per_run", patch.MaxCandidatesPerRun, &cfg.Workspace.MaxCandidatesPerRun); err != nil {
+	if err := applyIntPatch("max_candidates_per_run", patch.MaxCandidatesPerRun, &cfg.Workspace.MaxCandidatesPerRun, 1); err != nil {
 		return WorkspaceSettingsView{}, err
 	}
-	if err := applyPositiveIntPatch("kb_refresh_interval_hours", patch.KBRefreshIntervalHours, &cfg.Workspace.KBRefreshIntervalHours); err != nil {
+	if err := applyIntPatch("kb_refresh_interval_hours", patch.KBRefreshIntervalHours, &cfg.Workspace.KBRefreshIntervalHours, 0); err != nil {
 		return WorkspaceSettingsView{}, err
 	}
-	if err := applyPositiveIntPatch("source_refresh_interval_hours", patch.SourceRefreshIntervalHours, &cfg.Workspace.SourceRefreshIntervalHours); err != nil {
+	if err := applyIntPatch("source_refresh_interval_hours", patch.SourceRefreshIntervalHours, &cfg.Workspace.SourceRefreshIntervalHours, 0); err != nil {
 		return WorkspaceSettingsView{}, err
 	}
-	if patch.DailyApplyCap != nil {
-		if *patch.DailyApplyCap < 0 {
-			return WorkspaceSettingsView{}, fmt.Errorf("invalid daily_apply_cap %d", *patch.DailyApplyCap)
-		}
-		cfg.Limits.DailyApplyCap = *patch.DailyApplyCap
+	if err := applyIntPatch("daily_apply_cap", patch.DailyApplyCap, &cfg.Limits.DailyApplyCap, 0); err != nil {
+		return WorkspaceSettingsView{}, err
 	}
-	if err := applyPositiveIntPatch("max_ai_requests_per_run", patch.MaxAIRequestsPerRun, &cfg.Limits.MaxAIRequestsPerRun); err != nil {
+	if err := applyIntPatch("max_ai_requests_per_run", patch.MaxAIRequestsPerRun, &cfg.Limits.MaxAIRequestsPerRun, 0); err != nil {
 		return WorkspaceSettingsView{}, err
 	}
 	if patch.RedactPIIForCloud != nil {
@@ -120,8 +118,17 @@ func (s *Service) UpdateWorkspaceSettings(userSlug string, patch WorkspaceSettin
 		cfg.Sources.RespectRobots = *patch.RespectRobots
 	}
 
+	if _, statErr := os.Stat(ws.ConfigFile); os.IsNotExist(statErr) {
+		cfg.Workspace.WorkspacesRoot = ws.Root
+		cfg.Workspace.DefaultUser = ws.UserSlug
+	} else if statErr != nil {
+		return WorkspaceSettingsView{}, fmt.Errorf("stat config: %w", statErr)
+	}
 	if err := cfg.Validate(); err != nil {
 		return WorkspaceSettingsView{}, fmt.Errorf("invalid settings: %w", err)
+	}
+	if err := ws.EnsureDirs(); err != nil {
+		return WorkspaceSettingsView{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
 	if err := atomicWriteFile(ws.ConfigFile, []byte(cfg.RenderStarterTOML()), 0o600); err != nil {
 		return WorkspaceSettingsView{}, fmt.Errorf("write config: %w", err)
@@ -154,12 +161,26 @@ func workspaceSettingsView(ws workspace.Paths, cfg config.Config) WorkspaceSetti
 	}
 }
 
-func applyPositiveIntPatch(name string, patch *int, dst *int) error {
+func invalidSetting(field, value string) error {
+	return domain.NewError(
+		domain.ErrKindValidationFailed,
+		"app.UpdateWorkspaceSettings",
+		fmt.Sprintf("invalid %s %q", field, value),
+		domain.ErrValidationFailed,
+	)
+}
+
+func applyIntPatch(name string, patch *int, dst *int, minValue int) error {
 	if patch == nil {
 		return nil
 	}
-	if *patch <= 0 {
-		return fmt.Errorf("invalid %s %d: must be positive", name, *patch)
+	if *patch < minValue {
+		return domain.NewError(
+			domain.ErrKindValidationFailed,
+			"app.UpdateWorkspaceSettings",
+			fmt.Sprintf("invalid %s %d: must be >= %d", name, *patch, minValue),
+			domain.ErrValidationFailed,
+		)
 	}
 	*dst = *patch
 	return nil

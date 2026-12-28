@@ -41,27 +41,27 @@ type MineSummary struct {
 }
 
 type ProjectPatch struct {
-	Title        *string
-	RepoURL      *string
-	LiveURL      *string
-	Summary      *string
-	Stack        []string
-	Architecture []string
-	Impact       []string
-	Status       *domain.ItemStatus
+	Title        *string            `json:"title"`
+	RepoURL      *string            `json:"repo_url"`
+	LiveURL      *string            `json:"live_url"`
+	Summary      *string            `json:"summary"`
+	Stack        []string           `json:"stack"`
+	Architecture []string           `json:"architecture"`
+	Impact       []string           `json:"impact"`
+	Status       *domain.ItemStatus `json:"status"`
 }
 
 type ProblemPatch struct {
-	Title                *string
-	ProjectRef           *string
-	CommitSHA            *string
-	CommitURL            *string
-	Symptom              *string
-	RootCause            *string
-	SolutionAndTradeoffs *string
-	Impact               *string
-	Tags                 []string
-	Status               *domain.ItemStatus
+	Title                *string            `json:"title"`
+	ProjectRef           *string            `json:"project_ref"`
+	CommitSHA            *string            `json:"commit_sha"`
+	CommitURL            *string            `json:"commit_url"`
+	Symptom              *string            `json:"symptom"`
+	RootCause            *string            `json:"root_cause"`
+	SolutionAndTradeoffs *string            `json:"solution_and_tradeoffs"`
+	Impact               *string            `json:"impact"`
+	Tags                 []string           `json:"tags"`
+	Status               *domain.ItemStatus `json:"status"`
 }
 
 func (s *Service) buildRouter(ctx context.Context, ws workspace.Paths, cfg config.Config, st ports.Store, userID int64) *router.Router {
@@ -70,18 +70,21 @@ func (s *Service) buildRouter(ctx context.Context, ws workspace.Paths, cfg confi
 }
 
 func (s *Service) loadCompiledIdentity(ctx context.Context, ws workspace.Paths) domain.Identity {
+	return s.loadCompiledKB(ctx, ws).Identity
+}
+
+func (s *Service) loadCompiledKB(ctx context.Context, ws workspace.Paths) domain.CompiledKB {
 	if res, err := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); err == nil {
-		return res.Compiled.Identity
+		return res.Compiled
 	}
 	// Fall back to the last compiled cache when the KB cannot be recompiled.
-	var identity domain.Identity
+	var compiled domain.CompiledKB
 	if data, err := os.ReadFile(filepath.Join(ws.StateDir, "compiled_kb.json")); err == nil {
-		var compiled domain.CompiledKB
 		if json.Unmarshal(data, &compiled) == nil {
-			identity = compiled.Identity
+			return compiled
 		}
 	}
-	return identity
+	return domain.CompiledKB{}
 }
 
 // AddFact classifies free-form text, routes it to the matching KB artifact,

@@ -378,19 +378,9 @@ func (s *Service) GetKBIdentitySummary(ctx context.Context, userSlug string) (KB
 	if err != nil {
 		return KBIdentitySummary{}, err
 	}
-	var compiled domain.CompiledKB
-	loaded := false
-	if data, rErr := os.ReadFile(filepath.Join(ws.StateDir, "compiled_kb.json")); rErr == nil {
-		if json.Unmarshal(data, &compiled) == nil {
-			loaded = true
-		}
-	}
-	identity := compiled.Identity
-	if !loaded || compiled.CompiledAt.IsZero() {
-		identity = s.loadCompiledIdentity(ctx, ws)
-	}
+	compiled := s.loadCompiledKB(ctx, ws)
 	out := KBIdentitySummary{
-		Identity:            identity,
+		Identity:            compiled.Identity,
 		SkillsCount:         len(compiled.Skills),
 		ExperienceCount:     len(compiled.Experiences),
 		EducationCount:      len(compiled.Education),
@@ -398,8 +388,8 @@ func (s *Service) GetKBIdentitySummary(ctx context.Context, userSlug string) (KB
 		SolvedProblemsCount: len(compiled.SolvedProblems),
 		CompiledAt:          compiled.CompiledAt,
 	}
-	for i, sk := range compiled.Skills {
-		if i >= 8 {
+	for _, sk := range compiled.Skills {
+		if len(out.TopSkills) >= 8 {
 			break
 		}
 		if name := strings.TrimSpace(sk.CanonicalName); name != "" {

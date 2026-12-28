@@ -61,6 +61,28 @@ func newTestService(t *testing.T, root string) *app.Service {
 	return svc
 }
 
+func doJSONRequest(t *testing.T, srv *Server, method, path string, body any, wantCode int) *httptest.ResponseRecorder {
+	t.Helper()
+	var r io.Reader
+	if body != nil {
+		b, err := json.Marshal(body)
+		if err != nil {
+			t.Fatalf("marshal body: %v", err)
+		}
+		r = bytes.NewReader(b)
+	}
+	req := loopbackRequest(method, path, r)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != wantCode {
+		t.Fatalf("%s %s: got %d want %d: %s", method, path, rec.Code, wantCode, rec.Body.String())
+	}
+	return rec
+}
+
 func TestValidateServerConfigAndAuthCSRF(t *testing.T) {
 	for _, host := range []string{"0.0.0.0", "192.168.1.5", "::"} {
 		if err := ValidateServerConfig(ServerConfig{Host: host, Port: 7420}); err == nil {
@@ -147,24 +169,7 @@ func TestEndpointsKBPortfolioJobsAndDeliverables(t *testing.T) {
 
 	doJSON := func(method, path string, body any, wantCode int) *httptest.ResponseRecorder {
 		t.Helper()
-		var r io.Reader
-		if body != nil {
-			b, mErr := json.Marshal(body)
-			if mErr != nil {
-				t.Fatalf("marshal body: %v", mErr)
-			}
-			r = bytes.NewReader(b)
-		}
-		req := loopbackRequest(method, path, r)
-		if body != nil {
-			req.Header.Set("Content-Type", "application/json")
-		}
-		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, req)
-		if rec.Code != wantCode {
-			t.Fatalf("%s %s: got %d want %d: %s", method, path, rec.Code, wantCode, rec.Body.String())
-		}
-		return rec
+		return doJSONRequest(t, srv, method, path, body, wantCode)
 	}
 
 	// Embedded UI serves HTML, CSS, JS.
@@ -324,6 +329,93 @@ func TestEndpointsKBPortfolioJobsAndDeliverables(t *testing.T) {
 	doJSON(http.MethodGet, "/api/v1/digest?user=alice", nil, http.StatusOK)
 	doJSON(http.MethodGet, "/api/v1/status?user=alice", nil, http.StatusOK)
 	doJSON(http.MethodGet, "/api/v1/providers?user=alice", nil, http.StatusOK)
+}
+
+func TestWorkspaceSettingsAndKBIdentitySummaryEndpoints(t *testing.T) {
+	root := t.TempDir()
+	svc := newTestService(t, root)
+	srv, err := NewServer(svc, ServerConfig{Host: DefaultHost, Port: DefaultPort}, ui.Assets)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	decodeSettings := func(rec *httptest.ResponseRecorder) app.WorkspaceSettingsView {
+		t.Helper()
+		var env struct {
+			Settings app.WorkspaceSettingsView `json:"settings"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &env); err != nil {
+			t.Fatalf("decode settings response: %v", err)
+		}
+		return env.Settings
+	}
+
+	doJSONRequest(t, srv, http.MethodPost, "/api/v1/init?user=alice", nil, http.StatusOK)
+	settings := decodeSettings(doJSONRequest(t, srv, http.MethodGet, "/api/v1/workspace/settings?user=alice", nil, http.StatusOK))
+	if settings.ApplyMode != string(domain.ApplyModePrepareOnly) ||
+		settings.AIMode != string(domain.AIModeAuto) ||
+		settings.MaxCandidatesPerRun != 15 ||
+		settings.DailyApplyCap != 10 ||
+		settings.MaxAIRequestsPerRun != 100 ||
+		settings.ConfigFile == "" {
+		t.Fatalf("unexpected default settings: %+v", settings)
+	}
+
+	settings = decodeSettings(doJSONRequest(t, srv, http.MethodPut, "/api/v1/workspace/settings?user=alice", map[string]any{
+		"apply_mode":             "confirm_each",
+		"ai_mode":                "pinned",
+		"pinned_model":           "openrouter/model-x",
+		"max_candidates_per_run": 5,
+		"daily_apply_cap":        0,
+		"respect_robots":         false,
+	}, http.StatusOK))
+	if settings.ApplyMode != string(domain.ApplyModeConfirmEach) ||
+		settings.AIMode != string(domain.AIModePinned) ||
+		settings.PinnedModel != "openrouter/model-x" ||
+		settings.MaxCandidatesPerRun != 5 ||
+		settings.DailyApplyCap != 0 ||
+		settings.RespectRobots ||
+		settings.CoverLetterPolicy != string(domain.CoverLetterWhenAskedOrUnknown) ||
+		settings.MaxAIRequestsPerRun != 100 {
+		t.Fatalf("unexpected updated settings: %+v", settings)
+	}
+
+	for _, body := range []map[string]any{
+		{"max_candidates_per_run": 0},
+		{"ai_mode": "pinned", "pinned_model": "   "},
+	} {
+		errRec := doJSONRequest(t, srv, http.MethodPut, "/api/v1/workspace/settings?user=alice", body, http.StatusBadRequest)
+		var errBody struct {
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}
+		if err := json.Unmarshal(errRec.Body.Bytes(), &errBody); err != nil {
+			t.Fatalf("decode error response: %v", err)
+		}
+		if errBody.Code != string(domain.ErrKindValidationFailed) || errBody.Error == "" {
+			t.Fatalf("unexpected error body: %+v", errBody)
+		}
+	}
+
+	settings = decodeSettings(doJSONRequest(t, srv, http.MethodGet, "/api/v1/workspace/settings?user=alice", nil, http.StatusOK))
+	if settings.MaxCandidatesPerRun != 5 || settings.PinnedModel != "openrouter/model-x" || settings.AIMode != string(domain.AIModePinned) {
+		t.Fatalf("failed patches mutated settings: %+v", settings)
+	}
+
+	profile := "## Identity\nFull Name: Alice Example\nEmail: alice@example.test\n\n## Skills\n- Go | production | 5 | 2026\n- Rust | project | 2 | 2025\n"
+	if err := os.WriteFile(filepath.Join(root, "alice", "kb", "profile.md"), []byte(profile), 0o600); err != nil {
+		t.Fatalf("write profile: %v", err)
+	}
+	summaryRec := doJSONRequest(t, srv, http.MethodGet, "/api/v1/kb/identity-summary?user=alice", nil, http.StatusOK)
+	var summary app.KBIdentitySummary
+	if err := json.Unmarshal(summaryRec.Body.Bytes(), &summary); err != nil {
+		t.Fatalf("decode identity summary: %v", err)
+	}
+	if summary.Identity.FullName != "Alice Example" || summary.SkillsCount != 2 ||
+		len(summary.TopSkills) != 2 || summary.CompiledAt.IsZero() {
+		t.Fatalf("unexpected identity summary: %+v", summary)
+	}
 }
 
 func TestSSEEventFanOut(t *testing.T) {

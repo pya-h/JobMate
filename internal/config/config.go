@@ -535,7 +535,11 @@ func (c Config) Validate() error {
 		return invalid("automation.cover_letter_policy", string(c.Automation.CoverLetterPolicy))
 	}
 	switch c.AI.Mode {
-	case domain.AIModeAuto, domain.AIModePinned, domain.AIModeOfflineLocalOnly:
+	case domain.AIModeAuto, domain.AIModeOfflineLocalOnly:
+	case domain.AIModePinned:
+		if strings.TrimSpace(c.AI.PinnedModel) == "" {
+			return invalid("ai.pinned_model", "required when ai.mode is pinned")
+		}
 	default:
 		return invalid("ai.mode", string(c.AI.Mode))
 	}
@@ -568,8 +572,11 @@ func (c Config) Validate() error {
 	if slug := strings.TrimSpace(strings.ToLower(c.Workspace.DefaultUser)); slug != "" && !validConfigSlugRE.MatchString(slug) {
 		return invalid("workspace.default_user", c.Workspace.DefaultUser)
 	}
-	if c.Workspace.KBRefreshIntervalHours < 0 || c.Workspace.SourceRefreshIntervalHours < 0 || c.Workspace.MaxCandidatesPerRun < 0 {
-		return invalid("workspace", "negative interval or candidate limit")
+	if c.Workspace.MaxCandidatesPerRun < 1 {
+		return invalid("workspace.max_candidates_per_run", fmt.Sprintf("%d", c.Workspace.MaxCandidatesPerRun))
+	}
+	if c.Workspace.KBRefreshIntervalHours < 0 || c.Workspace.SourceRefreshIntervalHours < 0 {
+		return invalid("workspace", "negative refresh interval")
 	}
 	if c.Discovery.WebSourceRefreshIntervalHours < 0 || c.Limits.PerCompanyCooldownDays < 0 || c.Schedule.DiscoverEveryHours < 0 || c.Filters.FreshnessMaxDays < 0 {
 		return invalid("intervals", "negative day/hour interval")

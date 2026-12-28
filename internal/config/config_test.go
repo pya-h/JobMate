@@ -96,7 +96,10 @@ func TestValidateRejectsBadRangesSlugsConflictsAndSecretPrefixes(t *testing.T) {
 		toml string
 	}{
 		{"bad slug", "[workspace]\ndefault_user = \"bad slug!\"\n"},
+		{"zero max candidates", "[workspace]\nmax_candidates_per_run = 0\n"},
 		{"negative limit", "[limits]\ndaily_apply_cap = -1\n"},
+		{"pinned mode without model", "[ai]\nmode = \"pinned\"\n"},
+		{"pinned mode with blank model", "[ai]\nmode = \"pinned\"\npinned_model = \"   \"\n"},
 		{"min above target", "[compensation]\nmin_floor = 120000\ntarget_ask = 90000\n"},
 		{"bad digest time", "[schedule]\ndigest_time = \"25:99\"\n"},
 		{"strata port conflict", "[ai.providers.strata]\nenabled = true\nbase_url = \"http://localhost:8080/v1\"\n[ai.providers.llama_cpp]\nenabled = true\nbase_url = \"http://127.0.0.1:8080/v1\"\n"},
@@ -110,6 +113,19 @@ func TestValidateRejectsBadRangesSlugsConflictsAndSecretPrefixes(t *testing.T) {
 				t.Fatalf("%s: expected ValidationFailed, got %v", tc.name, err)
 			}
 		})
+	}
+}
+
+func TestParseAcceptsPinnedModeWithModelAndPositiveCandidateLimit(t *testing.T) {
+	cfg, err := config.Parse([]byte("[ai]\nmode = \"pinned\"\npinned_model = \"openrouter/model-x\"\n\n[workspace]\nmax_candidates_per_run = 1\n"))
+	if err != nil {
+		t.Fatalf("Parse: %v", err)
+	}
+	if cfg.AI.Mode != domain.AIModePinned || cfg.AI.PinnedModel != "openrouter/model-x" {
+		t.Fatalf("unexpected AI config: %+v", cfg.AI)
+	}
+	if cfg.Workspace.MaxCandidatesPerRun != 1 {
+		t.Fatalf("max_candidates_per_run = %d, want 1", cfg.Workspace.MaxCandidatesPerRun)
 	}
 }
 
