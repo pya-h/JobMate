@@ -182,20 +182,42 @@ func TestStagingAndHardenedZipUpload(t *testing.T) {
 	if err != nil || rel != "notes.md" {
 		t.Fatalf("StageFile: rel=%q err=%v", rel, err)
 	}
-	if _, err := kb.StageFile(staging, "evil.sh", strings.NewReader("echo hi"), kb.DefaultUploadLimits()); !domain.IsKind(err, domain.ErrKindValidationFailed) {
-		t.Fatalf("expected .sh rejection, got %v", err)
+	txtRel, err := kb.StageFile(staging, "resume.txt", strings.NewReader("## Identity\nFull Name: Alex Example\n"), kb.DefaultUploadLimits())
+	if err != nil || txtRel != "resume.txt" {
+		t.Fatalf("StageFile .txt: rel=%q err=%v", txtRel, err)
+	}
+	// Unsupported extensions are silently skipped instead of failing.
+	skipped, err := kb.StageFile(staging, "evil.sh", strings.NewReader("echo hi"), kb.DefaultUploadLimits())
+	if err != nil || skipped != "" {
+		t.Fatalf("expected silent skip for .sh, got rel=%q err=%v", skipped, err)
+	}
+	if _, err := os.Stat(filepath.Join(staging, "evil.sh")); !os.IsNotExist(err) {
+		t.Fatalf("skipped file must not be written to staging: %v", err)
 	}
 	moved, err := kb.CommitStaged(staging, kbDir)
-	if err != nil || len(moved) != 1 {
+	if err != nil || len(moved) != 2 {
 		t.Fatalf("CommitStaged: moved=%v err=%v", moved, err)
+	}
+	if _, err := os.Stat(filepath.Join(kbDir, "resume.txt")); err != nil {
+		t.Fatalf("committed .txt missing: %v", err)
+	}
+	// A disallowed file that predates the allowlist is ignored, not committed.
+	if err := os.WriteFile(filepath.Join(staging, "legacy.pdf"), []byte("%PDF-1.4"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	moved, err = kb.CommitStaged(staging, kbDir)
+	if err != nil || len(moved) != 0 {
+		t.Fatalf("CommitStaged with legacy.pdf: moved=%v err=%v", moved, err)
 	}
 
 	validZip := buildZip(t, []zipSpec{
 		{name: "extra.md", body: "## Skills\n- Go | production\n", mode: 0o600},
 		{name: "Positions.csv", body: "Company Name,Title\nBeta,Dev\n", mode: 0o600},
+		{name: "bio.txt", body: "## Identity\nFull Name: Alex Example\n", mode: 0o600},
+		{name: "slide-deck.pdf", body: "%PDF-unsupported", mode: 0o600},
 	})
 	written, err := kb.ExtractZipBytes(validZip, kbDir, kb.DefaultUploadLimits())
-	if err != nil || len(written) != 2 {
+	if err != nil || len(written) != 3 {
 		t.Fatalf("ExtractZipBytes valid: written=%v err=%v", written, err)
 	}
 
@@ -530,5 +552,133 @@ func TestFlexibleParsersAndBaseTemplateExclusion(t *testing.T) {
 		if strings.Contains(opener, "template sentinel") {
 			t.Fatalf("template HTML leaked into voice profile: %+v", res.Compiled.VoiceProfile.CommonOpeners)
 		}
+	}
+}
+
+func TestSyncProfileIdentityUpdatesCompiledValues(t *testing.T) {
+	root := t.TempDir()
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(kbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	starter := `## Identity
+Full Name: Your Name
+Email: you@example.com
+Residence Country: Exampleland
+Citizenship:
+Timezone: UTC+00:00
+Work Authorization:
+Relocation: Open to remote
+Notice Period: 2 weeks
+Languages: English (Fluent)
+
+## Links
+GitHub:
+LinkedIn:
+Portfolio:
+Website:
+
+## Notes
+User prose that must survive the sync.
+`
+	profilePath := filepath.Join(kbDir, kb.ProfileFile)
+	if err := os.WriteFile(profilePath, []byte(starter), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// A .txt document contributes parsed skills and must be scanned.
+	if err := os.WriteFile(filepath.Join(kbDir, "resume.txt"), []byte("## Skills\n- Go | production | 5 | 2026\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("compile with .txt: %v", err)
+	}
+	if res.FilesScanned != 2 {
+		t.Fatalf("expected .txt to be scanned, got FilesScanned=%d", res.FilesScanned)
+	}
+	if len(res.Compiled.Skills) != 1 || res.Compiled.Skills[0].CanonicalName != "Go" {
+		t.Fatalf("expected .txt skills to parse, got %+v", res.Compiled.Skills)
+	}
+
+	compiled := res.Compiled.Identity
+	compiled.FullName = "Alex Example"
+	compiled.Email = "alex@example.test"
+	compiled.Links.GitHub = "https://github.com/example/alex"
+
+	changed, err := kb.SyncProfileIdentity(kbDir, compiled)
+	if err != nil || !changed {
+		t.Fatalf("SyncProfileIdentity: changed=%t err=%v", changed, err)
+	}
+	data, err := os.ReadFile(profilePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := string(data)
+	if !strings.Contains(got, "Full Name: Alex Example") || !strings.Contains(got, "Email: alex@example.test") {
+		t.Fatalf("identity fields not synced:\n%s", got)
+	}
+	if !strings.Contains(got, "GitHub: https://github.com/example/alex") {
+		t.Fatalf("links not synced:\n%s", got)
+	}
+	// Empty compiled values must not clobber user text.
+	if !strings.Contains(got, "Residence Country: Exampleland") || !strings.Contains(got, "Relocation: Open to remote") {
+		t.Fatalf("user text clobbered by empty compiled values:\n%s", got)
+	}
+	// Unrelated sections survive untouched.
+	if !strings.Contains(got, "User prose that must survive the sync.") {
+		t.Fatalf("non-identity section damaged:\n%s", got)
+	}
+	// Re-syncing the same identity is a no-op.
+	changed, err = kb.SyncProfileIdentity(kbDir, compiled)
+	if err != nil || changed {
+		t.Fatalf("second sync should be no-op: changed=%t err=%v", changed, err)
+	}
+
+	// Missing canonical keys are appended when a compiled value exists.
+	// compiled still carries the values parsed from the starter profile
+	// (residence, timezone, relocation, notice period, languages) plus the
+	// overrides above, so they must be re-appended to the stripped profile.
+	if err := os.WriteFile(profilePath, []byte("## Identity\nFull Name: Alex Example\n\n## Links\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	compiled.Phone = "+1 555 0100"
+	changed, err = kb.SyncProfileIdentity(kbDir, compiled)
+	if err != nil || !changed {
+		t.Fatalf("append sync: changed=%t err=%v", changed, err)
+	}
+	data, _ = os.ReadFile(profilePath)
+	got = string(data)
+	if !strings.Contains(got, "Residence Country: Exampleland") || !strings.Contains(got, "Email: alex@example.test") {
+		t.Fatalf("missing identity keys not appended:\n%s", got)
+	}
+	if !strings.Contains(got, "GitHub: https://github.com/example/alex") {
+		t.Fatalf("missing link key not appended:\n%s", got)
+	}
+	// Keys without a compiled value are never appended.
+	if strings.Contains(got, "LinkedIn:") {
+		t.Fatalf("empty-value key must not be appended:\n%s", got)
+	}
+}
+
+func TestIsStarterIdentityValue(t *testing.T) {
+	if !kb.IsStarterIdentityValue("full name", "Your Name") {
+		t.Error("starter full name placeholder not detected")
+	}
+	if !kb.IsStarterIdentityValue("Email", "you@example.com") {
+		t.Error("key matching must be case-insensitive")
+	}
+	if !kb.IsStarterIdentityValue("timezone", "  UTC+00:00 ") {
+		t.Error("values must be trimmed before comparison")
+	}
+	if kb.IsStarterIdentityValue("full name", "Paya") {
+		t.Error("real user values must not match placeholders")
+	}
+	if kb.IsStarterIdentityValue("github", "https://github.com/x") {
+		t.Error("unknown keys must never match")
+	}
+	if kb.IsStarterIdentityValue("full name", "") {
+		t.Error("empty values must not match")
 	}
 }

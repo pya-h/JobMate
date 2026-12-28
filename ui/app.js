@@ -332,6 +332,8 @@
       apiFetch("/api/v1/problems"),
       apiFetch("/api/v1/providers"),
     ]);
+    renderIdentitySummary().catch(() => {});
+    loadWorkspaceSettings().catch(() => {});
 
     const kpis = $("status-kpis");
     clear(kpis);
@@ -407,6 +409,108 @@
     renderProjects(projects.projects || []);
     renderProblems(problems.problems || []);
     renderProviders(providers.providers || [], providers.warnings || []);
+  }
+
+  async function renderIdentitySummary() {
+    const box = $("kb-identity-summary");
+    const sum = await apiFetch("/api/v1/kb/identity-summary");
+    const id = sum.identity || {};
+    const links = id.links || {};
+    clear(box);
+
+    const rows = [];
+    const addRow = (label, val) => {
+      if (val && String(val).trim()) rows.push([label, String(val).trim()]);
+    };
+    addRow("Name", id.full_name || id.display_name);
+    addRow("Email", id.email);
+    addRow("Phone", id.phone);
+    addRow("Residence", id.residence_country);
+    addRow("Timezone", id.timezone);
+    if ((id.citizenship_countries || []).length) addRow("Citizenship", id.citizenship_countries.join(", "));
+    if ((id.work_authorization_facts || []).length) addRow("Work auth", id.work_authorization_facts.join("; "));
+    addRow("Relocation", id.relocation_willingness);
+    addRow("Notice period", id.notice_period);
+    if ((id.languages || []).length) addRow("Languages", id.languages.map((l) => `${l.name}${l.level ? ` (${l.level})` : ""}`).join(", "));
+    addRow("GitHub", links.github);
+    addRow("LinkedIn", links.linkedin);
+    addRow("Portfolio", links.portfolio);
+    addRow("Website", links.website);
+    addRow("X", links.x);
+
+    if (!rows.length) {
+      box.appendChild(el("div", { class: "muted small", text: "No identity details collected yet. Add your profile to the KB, then collect." }));
+    } else {
+      const tbl = el("div", { class: "stack-list" });
+      for (const [label, val] of rows) {
+        tbl.appendChild(el("div", { class: "list-card" }, [
+          el("span", { class: "field-label", text: label }),
+          el("div", { text: val }),
+        ]));
+      }
+      box.appendChild(tbl);
+    }
+
+    const counts = el("div", { class: "inline-row" }, [
+      el("span", { class: "badge info", text: `${sum.skills_count || 0} skills` }),
+      el("span", { class: "badge info", text: `${sum.experience_count || 0} experiences` }),
+      el("span", { class: "badge info", text: `${sum.education_count || 0} education` }),
+      el("span", { class: "badge info", text: `${sum.proud_projects_count || 0} proud projects` }),
+      el("span", { class: "badge info", text: `${sum.solved_problems_count || 0} problems` }),
+    ]);
+    box.appendChild(counts);
+
+    const qs = sum.open_questions || [];
+    box.appendChild(el("h3", { text: "Wants to know more about" }));
+    if (!qs.length) {
+      box.appendChild(el("div", { class: "muted small", text: "No open questions — the profile looks complete." }));
+    } else {
+      const qbox = el("ul", { class: "item-list" });
+      for (const q of qs.slice(0, 10)) {
+        qbox.appendChild(el("li", { text: q.question }));
+      }
+      box.appendChild(qbox);
+    }
+  }
+
+  async function loadWorkspaceSettings() {
+    const res = await apiFetch("/api/v1/workspace/settings");
+    const s = res.settings || {};
+    $("ws-apply-mode").value = s.apply_mode || "prepare_only";
+    $("ws-cover-letter-policy").value = s.cover_letter_policy || "when_asked";
+    $("ws-ai-mode").value = s.ai_mode || "auto";
+    $("ws-pinned-model").value = s.pinned_model || "";
+    $("ws-max-candidates").value = s.max_candidates_per_run || 10;
+    $("ws-daily-apply-cap").value = s.daily_apply_cap || 0;
+    $("ws-kb-refresh-hours").value = s.kb_refresh_interval_hours || 24;
+    $("ws-source-refresh-hours").value = s.source_refresh_interval_hours || 24;
+    $("ws-max-ai-requests").value = s.max_ai_requests_per_run || 200;
+    $("ws-redact-pii").checked = !!s.redact_pii_for_cloud;
+    $("ws-allow-training").checked = !!s.allow_training_providers;
+    $("ws-respect-robots").checked = !!s.respect_robots;
+    $("ws-config-path").textContent = s.config_file || "";
+  }
+
+  async function saveWorkspaceSettings() {
+    const patch = {
+      apply_mode: $("ws-apply-mode").value,
+      cover_letter_policy: $("ws-cover-letter-policy").value,
+      ai_mode: $("ws-ai-mode").value,
+      pinned_model: $("ws-pinned-model").value.trim(),
+      max_candidates_per_run: parseInt($("ws-max-candidates").value, 10),
+      daily_apply_cap: parseInt($("ws-daily-apply-cap").value, 10),
+      kb_refresh_interval_hours: parseInt($("ws-kb-refresh-hours").value, 10),
+      source_refresh_interval_hours: parseInt($("ws-source-refresh-hours").value, 10),
+      max_ai_requests_per_run: parseInt($("ws-max-ai-requests").value, 10),
+      redact_pii_for_cloud: $("ws-redact-pii").checked,
+      allow_training_providers: $("ws-allow-training").checked,
+      respect_robots: $("ws-respect-robots").checked,
+    };
+    const out = $("ws-settings-output");
+    const res = await apiFetch("/api/v1/workspace/settings", { method: "PUT", json: patch });
+    toast("Workspace settings saved");
+    out.textContent = JSON.stringify(res.settings || {}, null, 2);
+    out.classList.remove("hidden");
   }
 
   function renderProjects(list) {
@@ -1042,6 +1146,12 @@
       $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
       toast("KB lint complete");
     }));
+    $("btn-refresh-identity-summary").addEventListener("click", uiAction(async () => {
+      await renderIdentitySummary();
+      toast("Identity summary refreshed");
+    }));
+    $("ws-settings-form").addEventListener("submit", (e) => e.preventDefault());
+    $("btn-save-ws-settings").addEventListener("click", uiAction(saveWorkspaceSettings));
     $("btn-stage-upload").addEventListener("click", uiAction(async () => {
       const files = $("kb-stage-file").files;
       if (!files.length) return toast("Select file(s) first", true);

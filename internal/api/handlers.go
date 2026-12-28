@@ -160,6 +160,37 @@ func (s *Server) handleKBLint(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, rep)
 }
 
+func (s *Server) handleKBIdentitySummary(w http.ResponseWriter, r *http.Request) {
+	sum, err := s.svc.GetKBIdentitySummary(r.Context(), s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, sum)
+}
+
+func (s *Server) handleWorkspaceSettings(w http.ResponseWriter, r *http.Request) {
+	view, err := s.svc.GetWorkspaceSettings(s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
+}
+
+func (s *Server) handleUpdateWorkspaceSettings(w http.ResponseWriter, r *http.Request) {
+	patch, ok := decodeJSONBody[app.WorkspaceSettingsPatch](w, r)
+	if !ok {
+		return
+	}
+	view, err := s.svc.UpdateWorkspaceSettings(s.userSlug(r), patch)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"settings": view})
+}
+
 func (s *Server) handleKBImport(w http.ResponseWriter, r *http.Request) {
 	res, err := s.svc.ImportKB(s.userSlug(r))
 	if err != nil {
