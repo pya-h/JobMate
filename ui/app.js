@@ -485,6 +485,25 @@
     ]);
     box.appendChild(counts);
 
+    const voiceRows = [];
+    if (sum.voice_avg_sentence_len > 0) voiceRows.push(["Avg sentence", `${sum.voice_avg_sentence_len} words`]);
+    if (sum.voice_contraction_rate > 0) voiceRows.push(["Contractions", `~${Math.round(sum.voice_contraction_rate * 100)} per 100 words`]);
+    if ((sum.common_openers || []).length) voiceRows.push(["Common openers", sum.common_openers.join(", ")]);
+    if ((sum.avoided_words || []).length) voiceRows.push(["Avoided words", sum.avoided_words.join(", ")]);
+    if ((sum.banned_phrases || []).length) voiceRows.push(["Banned phrases", sum.banned_phrases.join(", ")]);
+    if (sum.voice_notes) voiceRows.push(["Voice notes", sum.voice_notes]);
+    if (voiceRows.length) {
+      box.appendChild(el("h3", { text: "Voice & Tone (what generated text is matched to)" }));
+      const vbox = el("div", { class: "stack-list" });
+      for (const [label, val] of voiceRows) {
+        vbox.appendChild(el("div", { class: "list-card" }, [
+          el("span", { class: "field-label", text: label }),
+          el("div", { text: val }),
+        ]));
+      }
+      box.appendChild(vbox);
+    }
+
     const qs = sum.open_questions || [];
     box.appendChild(el("h3", { text: "Wants to know more about" }));
     if (!qs.length) {

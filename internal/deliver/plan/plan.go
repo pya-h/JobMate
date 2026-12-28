@@ -256,6 +256,7 @@ func refineWithLLM(ctx context.Context, in Input, base SelectionPlan) (Selection
 	if len(in.NegativeConstraints) > 0 {
 		sys += " Avoid these patterns: " + strings.Join(in.NegativeConstraints, "; ") + "."
 	}
+	sys += voiceGuidanceSuffix(in.KB)
 
 	resp, err := in.Router.Generate(ctx, provider.GenerateRequest{
 		Tier:      domain.TierStandard,
@@ -348,6 +349,40 @@ func refineWithLLM(ctx context.Context, in Input, base SelectionPlan) (Selection
 		modelLabel = resp.Model
 	}
 	return out, modelLabel, true
+}
+
+// voiceGuidanceSuffix tells the model to write candidate-facing prose in the
+// candidate's learned voice — the sentence rhythm and vocabulary of their own
+// writing — while keeping correct spelling and grammar. JobMate learns the
+// user's tone, never their typos or grammatical mistakes.
+func voiceGuidanceSuffix(kb domain.CompiledKB) string {
+	var parts []string
+	vp := kb.VoiceProfile
+	if vp.AvgSentenceLen > 0 {
+		parts = append(parts, fmt.Sprintf("natural sentence rhythm of roughly %.0f words per sentence", vp.AvgSentenceLen))
+	}
+	if avoid := trimmedWords(vp.AvoidedWords); len(avoid) > 0 {
+		parts = append(parts, "never use words like: "+strings.Join(avoid, ", "))
+	}
+	if vn := strings.TrimSpace(kb.WritingRules.VoiceNotes); vn != "" {
+		parts = append(parts, "voice notes: "+vn)
+	}
+	suffix := " Write the way the candidate writes: concrete, plain, human wording — never corporate boilerplate."
+	if len(parts) > 0 {
+		suffix += " Match their learned voice: " + strings.Join(parts, "; ") + "."
+	}
+	suffix += " Always use correct spelling and grammar; do not imitate the candidate's typos or grammatical mistakes."
+	return suffix
+}
+
+func trimmedWords(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if t := strings.TrimSpace(s); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // TrimLowestRelevanceBullet removes one lowest-scored bullet so the PDF

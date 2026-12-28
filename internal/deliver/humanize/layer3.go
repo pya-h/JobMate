@@ -109,12 +109,18 @@ func rewriteLineWithAI(ctx context.Context, line string, flagged []Finding, prev
 	for _, f := range flagged {
 		reasons = append(reasons, f.RuleID+":"+f.Snippet)
 	}
+	// Tell the model up front which words the candidate avoids, so rewrites
+	// never reintroduce them (validateAIRewrite would reject them anyway).
+	avoid := make([]string, 0, len(reasons)+len(opts.NegativeRules)+len(opts.VoiceProfile.AvoidedWords))
+	avoid = append(avoid, reasons...)
+	avoid = append(avoid, opts.NegativeRules...)
+	avoid = append(avoid, opts.VoiceProfile.AvoidedWords...)
 	sys := fmt.Sprintf(
-		"Rewrite ONLY this single line in plain human engineering prose. Preserve every factual detail and number verbatim. Target avg sentence length %.1f words (stddev %.1f), contraction rate %.2f. Avoid: %s.",
+		"Rewrite ONLY this single line in plain human engineering prose. Preserve every factual detail and number verbatim. Target avg sentence length %.1f words (stddev %.1f), contraction rate %.2f. Avoid: %s. Write in correct spelling and grammar — match the candidate's tone, never imitate their typos or grammatical mistakes.",
 		opts.VoiceProfile.AvgSentenceLen,
 		opts.VoiceProfile.LenStdDev,
 		opts.VoiceProfile.ContractionRate,
-		strings.Join(append(reasons, opts.NegativeRules...), "; "),
+		strings.Join(avoid, "; "),
 	)
 	resp, err := opts.Router.Generate(ctx, provider.GenerateRequest{
 		Tier:      domain.TierNano,

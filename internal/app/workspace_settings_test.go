@@ -245,6 +245,9 @@ func TestGetKBIdentitySummaryCountsTopSkillsAndOpenQuestions(t *testing.T) {
 	if sum.CompiledAt.IsZero() {
 		t.Fatalf("CompiledAt is zero")
 	}
+	if sum.VoiceAvgSentenceLen <= 0 {
+		t.Fatalf("VoiceAvgSentenceLen = %v, want > 0 from user prose samples", sum.VoiceAvgSentenceLen)
+	}
 }
 
 func TestGetKBIdentitySummaryRecompilesStaleCache(t *testing.T) {

@@ -362,15 +362,21 @@ func (s *Service) LintKB(ctx context.Context, userSlug string) (kb.LintReport, e
 // compiled identity, KB coverage counts, and the open questions the app still
 // wants answered.
 type KBIdentitySummary struct {
-	Identity            domain.Identity         `json:"identity"`
-	SkillsCount         int                     `json:"skills_count"`
-	TopSkills           []string                `json:"top_skills,omitempty"`
-	ExperienceCount     int                     `json:"experience_count"`
-	EducationCount      int                     `json:"education_count"`
-	ProudProjectsCount  int                     `json:"proud_projects_count"`
-	SolvedProblemsCount int                     `json:"solved_problems_count"`
-	OpenQuestions       []ports.PendingQuestion `json:"open_questions,omitempty"`
-	CompiledAt          time.Time               `json:"compiled_at,omitempty"`
+	Identity             domain.Identity         `json:"identity"`
+	SkillsCount          int                     `json:"skills_count"`
+	TopSkills            []string                `json:"top_skills,omitempty"`
+	ExperienceCount      int                     `json:"experience_count"`
+	EducationCount       int                     `json:"education_count"`
+	ProudProjectsCount   int                     `json:"proud_projects_count"`
+	SolvedProblemsCount  int                     `json:"solved_problems_count"`
+	OpenQuestions        []ports.PendingQuestion `json:"open_questions,omitempty"`
+	CompiledAt           time.Time               `json:"compiled_at,omitempty"`
+	VoiceAvgSentenceLen  float64                 `json:"voice_avg_sentence_len,omitempty"`
+	VoiceContractionRate float64                 `json:"voice_contraction_rate,omitempty"`
+	CommonOpeners        []string                `json:"common_openers,omitempty"`
+	AvoidedWords         []string                `json:"avoided_words,omitempty"`
+	BannedPhrases        []string                `json:"banned_phrases,omitempty"`
+	VoiceNotes           string                  `json:"voice_notes,omitempty"`
 }
 
 func (s *Service) GetKBIdentitySummary(ctx context.Context, userSlug string) (KBIdentitySummary, error) {
@@ -380,13 +386,19 @@ func (s *Service) GetKBIdentitySummary(ctx context.Context, userSlug string) (KB
 	}
 	compiled := s.loadCompiledKB(ctx, ws)
 	out := KBIdentitySummary{
-		Identity:            compiled.Identity,
-		SkillsCount:         len(compiled.Skills),
-		ExperienceCount:     len(compiled.Experiences),
-		EducationCount:      len(compiled.Education),
-		ProudProjectsCount:  len(compiled.ProudProjects),
-		SolvedProblemsCount: len(compiled.SolvedProblems),
-		CompiledAt:          compiled.CompiledAt,
+		Identity:             compiled.Identity,
+		SkillsCount:          len(compiled.Skills),
+		ExperienceCount:      len(compiled.Experiences),
+		EducationCount:       len(compiled.Education),
+		ProudProjectsCount:   len(compiled.ProudProjects),
+		SolvedProblemsCount:  len(compiled.SolvedProblems),
+		CompiledAt:           compiled.CompiledAt,
+		VoiceAvgSentenceLen:  compiled.VoiceProfile.AvgSentenceLen,
+		VoiceContractionRate: compiled.VoiceProfile.ContractionRate,
+		CommonOpeners:        compiled.VoiceProfile.CommonOpeners,
+		AvoidedWords:         compiled.VoiceProfile.AvoidedWords,
+		BannedPhrases:        compiled.WritingRules.BannedPhrases,
+		VoiceNotes:           compiled.WritingRules.VoiceNotes,
 	}
 	for _, sk := range compiled.Skills {
 		if len(out.TopSkills) >= 8 {
