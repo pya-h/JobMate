@@ -172,6 +172,35 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 		return CollectSummary{}, fmt.Errorf("compile kb: %w", err)
 	}
 
+	// AI final-analysis phase: review the parsed data and raw files, extract
+	// identity/project facts the parser missed, and queue gap questions.
+	// Applied changes are folded back through a recompile so DB sync and
+	// auto-mine see finalized data. AI problems never fail the collect.
+	applied, aErr := s.finalizeKBWithAI(ctx, ws, cfg, st, userID, res)
+	if aErr != nil {
+		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("ai kb finalize incomplete: %v", aErr))
+	}
+	if applied {
+		if res2, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr != nil {
+			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("recompile after ai kb finalize: %v", cErr))
+		} else {
+			res = res2
+		}
+	}
+
+	// Keep profile.md in sync with the compiled identity so collected identity
+	// information (name, email, links, ...) is reflected in the KB file itself.
+	// A write triggers one more compile so downstream steps see the final state.
+	if changed, pErr := kb.SyncProfileIdentity(ws.KBDir, res.Compiled.Identity); pErr != nil {
+		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("profile identity sync: %v", pErr))
+	} else if changed {
+		if res2, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr != nil {
+			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("recompile after profile sync: %v", cErr))
+		} else {
+			res = res2
+		}
+	}
+
 	summary := CollectSummary{
 		UserSlug:       ws.UserSlug,
 		WarmLoad:       res.WarmLoad,
@@ -327,6 +356,60 @@ func (s *Service) LintKB(ctx context.Context, userSlug string) (kb.LintReport, e
 		return kb.LintReport{}, fmt.Errorf("compile for lint: %w", err)
 	}
 	return kb.Lint(res.Compiled), nil
+}
+
+// KBIdentitySummary is the read-only "what does the app know about me" view:
+// compiled identity, KB coverage counts, and the open questions the app still
+// wants answered.
+type KBIdentitySummary struct {
+	Identity            domain.Identity         `json:"identity"`
+	SkillsCount         int                     `json:"skills_count"`
+	TopSkills           []string                `json:"top_skills,omitempty"`
+	ExperienceCount     int                     `json:"experience_count"`
+	EducationCount      int                     `json:"education_count"`
+	ProudProjectsCount  int                     `json:"proud_projects_count"`
+	SolvedProblemsCount int                     `json:"solved_problems_count"`
+	OpenQuestions       []ports.PendingQuestion `json:"open_questions,omitempty"`
+	CompiledAt          time.Time               `json:"compiled_at,omitempty"`
+}
+
+func (s *Service) GetKBIdentitySummary(ctx context.Context, userSlug string) (KBIdentitySummary, error) {
+	ws, _, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return KBIdentitySummary{}, err
+	}
+	var compiled domain.CompiledKB
+	loaded := false
+	if data, rErr := os.ReadFile(filepath.Join(ws.StateDir, "compiled_kb.json")); rErr == nil {
+		if json.Unmarshal(data, &compiled) == nil {
+			loaded = true
+		}
+	}
+	identity := compiled.Identity
+	if !loaded || compiled.CompiledAt.IsZero() {
+		identity = s.loadCompiledIdentity(ctx, ws)
+	}
+	out := KBIdentitySummary{
+		Identity:            identity,
+		SkillsCount:         len(compiled.Skills),
+		ExperienceCount:     len(compiled.Experiences),
+		EducationCount:      len(compiled.Education),
+		ProudProjectsCount:  len(compiled.ProudProjects),
+		SolvedProblemsCount: len(compiled.SolvedProblems),
+		CompiledAt:          compiled.CompiledAt,
+	}
+	for i, sk := range compiled.Skills {
+		if i >= 8 {
+			break
+		}
+		if name := strings.TrimSpace(sk.CanonicalName); name != "" {
+			out.TopSkills = append(out.TopSkills, name)
+		}
+	}
+	if qs, qErr := s.ListPendingQuestions(ctx, userSlug, true); qErr == nil {
+		out.OpenQuestions = qs
+	}
+	return out, nil
 }
 
 func (s *Service) ImportKB(userSlug string) (kb.ImportResult, error) {
@@ -555,7 +638,7 @@ func (s *Service) QueueQuestion(ctx context.Context, userSlug string, q ports.Pe
 		}
 		return s.mirrorPendingQuestionsJSON(ctx, st, user.ID, ws.StateDir)
 	}
-	return appendPendingQuestionJSON(ws.StateDir, q)
+	return upsertPendingQuestionJSON(ws.StateDir, q)
 }
 
 func (s *Service) ListPendingQuestions(ctx context.Context, userSlug string, onlyOpen bool) ([]ports.PendingQuestion, error) {
@@ -679,10 +762,31 @@ func readPendingQuestionsJSON(stateDir string, onlyOpen bool) ([]ports.PendingQu
 	return open, nil
 }
 
-func appendPendingQuestionJSON(stateDir string, q ports.PendingQuestion) error {
+// upsertPendingQuestionJSON stores q in the workspace question file, mirroring
+// store.UpsertPendingQuestion: an entry with the same ID is replaced in place,
+// keeping its original creation time and any answered state; other entries
+// append. Entries without an ID always append because they cannot be matched.
+func upsertPendingQuestionJSON(stateDir string, q ports.PendingQuestion) error {
 	all, err := readPendingQuestionsJSON(stateDir, false)
 	if err != nil {
 		return err
+	}
+	if q.ID != "" {
+		for i := range all {
+			if all[i].ID != q.ID {
+				continue
+			}
+			if q.CreatedAt.IsZero() {
+				q.CreatedAt = all[i].CreatedAt
+			}
+			if all[i].Status == "answered" {
+				q.Status = "answered"
+				q.Answer = all[i].Answer
+				q.AnsweredAt = all[i].AnsweredAt
+			}
+			all[i] = q
+			return writePendingQuestionsJSON(stateDir, all)
+		}
 	}
 	all = append(all, q)
 	return writePendingQuestionsJSON(stateDir, all)

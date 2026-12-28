@@ -42,6 +42,8 @@ func newTestService(t *testing.T, root string) *app.Service {
 		Getenv: func(k string) string {
 			return ""
 		},
+		// Keep the suite hermetic: never reach out to a real AI provider.
+		DisableAIProviders: true,
 		Seams: app.ComputeSeams{
 			HTMLCleaner:    compute.NewHTMLCleaner(),
 			LexiconMatcher: compute.DefaultLexiconBundle(),

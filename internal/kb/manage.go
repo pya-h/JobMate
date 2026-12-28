@@ -27,7 +27,7 @@ type LintReport struct {
 }
 
 var starterTemplates = map[string]string{
-	"profile.md": `## Identity
+	ProfileFile: `## Identity
 Full Name: Your Name
 Email: you@example.com
 Residence Country: 

@@ -36,8 +36,16 @@ var allowedKBExts = map[string]bool{
 	".md":   true,
 	".html": true,
 	".htm":  true,
+	".txt":  true,
 	".csv":  true,
 	".json": true,
+}
+
+// KBExtAllowed reports whether relPath carries an extension the KB pipeline can
+// process. Callers use it to skip unsupported uploads silently instead of
+// failing the whole batch.
+func KBExtAllowed(relPath string) bool {
+	return allowedKBExts[strings.ToLower(filepath.Ext(relPath))]
 }
 
 func ValidateKBRelPath(relPath string) error {
@@ -52,10 +60,15 @@ func ValidateKBRelPath(relPath string) error {
 }
 
 // StageFile writes a single uploaded document into state/staging/ with strict
-// confinement, allowlist, size cap, and UTF-8 validation.
+// confinement, allowlist, size cap, and UTF-8 validation. Files with unsupported
+// extensions are silently skipped (empty rel path, nil error) so one bad upload
+// never fails the batch.
 func StageFile(stagingDir, relName string, r io.Reader, limits UploadLimits) (string, error) {
 	if limits.MaxFileBytes <= 0 {
 		limits = DefaultUploadLimits()
+	}
+	if !KBExtAllowed(relName) {
+		return "", nil
 	}
 	if err := ValidateKBRelPath(relName); err != nil {
 		return "", err
@@ -139,6 +152,9 @@ func CommitStaged(stagingDir, kbDir string) ([]string, error) {
 	plans := make([]movePlan, 0, len(files))
 	seenDst := make(map[string]bool, len(files))
 	for _, rel := range files {
+		if !KBExtAllowed(rel) {
+			continue // unsupported formats are ignored silently, matching StageFile
+		}
 		if err := ValidateKBRelPath(rel); err != nil {
 			return nil, err
 		}
@@ -304,6 +320,9 @@ func extractZipReader(zr *zip.Reader, kbDir string, limits UploadLimits) ([]stri
 		}
 		if f.FileInfo().IsDir() {
 			continue
+		}
+		if !KBExtAllowed(f.Name) {
+			continue // unsupported formats are ignored silently instead of failing the archive
 		}
 		if len(planned) >= limits.MaxFiles {
 			return nil, domain.NewError(domain.ErrKindValidationFailed, "kb.ExtractZip", "archive exceeds max file count", domain.ErrValidationFailed)

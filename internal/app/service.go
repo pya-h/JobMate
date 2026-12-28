@@ -68,17 +68,22 @@ type Options struct {
 	Getenv         func(string) string
 	Seams          ComputeSeams
 	Catalog        CommandCatalog
+	// DisableAIProviders makes BuildProviders return no providers so AI-backed
+	// phases (portfolio analysis, KB finalize) become no-ops. Tests set this to
+	// stay hermetic; production leaves it false.
+	DisableAIProviders bool
 }
 
 type Service struct {
-	workspacesRoot string
-	store          ports.Store
-	storeFactory   func(ctx context.Context, databaseURL string, maxConns int32) (ports.Store, error)
-	events         EventSink
-	interactor     Interactor
-	getenv         func(string) string
-	seams          ComputeSeams
-	catalog        CommandCatalog
+	workspacesRoot     string
+	store              ports.Store
+	storeFactory       func(ctx context.Context, databaseURL string, maxConns int32) (ports.Store, error)
+	events             EventSink
+	interactor         Interactor
+	getenv             func(string) string
+	seams              ComputeSeams
+	catalog            CommandCatalog
+	disableAIProviders bool
 }
 
 func NewService(opts Options) *Service {
@@ -99,14 +104,15 @@ func NewService(opts Options) *Service {
 		getenv = os.Getenv
 	}
 	return &Service{
-		workspacesRoot: root,
-		store:          opts.Store,
-		storeFactory:   opts.StoreFactory,
-		events:         events,
-		interactor:     interactor,
-		getenv:         getenv,
-		seams:          opts.Seams,
-		catalog:        opts.Catalog,
+		workspacesRoot:     root,
+		store:              opts.Store,
+		storeFactory:       opts.StoreFactory,
+		events:             events,
+		interactor:         interactor,
+		getenv:             getenv,
+		seams:              opts.Seams,
+		catalog:            opts.Catalog,
+		disableAIProviders: opts.DisableAIProviders,
 	}
 }
 

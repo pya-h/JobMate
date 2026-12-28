@@ -39,7 +39,7 @@ type CompileResult struct {
 	UnchangedHashes bool
 }
 
-// Compile incrementally hashes kbDir (.md/.html, skipping kb/imports/),
+// Compile incrementally hashes kbDir (.md/.html/.txt, skipping kb/imports/),
 // reuses unchanged chunks from previous compiled_kb.json, extracts VoiceProfile
 // and AnswerBank entries, and writes state/compiled_kb.json atomically.
 func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkParser) (CompileResult, error) {
@@ -195,6 +195,14 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 	}, nil
 }
 
+// WalkKBFiles exposes the same traversal Compile uses: KB source documents
+// (.md/.html/.htm/.txt) with imports/, templates/, dotfiles, and symlinks
+// excluded. It returns file contents keyed by slash-relative path plus a
+// BLAKE3 hash per file.
+func WalkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
+	return walkKBFiles(kbDir)
+}
+
 func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 	files := make([]ports.RawKBFile, 0)
 	hashes := make(map[string]string)
@@ -227,7 +235,7 @@ func walkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 			return nil
 		}
 		lower := strings.ToLower(d.Name())
-		if !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") {
+		if !strings.HasSuffix(lower, ".md") && !strings.HasSuffix(lower, ".html") && !strings.HasSuffix(lower, ".htm") && !strings.HasSuffix(lower, ".txt") {
 			return nil
 		}
 		data, err := os.ReadFile(path)

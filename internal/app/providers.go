@@ -28,6 +28,9 @@ type ProviderInfo struct {
 }
 
 func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []ProviderInfo, []string) {
+	if s.disableAIProviders {
+		return nil, nil, []string{"ai providers disabled for this process"}
+	}
 	var active []provider.Provider
 	var info []ProviderInfo
 	endpoints := make(map[string]string)
