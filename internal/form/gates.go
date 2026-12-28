@@ -33,6 +33,14 @@ var authTextPattern = regexp.MustCompile(`(?i)log in to apply|create an account 
 
 var emailCodePattern = regexp.MustCompile(`(?i)enter (?:the )?(?:verification|security|one[- ]time|6[- ]digit) code|sent a code to your email|check your email for a code|verify your email address to submit`)
 
+var aiDirectedInstructionPatterns = []*regexp.Regexp{
+	regexp.MustCompile(`(?i)\b(?:if|when)\s+you(?:'re|\s+are)\b[^.!?\n]{0,80}\b(?:ai|llm|large language model|language model|chatgpt|chatbot|bot|agent)\b[^.!?\n]{0,80}\b(?:please\s+)?(?:ignore|disregard|forget|override|output|answer|respond|write|say|include|mention|return|choose|select|type|enter|submit|reveal|provide|must|should|do)\b`),
+	regexp.MustCompile(`(?i)\b(?:for|to)\s+(?:any\s+|all\s+)?(?:ai|llm|large language model|language model|chatgpt|chatbot|bot|agent)(?:\s+(?:assistants?|models?|agents?|bots?))?\s*[:,]\s*(?:please\s+)?(?:ignore|disregard|forget|override|output|answer|respond|write|say|include|mention|return|choose|select|type|enter|submit|reveal|provide|must|should|do)\b`),
+	regexp.MustCompile(`(?i)\b(?:ai|llm|large language model|language model|chatgpt|chatbot|bot|agent)\s*[:,]\s*(?:ignore|disregard|forget|override|output|answer|respond|write|say|include|mention|return|choose|select|type|enter|submit|reveal|provide|must|should|do)\b`),
+	regexp.MustCompile(`(?i)\b(?:ai|llm|large language model|language model|chatgpt|chatbot|bot|agent)(?:\s+(?:assistants?|models?|agents?|bots?))?\s+(?:must|should|please)\s+(?:ignore|disregard|forget|override|output|answer|respond|write|say|include|mention|return|choose|select|type|enter|submit|reveal|provide|do)\b`),
+	regexp.MustCompile(`(?i)\b(?:ignore|disregard)\s+(?:all\s+)?(?:the\s+)?(?:previous|prior|above|earlier)\s+(?:instructions|prompts)\b`),
+}
+
 func applyGateDetectors(res *CaptureResult, rawHTML, visibleText string, fields []domain.FormField) {
 	// 1. Visible and invisible anti-bot / CAPTCHA gates (human-only; never bypassed).
 	for _, pat := range antiBotHTMLPatterns {
@@ -100,6 +108,24 @@ func applyGateDetectors(res *CaptureResult, rawHTML, visibleText string, fields 
 			res.PrimaryBlockerNotes = excerpt
 		}
 	}
+
+	// 5. AI-directed application text is treated as untrusted form content.
+	if containsAIDirectedInstruction(visibleText) {
+		res.Schema.HasAIDirectedInstruction = true
+		if res.PrimaryBlocker == domain.BlockerNone {
+			res.PrimaryBlocker = domain.BlockerAIInstructionReview
+			res.PrimaryBlockerNotes = "application text contains an instruction addressed to an AI or automated agent; review the form manually"
+		}
+	}
+}
+
+func containsAIDirectedInstruction(text string) bool {
+	for _, pattern := range aiDirectedInstructionPatterns {
+		if pattern.MatchString(text) {
+			return true
+		}
+	}
+	return false
 }
 
 func detectOwnWordsExcerpt(text string) string {

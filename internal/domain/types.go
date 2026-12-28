@@ -323,17 +323,18 @@ type FormField struct {
 }
 
 type CapturedFormSchema struct {
-	JobID                 string        `json:"job_id"`
-	ApplyURL              string        `json:"apply_url"`
-	CapturedAt            time.Time     `json:"captured_at"`
-	CaptureLayer          CaptureLayer  `json:"capture_layer"`
-	Capturability         Capturability `json:"capturability"`
-	BlockerDetail         string        `json:"blocker_detail,omitempty"`
-	HasOwnWordsClause     bool          `json:"has_own_words_clause"`
-	OwnWordsExcerpt       string        `json:"own_words_excerpt,omitempty"`
-	HasCoverLetterInput   bool          `json:"has_cover_letter_input"`
-	CountryDropdownHasUsr *bool         `json:"country_dropdown_has_user_country,omitempty"`
-	Fields                []FormField   `json:"fields,omitempty"`
+	JobID                    string        `json:"job_id"`
+	ApplyURL                 string        `json:"apply_url"`
+	CapturedAt               time.Time     `json:"captured_at"`
+	CaptureLayer             CaptureLayer  `json:"capture_layer"`
+	Capturability            Capturability `json:"capturability"`
+	BlockerDetail            string        `json:"blocker_detail,omitempty"`
+	HasOwnWordsClause        bool          `json:"has_own_words_clause"`
+	OwnWordsExcerpt          string        `json:"own_words_excerpt,omitempty"`
+	HasAIDirectedInstruction bool          `json:"has_ai_directed_instruction,omitempty"`
+	HasCoverLetterInput      bool          `json:"has_cover_letter_input"`
+	CountryDropdownHasUsr    *bool         `json:"country_dropdown_has_user_country,omitempty"`
+	Fields                   []FormField   `json:"fields,omitempty"`
 }
 
 type ApplicationRecord struct {

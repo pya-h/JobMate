@@ -115,27 +115,28 @@ type PrefillField struct {
 // HandoffPayload is persisted as handoff.json beside every bundle in
 // output/pending/<slug>/ or output/applied/<slug>/.
 type HandoffPayload struct {
-	Slug               string             `json:"slug"`
-	JobID              string             `json:"job_id"`
-	Title              string             `json:"title"`
-	Company            string             `json:"company"`
-	ATSType            string             `json:"ats_type,omitempty"`
-	ApplyURL           string             `json:"apply_url"`
-	CompanyURL         string             `json:"company_url,omitempty"`
-	Status             string             `json:"status,omitempty"`
-	Blocker            domain.BlockerCode `json:"blocker,omitempty"`
-	BlockerDetail      string             `json:"blocker_detail,omitempty"`
-	HasOwnWordsClause  bool               `json:"has_own_words_clause"`
-	IncludeCoverLetter bool               `json:"include_cover_letter"`
-	ATSScore           int                `json:"ats_score"`
-	QAPassed           bool               `json:"qa_passed"`
-	MatchedKeywords    []string           `json:"matched_keywords,omitempty"`
-	RequiredSkills     []string           `json:"required_skills,omitempty"`
-	Files              *HandoffFiles      `json:"files,omitempty"`
-	PrefillFields      []PrefillField     `json:"prefill_fields,omitempty"`
-	Fields             []domain.FormField `json:"fields,omitempty"`
-	Answers            []plan.AnswerPlan  `json:"answers,omitempty"`
-	GeneratedAt        time.Time          `json:"generated_at"`
+	Slug                     string             `json:"slug"`
+	JobID                    string             `json:"job_id"`
+	Title                    string             `json:"title"`
+	Company                  string             `json:"company"`
+	ATSType                  string             `json:"ats_type,omitempty"`
+	ApplyURL                 string             `json:"apply_url"`
+	CompanyURL               string             `json:"company_url,omitempty"`
+	Status                   string             `json:"status,omitempty"`
+	Blocker                  domain.BlockerCode `json:"blocker,omitempty"`
+	BlockerDetail            string             `json:"blocker_detail,omitempty"`
+	HasOwnWordsClause        bool               `json:"has_own_words_clause"`
+	HasAIDirectedInstruction bool               `json:"has_ai_directed_instruction,omitempty"`
+	IncludeCoverLetter       bool               `json:"include_cover_letter"`
+	ATSScore                 int                `json:"ats_score"`
+	QAPassed                 bool               `json:"qa_passed"`
+	MatchedKeywords          []string           `json:"matched_keywords,omitempty"`
+	RequiredSkills           []string           `json:"required_skills,omitempty"`
+	Files                    *HandoffFiles      `json:"files,omitempty"`
+	PrefillFields            []PrefillField     `json:"prefill_fields,omitempty"`
+	Fields                   []domain.FormField `json:"fields,omitempty"`
+	Answers                  []plan.AnswerPlan  `json:"answers,omitempty"`
+	GeneratedAt              time.Time          `json:"generated_at"`
 }
 
 type NotesInput struct {
@@ -249,17 +250,17 @@ var resumeTpl = template.Must(template.New("resume").Parse(`<!DOCTYPE html>
   <header>
     <h1>{{.FullName}}</h1>
     <p class="role-title">{{.TargetRole}}</p>
-    <p class="focus-line">{{.FocusLine}}</p>
+    {{if ne .FocusLine .TargetRole}}<p class="focus-line">{{.FocusLine}}</p>{{end}}
     <p class="contact">
       {{- range $i, $p := .ContactParts}}{{if $i}} | {{end}}{{$p}}{{end}}
       {{- range $i, $l := .Links}}{{if or $.ContactParts $i}} | {{end}}<a href="{{$l.URL}}">{{$l.Label}}</a>{{end}}
     </p>
   </header>
 
-  <section id="summary">
+  {{if .SummaryLines}}<section id="summary">
     <h2>Summary</h2>
     <p>{{range $i, $line := .SummaryLines}}{{if $i}} {{end}}{{$line}}{{end}}</p>
-  </section>
+  </section>{{end}}
 
   <section id="skills">
     <h2>Skills</h2>
@@ -339,8 +340,8 @@ var coverLetterTpl = template.Must(template.New("cover_letter").Parse(`<!DOCTYPE
   </header>
   <p>{{.DateLabel}}</p>
   <p>{{.Opening}}</p>
-  <p{{if .ProofRef}} data-kb-ref="{{.ProofRef}}"{{end}}>{{.Proof}}</p>
-  <p>{{.CompanyPara}}</p>
+  {{if .Proof}}<p{{if .ProofRef}} data-kb-ref="{{.ProofRef}}"{{end}}>{{.Proof}}</p>{{end}}
+  {{if .CompanyPara}}<p>{{.CompanyPara}}</p>{{end}}
   {{if .GapPara}}<p>{{.GapPara}}</p>{{end}}
   <p>{{.Closing}}</p>
   <p>Best regards,<br>{{.FullName}}</p>
@@ -519,8 +520,12 @@ func RenderCoverLetterHTML(kb domain.CompiledKB, job domain.NormalizedJob, p pla
 	}
 	txt.WriteString("\n\n" + dateLabel + "\n\n")
 	txt.WriteString(cl.Opening + "\n\n")
-	txt.WriteString(cl.ProofParagraph + "\n\n")
-	txt.WriteString(cl.CompanyPara + "\n\n")
+	if cl.ProofParagraph != "" {
+		txt.WriteString(cl.ProofParagraph + "\n\n")
+	}
+	if cl.CompanyPara != "" {
+		txt.WriteString(cl.CompanyPara + "\n\n")
+	}
 	if cl.GapParagraph != "" {
 		txt.WriteString(cl.GapParagraph + "\n\n")
 	}
@@ -536,6 +541,10 @@ func RenderApplicationAnswersMD(p plan.SelectionPlan, form *domain.CapturedFormS
 		b.WriteString("> **[DRAFT — VERIFY FACTS AND REWRITE IN YOUR OWN WORDS]**\n")
 		b.WriteString("> This posting contains an own-words attestation clause. Do not paste generated drafts directly.\n\n")
 	}
+	if form != nil && form.HasAIDirectedInstruction {
+		b.WriteString("> **[MANUAL REVIEW REQUIRED]**\n")
+		b.WriteString("> This form contains text addressed to an AI or automated agent. JobMate ignored it as an instruction, withheld free-text answer suggestions, and blocked automated submission. Review the employer's instructions and handle those answers yourself.\n\n")
+	}
 	if len(p.Answers) == 0 {
 		b.WriteString("No custom application questions detected for this posting.\n")
 		return b.String()
@@ -544,6 +553,9 @@ func RenderApplicationAnswersMD(p plan.SelectionPlan, form *domain.CapturedFormS
 		fmt.Fprintf(&b, "## %d. %s\n\n", i+1, a.Question)
 		if a.RequiresUserRewrite {
 			b.WriteString("**Tag:** `[DRAFT — REWRITE IN YOUR OWN WORDS]`\n\n")
+		}
+		if a.NeedsUserInput {
+			b.WriteString("**Status:** `[MANUAL REVIEW REQUIRED]`\n\n")
 		}
 		if a.KBRef != "" {
 			fmt.Fprintf(&b, "**Source:** `%s`\n\n", a.KBRef)
@@ -588,6 +600,9 @@ func RenderNotesMD(in NotesInput) string {
 	}
 	if in.Blocker != domain.BlockerNone {
 		fmt.Fprintf(&b, "- **Blocker:** `%s` %s\n", in.Blocker, in.BlockerDetail)
+	}
+	if in.Form != nil && in.Form.HasAIDirectedInstruction {
+		b.WriteString("- **Application review:** AI-directed text found; free-text answer suggestions were withheld and automated submission was blocked.\n")
 	}
 	if len(in.Job.AssessmentSignals) > 0 {
 		fmt.Fprintf(&b, "- **Assessment Signals:** %s\n", strings.Join(in.Job.AssessmentSignals, ", "))

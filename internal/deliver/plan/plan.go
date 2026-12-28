@@ -180,7 +180,7 @@ func buildDeterministic(in Input) SelectionPlan {
 	}
 	topLabels := topSkillLabels(matchedKeywords, skillGroups, 3)
 	focusLine := buildFocusLine(targetTitle, topLabels)
-	summaryLines := buildSummaryLines(in.KB, in.Job, topLabels, expPlans)
+	summaryLines := buildSummaryLines(in.Job, topLabels, expPlans)
 
 	includeCL, clReason := shouldIncludeCoverLetter(in.Config.Automation.CoverLetterPolicy, in.Form)
 	var cl *CoverLetterPlan
@@ -679,22 +679,17 @@ func buildFocusLine(targetTitle string, topSkills []string) string {
 	return fmt.Sprintf("%s focused on %s", targetTitle, strings.Join(topSkills, ", "))
 }
 
-func buildSummaryLines(kb domain.CompiledKB, job domain.NormalizedJob, topSkills []string, exps []ExperiencePlan) []string {
+func buildSummaryLines(job domain.NormalizedJob, topSkills []string, exps []ExperiencePlan) []string {
 	lines := make([]string, 0, 3)
 	roleLabel := strings.TrimSpace(job.Title)
 	if roleLabel == "" {
 		roleLabel = "software engineering"
 	}
 	if len(topSkills) > 0 {
-		lines = append(lines, fmt.Sprintf("Backend engineer applying for %s with hands-on work in %s.", roleLabel, strings.Join(topSkills, ", ")))
-	} else {
-		lines = append(lines, fmt.Sprintf("Engineer applying for %s focused on reliable production systems.", roleLabel))
+		lines = append(lines, fmt.Sprintf("Applying for %s with a background in %s.", roleLabel, strings.Join(topSkills, ", ")))
 	}
 	if len(exps) > 0 && len(exps[0].Bullets) > 0 {
 		lines = append(lines, exps[0].Bullets[0].Text)
-	}
-	if len(kb.Projects) > 0 || len(kb.ProudProjects) > 0 {
-		lines = append(lines, "Comfortable working asynchronously, documenting trade-offs clearly, and shipping tested code.")
 	}
 	return lines
 }
@@ -708,13 +703,11 @@ func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, brief 
 	if role == "" {
 		role = "this engineering role"
 	}
-	skillPhrase := "backend systems and reliability"
+	opening := fmt.Sprintf("I am applying for the %s role at %s.", role, company)
 	if len(topSkills) > 0 {
-		skillPhrase = strings.Join(topSkills, ", ")
+		opening += fmt.Sprintf(" My background includes %s.", strings.Join(topSkills, ", "))
 	}
-
-	opening := fmt.Sprintf("I am applying for the %s role at %s because my recent work maps directly to %s.", role, company, skillPhrase)
-	proof := "I build production services with strict tests, predictable performance, and clear failure handling."
+	proof := ""
 	proofRef := ""
 	if len(exps) > 0 && len(exps[0].Bullets) > 0 {
 		proof = exps[0].Bullets[0].Text
@@ -727,10 +720,7 @@ func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, brief 
 		proofRef = projects[0].Kind + ":" + projects[0].ID
 	}
 
-	companyPara := fmt.Sprintf("%s stands out for the engineering scope described in the %s posting. I work well in remote teams where written clarity, small iterative releases, and measurable operational outcomes matter.", company, role)
-	if job.WorkMode == "remote" {
-		companyPara = fmt.Sprintf("%s operates with remote execution on the %s team, which fits how I work day to day. I prefer written RFCs, focused code reviews, and direct ownership from design through production monitoring.", company, role)
-	}
+	companyPara := ""
 	if brief != nil {
 		var details []string
 		if s := strings.TrimSpace(brief.ProductSummary); s != "" {
@@ -750,7 +740,7 @@ func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, brief 
 			details = append(details, fmt.Sprintf("Public hiring records mention EOR support (%s).", strings.Join(brief.EORPartnersSeen, ", ")))
 		}
 		if len(details) > 0 {
-			companyPara = fmt.Sprintf("%s stands out for the %s role. %s", company, role, strings.Join(details, " "))
+			companyPara = fmt.Sprintf("Public information about %s includes the following: %s", company, strings.Join(details, " "))
 		}
 	}
 
@@ -759,9 +749,9 @@ func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, brief 
 		gapPara = fmt.Sprintf("One gap to flag upfront: %s", gaps[0].Bridge)
 	}
 
-	closing := "I am happy to walk through code, design decisions, or trade-offs on a call."
+	closing := "Thank you for considering my application."
 	if np := strings.TrimSpace(kb.Identity.NoticePeriod); np != "" {
-		closing = fmt.Sprintf("My current notice period is %s. I am happy to walk through code, architecture choices, or trade-offs on a call.", np)
+		closing = fmt.Sprintf("My current notice period is %s. Thank you for considering my application.", np)
 	}
 
 	return CoverLetterPlan{
@@ -776,6 +766,14 @@ func buildCoverLetterPlan(kb domain.CompiledKB, job domain.NormalizedJob, brief 
 
 func buildAnswers(kb domain.CompiledKB, job domain.NormalizedJob, form *domain.CapturedFormSchema, cfg config.Config) []AnswerPlan {
 	var out []AnswerPlan
+	if form != nil && form.HasAIDirectedInstruction && len(form.Fields) == 0 {
+		return []AnswerPlan{{
+			FieldID:        "manual_review",
+			Question:       "Application form instructions",
+			Answer:         "[MANUAL REVIEW REQUIRED]",
+			NeedsUserInput: true,
+		}}
+	}
 	if form != nil && len(form.Fields) > 0 {
 		for _, f := range form.Fields {
 			if f.Classification == domain.FieldFileUpload || f.Classification == domain.FieldConsentGate {
@@ -790,6 +788,12 @@ func buildAnswers(kb domain.CompiledKB, job domain.NormalizedJob, form *domain.C
 				MaxChars:            f.MaxChars,
 				MaxWords:            f.MaxWords,
 				RequiresUserRewrite: form.HasOwnWordsClause || f.RequiresUserRewrite,
+			}
+			if form.HasAIDirectedInstruction && f.Classification == domain.FieldFreeText {
+				ap.Answer = "[MANUAL REVIEW REQUIRED]"
+				ap.NeedsUserInput = true
+				out = append(out, ap)
+				continue
 			}
 			if sv := strings.TrimSpace(f.SuggestedValue); sv != "" {
 				ap.Answer = fitAnswerLimits(sv, f.MaxChars, f.MaxWords)

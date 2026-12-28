@@ -246,6 +246,11 @@ func ClassifyAndSuggest(ctx context.Context, res *CaptureResult, opts ClassifyOp
 			if res.Schema.HasOwnWordsClause {
 				f.RequiresUserRewrite = true
 			}
+			if res.Schema.HasAIDirectedInstruction {
+				f.SuggestedValue = ""
+				f.Confidence = 0
+				continue
+			}
 			if am, val, ok := matchSmartAnswer(ctx, f.Label, kb, proud, solved, opts.MemoryStore, opts.UserID); ok {
 				f.MappedKBKey = am.Source
 				f.SuggestedValue = val

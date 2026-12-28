@@ -1105,6 +1105,13 @@
     if (!d) return;
     const s = d.summary || {};
     const slug = s.slug;
+    if (s.blocker === "AI_INSTRUCTION_REVIEW" || d.handoff?.has_ai_directed_instruction === true) {
+      pane.appendChild(el("div", {
+        class: "review-notice",
+        role: "alert",
+        text: "Manual review required: this form contains text addressed to an AI or automated agent. JobMate ignored it, withheld free-text suggestions, and blocked automated submission. Review the employer instructions before answering.",
+      }));
+    }
 
     try {
       if (state.previewTab === "resume") {

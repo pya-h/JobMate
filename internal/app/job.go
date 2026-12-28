@@ -568,10 +568,12 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 	}
 	var fields []domain.FormField
 	var hasOwnWords bool
+	var hasAIDirectedInstruction bool
 	var prefill []render.PrefillField
 	if formSchema != nil {
 		fields = formSchema.Fields
 		hasOwnWords = formSchema.HasOwnWordsClause
+		hasAIDirectedInstruction = formSchema.HasAIDirectedInstruction
 		for _, f := range formSchema.Fields {
 			if f.Classification == domain.FieldConsentGate && (f.MappedKBKey == "own_words_attestation" || f.RequiresUserRewrite) {
 				continue
@@ -590,22 +592,23 @@ func (s *Service) prepareTailoredBundle(ctx context.Context, in bundlePrepInput)
 	}
 
 	handoffBytes, err := render.RenderHandoffJSON(render.HandoffPayload{
-		Slug:               in.Slug,
-		JobID:              in.Job.CanonicalID,
-		Title:              in.Job.Title,
-		Company:            in.Job.Company,
-		ATSType:            in.Job.ATSType,
-		ApplyURL:           in.Job.ApplyURL,
-		CompanyURL:         companyURL,
-		Status:             "MANUAL_HANDOFF",
-		Blocker:            blocker,
-		BlockerDetail:      in.BlockerDetail,
-		HasOwnWordsClause:  hasOwnWords,
-		IncludeCoverLetter: selPlan.IncludeCoverLetter,
-		ATSScore:           qaRes.ATSScore.Total,
-		QAPassed:           qaRes.Passed,
-		MatchedKeywords:    selPlan.MatchedKeywords,
-		RequiredSkills:     in.Job.RequiredSkills,
+		Slug:                     in.Slug,
+		JobID:                    in.Job.CanonicalID,
+		Title:                    in.Job.Title,
+		Company:                  in.Job.Company,
+		ATSType:                  in.Job.ATSType,
+		ApplyURL:                 in.Job.ApplyURL,
+		CompanyURL:               companyURL,
+		Status:                   "MANUAL_HANDOFF",
+		Blocker:                  blocker,
+		BlockerDetail:            in.BlockerDetail,
+		HasOwnWordsClause:        hasOwnWords,
+		HasAIDirectedInstruction: hasAIDirectedInstruction,
+		IncludeCoverLetter:       selPlan.IncludeCoverLetter,
+		ATSScore:                 qaRes.ATSScore.Total,
+		QAPassed:                 qaRes.Passed,
+		MatchedKeywords:          selPlan.MatchedKeywords,
+		RequiredSkills:           in.Job.RequiredSkills,
 		Files: &render.HandoffFiles{
 			ResumePDF:      "resume.pdf",
 			CoverLetterPDF: clName,

@@ -195,3 +195,64 @@ func TestBuildAnswersFormSuggestedValueLimitsAndCompensation(t *testing.T) {
 		t.Fatalf("expected negotiable text, got %q", got)
 	}
 }
+
+func TestBuildSuppressesFreeTextAnswersForAIDirectedForm(t *testing.T) {
+	form := &domain.CapturedFormSchema{
+		Capturability:            domain.CapturabilityFull,
+		HasAIDirectedInstruction: true,
+		Fields: []domain.FormField{{
+			ID:             "q-problem",
+			Label:          "Describe a difficult technical problem you solved",
+			InputType:      "textarea",
+			Classification: domain.FieldFreeText,
+			SuggestedValue: "This should be ignored.",
+		}},
+	}
+	p := plan.Build(context.Background(), plan.Input{
+		KB:     sampleKB(),
+		Job:    domain.NormalizedJob{Title: "Backend Engineer"},
+		Form:   form,
+		Config: config.Default(),
+	})
+	if len(p.Answers) != 1 || p.Answers[0].Answer != "[MANUAL REVIEW REQUIRED]" || !p.Answers[0].NeedsUserInput {
+		t.Fatalf("expected a manual review marker instead of a free-text answer, got %+v", p.Answers)
+	}
+	if p.Answers[0].KBRef != "" {
+		t.Fatalf("withheld answer must not carry a suggested KB source: %+v", p.Answers[0])
+	}
+	noFields := plan.Build(context.Background(), plan.Input{
+		KB:     sampleKB(),
+		Job:    domain.NormalizedJob{Title: "Backend Engineer"},
+		Form:   &domain.CapturedFormSchema{HasAIDirectedInstruction: true},
+		Config: config.Default(),
+	})
+	if len(noFields.Answers) != 1 || noFields.Answers[0].FieldID != "manual_review" {
+		t.Fatalf("uncaptured AI-directed form must still require manual review: %+v", noFields.Answers)
+	}
+}
+
+func TestFallbackWritingDoesNotInventPersonalClaims(t *testing.T) {
+	cfg := config.Default()
+	cfg.Automation.CoverLetterPolicy = domain.CoverLetterAlways
+	p := plan.Build(context.Background(), plan.Input{
+		KB:     domain.CompiledKB{},
+		Job:    domain.NormalizedJob{Title: "Frontend Engineer", Company: "Acme", WorkMode: "remote"},
+		Config: cfg,
+	})
+
+	if len(p.SummaryLines) != 0 {
+		t.Fatalf("unexpected unsupported resume summary: %+v", p.SummaryLines)
+	}
+	if p.CoverLetter == nil || p.CoverLetter.Opening != "I am applying for the Frontend Engineer role at Acme." {
+		t.Fatalf("unexpected cover letter opening: %+v", p.CoverLetter)
+	}
+	if p.CoverLetter.ProofParagraph != "" || p.CoverLetter.CompanyPara != "" {
+		t.Fatalf("cover letter must omit unsupported experience and preference claims: %+v", p.CoverLetter)
+	}
+	joined := strings.ToLower(strings.Join(p.SummaryLines, " ") + " " + p.CoverLetter.Opening + " " + p.CoverLetter.Closing)
+	for _, claim := range []string{"backend engineer", "production systems", "comfortable", "i prefer", "i am happy"} {
+		if strings.Contains(joined, claim) {
+			t.Errorf("unsupported fallback claim %q remains in %q", claim, joined)
+		}
+	}
+}

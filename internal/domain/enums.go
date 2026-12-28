@@ -72,6 +72,7 @@ type BlockerCode string
 const (
 	BlockerNone                BlockerCode = ""
 	BlockerOwnWordsRequired    BlockerCode = "OWN_WORDS_REQUIRED"
+	BlockerAIInstructionReview BlockerCode = "AI_INSTRUCTION_REVIEW"
 	BlockerAntiBot             BlockerCode = "BLOCKED_ANTIBOT"
 	BlockerSPA                 BlockerCode = "BLOCKED_SPA"
 	BlockerAuthRequired        BlockerCode = "AUTH_REQUIRED"

@@ -39,20 +39,21 @@ type PrefillField struct {
 
 // HandoffPayload is written to handoff.json on every non-submitted outcome.
 type HandoffPayload struct {
-	Slug           string             `json:"slug"`
-	JobID          string             `json:"job_id,omitempty"`
-	Title          string             `json:"title,omitempty"`
-	Company        string             `json:"company,omitempty"`
-	ApplyURL       string             `json:"apply_url"`
-	CompanyURL     string             `json:"company_url,omitempty"`
-	Status         string             `json:"status"`
-	Blocker        domain.BlockerCode `json:"blocker"`
-	BlockerDetail  string             `json:"blocker_detail"`
-	ATSScore       int                `json:"ats_score,omitempty"`
-	QAPassed       *bool              `json:"qa_passed,omitempty"`
-	RequiredSkills []string           `json:"required_skills,omitempty"`
-	Files          HandoffFiles       `json:"files"`
-	PrefillFields  []PrefillField     `json:"prefill_fields,omitempty"`
+	Slug                     string             `json:"slug"`
+	JobID                    string             `json:"job_id,omitempty"`
+	Title                    string             `json:"title,omitempty"`
+	Company                  string             `json:"company,omitempty"`
+	ApplyURL                 string             `json:"apply_url"`
+	CompanyURL               string             `json:"company_url,omitempty"`
+	Status                   string             `json:"status"`
+	Blocker                  domain.BlockerCode `json:"blocker"`
+	BlockerDetail            string             `json:"blocker_detail"`
+	HasAIDirectedInstruction bool               `json:"has_ai_directed_instruction,omitempty"`
+	ATSScore                 int                `json:"ats_score,omitempty"`
+	QAPassed                 *bool              `json:"qa_passed,omitempty"`
+	RequiredSkills           []string           `json:"required_skills,omitempty"`
+	Files                    HandoffFiles       `json:"files"`
+	PrefillFields            []PrefillField     `json:"prefill_fields,omitempty"`
 }
 
 // Policy configures execution guards.
@@ -134,6 +135,9 @@ func CheckPreconditions(req Request, now time.Time) (domain.BlockerCode, string,
 	}
 	if req.Capture.Schema.HasOwnWordsClause {
 		return domain.BlockerOwnWordsRequired, req.Capture.Schema.OwnWordsExcerpt, false
+	}
+	if req.Capture.Schema.HasAIDirectedInstruction {
+		return domain.BlockerAIInstructionReview, "application text contains an instruction addressed to an AI or automated agent; review the form manually", false
 	}
 	if req.Capture.Schema.CountryDropdownHasUsr != nil && !*req.Capture.Schema.CountryDropdownHasUsr {
 		return domain.BlockerCountryExcluded, req.Capture.PrimaryBlockerNotes, false
@@ -533,18 +537,19 @@ func makeHandoff(bundleDir string, req Request, status string, blocker domain.Bl
 		resumeName = filepath.Base(req.ResumePDFPath)
 	}
 	hp := HandoffPayload{
-		Slug:           req.Slug,
-		JobID:          firstNonEmpty(req.JobID, existing.JobID),
-		Title:          firstNonEmpty(req.Title, existing.Title),
-		Company:        firstNonEmpty(req.Company, existing.Company),
-		ApplyURL:       firstNonEmpty(req.ApplyURL, existing.ApplyURL),
-		CompanyURL:     firstNonEmpty(req.CompanyURL, existing.CompanyURL),
-		Status:         status,
-		Blocker:        blocker,
-		BlockerDetail:  detail,
-		ATSScore:       req.ATSScore,
-		QAPassed:       existing.QAPassed,
-		RequiredSkills: req.RequiredSkills,
+		Slug:                     req.Slug,
+		JobID:                    firstNonEmpty(req.JobID, existing.JobID),
+		Title:                    firstNonEmpty(req.Title, existing.Title),
+		Company:                  firstNonEmpty(req.Company, existing.Company),
+		ApplyURL:                 firstNonEmpty(req.ApplyURL, existing.ApplyURL),
+		CompanyURL:               firstNonEmpty(req.CompanyURL, existing.CompanyURL),
+		Status:                   status,
+		Blocker:                  blocker,
+		BlockerDetail:            detail,
+		HasAIDirectedInstruction: req.Capture.Schema.HasAIDirectedInstruction || existing.HasAIDirectedInstruction,
+		ATSScore:                 req.ATSScore,
+		QAPassed:                 existing.QAPassed,
+		RequiredSkills:           req.RequiredSkills,
 		Files: HandoffFiles{
 			ResumePDF:      resumeName,
 			CoverLetterPDF: cl,

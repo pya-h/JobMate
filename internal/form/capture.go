@@ -166,6 +166,7 @@ func CaptureForm(ctx context.Context, rawURL string, opts CaptureOptions) (Captu
 			}
 			// Prefer intercepted SPA XHR schema when DOM only surfaced trivial chrome inputs.
 			if len(xhrFields) > 0 && (len(fields) == 0 || (len(fields) <= 2 && len(xhrFields) > len(fields))) {
+				applyGateDetectors(&res, "", strings.Join(fieldLabels(xhrFields), "\n"), xhrFields)
 				res.Schema.CaptureLayer = domain.CaptureLayerSPAXHRIntercept
 				res.Schema.Fields = xhrFields
 				res.Schema.HasCoverLetterInput = xhrCL

@@ -1130,6 +1130,7 @@ input[type="checkbox"] {
 .muted { color: var(--muted); }
 .small { font-size: 12px; }
 .error-text { color: var(--err); font-size: 12px; font-weight: 550; }
+.review-notice { margin-bottom: 12px; padding: 12px 14px; border: 1px solid var(--warn); border-radius: var(--radius-sm); background: var(--warn-soft); color: var(--text); font-size: 13px; line-height: 1.5; }
 .hidden { display: none !important; }
 
 /* ---------- responsive ---------- */

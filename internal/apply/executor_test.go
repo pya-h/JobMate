@@ -120,6 +120,31 @@ func TestExecuteFourModesAndAtomicTransitions(t *testing.T) {
 		t.Fatalf("unexpected handoff.json: %s err=%v", string(raw), err)
 	}
 
+	// AI-directed application text requires human review even in full_auto.
+	aiCap := cleanCap
+	aiCap.Schema.HasAIDirectedInstruction = true
+	outAI, err := Execute(context.Background(), Request{
+		Workspace: ws,
+		Slug:      "eta-ai-review-7",
+		ApplyURL:  "http://127.0.0.1/form-ai-review",
+		Capture:   aiCap,
+		Policy:    Policy{ApplyMode: domain.ApplyModeFullAuto},
+		QAClean:   true,
+		Submitter: fakeSubmitter{res: cdp.SubmitResult{Submitted: true}},
+		Now:       func() time.Time { return now },
+	})
+	if err != nil || outAI.Blocker != domain.BlockerAIInstructionReview || outAI.State != domain.StateManualHandoff || outAI.Submitted {
+		t.Fatalf("expected AI instruction review handoff without submission, got %+v err=%v", outAI, err)
+	}
+	aiHandoffRaw, err := os.ReadFile(outAI.HandoffPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var aiHandoff HandoffPayload
+	if err := json.Unmarshal(aiHandoffRaw, &aiHandoff); err != nil || !aiHandoff.HasAIDirectedInstruction {
+		t.Fatalf("handoff should preserve the AI instruction review flag: %+v err=%v", aiHandoff, err)
+	}
+
 	// 4. CAPTCHA lands in pending/ with BLOCKED_ANTIBOT handoff.json.
 	botCap := cleanCap
 	botCap.HasAntiBotGate = true

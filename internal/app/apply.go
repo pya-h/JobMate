@@ -1144,7 +1144,7 @@ func (s *Service) selectStoredBatchTargets(
 				continue
 			}
 			switch rec.Blocker {
-			case domain.BlockerUserDeclined, domain.BlockerOwnWordsRequired, domain.BlockerAntiBot, domain.BlockerAuthRequired, domain.BlockerEmailVerification, domain.BlockerCountryExcluded:
+			case domain.BlockerUserDeclined, domain.BlockerOwnWordsRequired, domain.BlockerAIInstructionReview, domain.BlockerAntiBot, domain.BlockerAuthRequired, domain.BlockerEmailVerification, domain.BlockerCountryExcluded:
 				continue
 			case domain.BlockerNone, domain.BlockerSPA, domain.BlockerMissingRequiredFact, domain.BlockerDailyCapReached, domain.BlockerPrepareOnly:
 				// These blockers may be resolved on a later batch run.

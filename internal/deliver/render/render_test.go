@@ -62,3 +62,36 @@ func TestRenderResumeHTMLATSHygieneAndDates(t *testing.T) {
 		t.Fatal("resume must not contain layout tables")
 	}
 }
+
+func TestRenderCoverLetterOmitsEmptyFallbackSections(t *testing.T) {
+	p := plan.SelectionPlan{
+		TargetRoleTitle: "Frontend Engineer",
+		CoverLetter: &plan.CoverLetterPlan{
+			Opening: "I am applying for the Frontend Engineer role at Acme.",
+			Closing: "Thank you for considering my application.",
+		},
+	}
+	gotHTML, gotText, err := render.RenderCoverLetterHTML(domain.CompiledKB{}, domain.NormalizedJob{Company: "Acme"}, p, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC))
+	if err != nil {
+		t.Fatalf("RenderCoverLetterHTML: %v", err)
+	}
+	if strings.Contains(gotHTML, "<p></p>") || strings.Contains(gotHTML, "<p data-kb-ref=") {
+		t.Fatalf("empty evidence paragraph should not be rendered: %s", gotHTML)
+	}
+	if strings.Contains(gotText, "\n\n\n") {
+		t.Fatalf("empty evidence paragraphs should not leave blank blocks: %q", gotText)
+	}
+}
+
+func TestRenderResumeOmitsEmptySummaryAndDuplicateFocusLine(t *testing.T) {
+	got, err := render.RenderResumeHTML(domain.CompiledKB{}, plan.SelectionPlan{
+		TargetRoleTitle: "Software Engineer",
+		FocusLine:       "Software Engineer",
+	}, config.Default().Resume, time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), 1)
+	if err != nil {
+		t.Fatalf("RenderResumeHTML: %v", err)
+	}
+	if strings.Contains(got, "id=\x22summary\x22") || strings.Contains(got, "class=\x22focus-line\x22") {
+		t.Fatalf("empty summary and duplicate focus line should be omitted: %s", got)
+	}
+}
