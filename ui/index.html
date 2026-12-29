@@ -45,12 +45,19 @@
           <span>Run &amp; Deliverables</span>
           <span class="nav-kbd">3</span>
         </button>
+        <button class="nav-item" data-view="logs" type="button">
+          <span class="nav-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="8" y1="13" x2="16" y2="13"></line><line x1="8" y1="17" x2="13" y2="17"></line></svg>
+          </span>
+          <span>Process Logs</span>
+          <span class="nav-kbd">4</span>
+        </button>
         <button class="nav-item" data-view="help" type="button">
           <span class="nav-icon" aria-hidden="true">
             <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line></svg>
           </span>
           <span>Help &amp; CLI Catalog</span>
-          <span class="nav-kbd">4</span>
+          <span class="nav-kbd">5</span>
         </button>
       </nav>
 
@@ -75,6 +82,10 @@
           <p id="view-subtitle" class="muted">Knowledge base ingestion, portfolio mining, facts, providers, and backups.</p>
         </div>
         <div class="topbar-actions">
+          <button id="topbar-agent-pill" class="agent-pill" type="button" title="Toggle Agent sidebar (a)">
+            <span class="status-dot off" id="topbar-agent-dot"></span>
+            <span id="topbar-agent-label">Agent: idle</span>
+          </button>
           <button id="customize-ui-btn" class="btn btn-icon" type="button" aria-label="Customize appearance" title="Customize appearance">
             <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="13.5" cy="6.5" r=".5" fill="currentColor"></circle><circle cx="17.5" cy="10.5" r=".5" fill="currentColor"></circle><circle cx="8.5" cy="7.5" r=".5" fill="currentColor"></circle><circle cx="6.5" cy="12.5" r=".5" fill="currentColor"></circle><path d="M12 2C6.5 2 2 6.5 2 12s4.5 10 10 10c.926 0 1.648-.746 1.648-1.688 0-.437-.18-.835-.437-1.125-.29-.289-.438-.652-.438-1.125a1.64 1.64 0 0 1 1.668-1.668h1.996c3.051 0 5.555-2.503 5.555-5.554C21.965 6.012 17.461 2 12 2z"></path></svg>
           </button>
@@ -93,7 +104,16 @@
       <section class="view active" id="view-workspace">
         <div class="kpi-grid" id="status-kpis"></div>
 
-        <div class="card-grid two-col">
+        <div class="subtab-bar" id="workspace-subtabs" role="tablist" aria-label="Workspace sections">
+          <button class="subtab active" data-ws-tab="kb" type="button" role="tab">KB &amp; Uploads</button>
+          <button class="subtab" data-ws-tab="identity" type="button" role="tab">Identity &amp; Memory</button>
+          <button class="subtab" data-ws-tab="portfolio" type="button" role="tab">Projects &amp; Problems</button>
+          <button class="subtab" data-ws-tab="ai" type="button" role="tab">AI &amp; Settings</button>
+          <button class="subtab" data-ws-tab="backup" type="button" role="tab">DB Backup</button>
+        </div>
+
+        <!-- Sub-tab: KB & Uploads -->
+        <div class="ws-panel active" data-ws-panel="kb">
           <div class="card">
             <div class="card-head">
               <h2>Knowledge Base &amp; Sync</h2>
@@ -106,6 +126,13 @@
                 <button class="btn btn-sm btn-danger" id="btn-reset-kb" type="button">Reset Cache</button>
               </div>
             </div>
+            <div id="kb-progress" class="inline-progress hidden" aria-live="polite">
+              <div class="inline-progress-meta">
+                <span id="kb-progress-label">Collecting knowledge base...</span>
+                <span id="kb-progress-pct" class="muted small"></span>
+              </div>
+              <div class="inline-progress-track"><div id="kb-progress-fill" class="inline-progress-fill"></div></div>
+            </div>
             <div id="kb-lint-output" class="output-box muted">Run Collect or Lint to check KB readiness.</div>
 
             <div class="divider"></div>
@@ -114,57 +141,132 @@
               <span class="muted small" id="kb-files-count">0 files</span>
             </div>
             <div id="kb-files-list" class="chip-wrap"></div>
-
-            <div class="divider"></div>
-            <h3>File-by-File Staged Upload</h3>
-            <div id="stage-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Drop KB files here">
-              <div class="dropzone-hint">Drop <code>.md</code>, <code>.html</code>, <code>.txt</code>, <code>.pdf</code>, <code>.csv</code>, or <code>.json</code> files here, or pick below</div>
-              <div class="inline-row">
-                <input id="kb-stage-file" class="input" type="file" accept=".md,.html,.htm,.txt,.pdf,.csv,.json" multiple>
-                <button class="btn" id="btn-stage-upload" type="button">Stage Files</button>
-                <button class="btn btn-primary" id="btn-stage-commit" type="button">Submit &amp; Collect</button>
-              </div>
-            </div>
-            <ul class="item-list" id="staged-kb-list"></ul>
-
-            <div class="divider"></div>
-            <h3>Zip Folder Upload</h3>
-            <div id="zip-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Drop KB ZIP archive here">
-              <div class="dropzone-hint">Drop a <code>.zip</code> KB archive here (zip-slip, symlink, and PDF header checks enforced)</div>
-              <div class="inline-row">
-                <input id="kb-zip-file" class="input" type="file" accept=".zip">
-                <button class="btn btn-primary" id="btn-zip-upload" type="button">Upload ZIP &amp; Collect</button>
-              </div>
-            </div>
           </div>
 
-          <div class="card">
-            <div class="card-head">
-              <h2>Add Fact &amp; Pending Q&amp;A</h2>
+          <div class="card-grid two-col">
+            <div class="card">
+              <h3>File-by-File Staged Upload</h3>
+              <div id="stage-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Drop KB files here">
+                <div class="dropzone-hint">Drop <code>.md</code>, <code>.html</code>, <code>.txt</code>, <code>.pdf</code>, <code>.csv</code>, or <code>.json</code> files here, or pick below</div>
+                <div class="inline-row">
+                  <input id="kb-stage-file" class="input" type="file" accept=".md,.html,.htm,.txt,.pdf,.csv,.json" multiple>
+                  <button class="btn" id="btn-stage-upload" type="button">Stage Files</button>
+                  <button class="btn btn-primary" id="btn-stage-commit" type="button">Submit &amp; Collect</button>
+                </div>
+              </div>
+              <ul class="item-list" id="staged-kb-list"></ul>
             </div>
-            <textarea id="add-fact-text" class="textarea" rows="3" placeholder="Add a fact, preference, reusable form answer, proud project, or solved problem..."></textarea>
-            <div class="inline-row space-between">
-              <label class="checkbox-label"><input type="checkbox" id="add-fact-confirmed" checked> Confirmed</label>
-              <button class="btn btn-primary" id="btn-add-fact" type="button">Add Fact</button>
-            </div>
-            <div id="add-fact-result" class="output-box muted">Routed target will appear here.</div>
 
-            <div class="divider"></div>
-            <h3>Pending Questions</h3>
-            <div id="pending-questions-list" class="stack-list"></div>
+            <div class="card">
+              <h3>Zip Folder Upload</h3>
+              <div id="zip-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Drop KB ZIP archive here">
+                <div class="dropzone-hint">Drop a <code>.zip</code> KB archive here (zip-slip, symlink, and PDF header checks enforced)</div>
+                <div class="inline-row">
+                  <input id="kb-zip-file" class="input" type="file" accept=".zip">
+                  <button class="btn btn-primary" id="btn-zip-upload" type="button">Upload ZIP &amp; Collect</button>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
 
-        <div class="card-grid two-col">
+        <!-- Sub-tab: Identity & Memory -->
+        <div class="ws-panel" data-ws-panel="identity">
+          <div class="card-grid two-col">
+            <div class="card">
+              <div class="card-head">
+                <h2>Identity &amp; Knowledge Summary</h2>
+                <button class="btn btn-sm" id="btn-refresh-identity-summary" type="button">Refresh</button>
+              </div>
+              <p class="muted small">What the app knows about you after collection, your top skills, learned voice, and remaining gaps.</p>
+              <div id="kb-identity-summary" class="stack-list">
+                <div class="muted small">Collect the KB or press Refresh to load the summary.</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Add Fact &amp; Pending Q&amp;A</h2>
+              </div>
+              <textarea id="add-fact-text" class="textarea" rows="3" placeholder="Add a fact, preference, reusable form answer, proud project, or solved problem..."></textarea>
+              <div class="inline-row space-between">
+                <label class="checkbox-label"><input type="checkbox" id="add-fact-confirmed" checked> Confirmed</label>
+                <button class="btn btn-primary" id="btn-add-fact" type="button">Add Fact</button>
+              </div>
+              <div id="add-fact-result" class="output-box muted">Routed target will appear here.</div>
+
+              <div class="divider"></div>
+              <h3>Pending Questions</h3>
+              <div id="pending-questions-list" class="stack-list"></div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab: Projects & Problems -->
+        <div class="ws-panel" data-ws-panel="portfolio">
           <div class="card">
             <div class="card-head">
-              <h2>Identity &amp; Knowledge Summary</h2>
-              <button class="btn btn-sm" id="btn-refresh-identity-summary" type="button">Refresh</button>
+              <h2>Proud Projects &amp; Complex Problems</h2>
+              <button class="btn btn-primary" id="btn-mine-now" type="button">Mine Now</button>
             </div>
-            <p class="muted small">What the app knows about you after collection, your top skills, learned voice, and remaining gaps.</p>
-            <div id="kb-identity-summary" class="stack-list">
-              <div class="muted small">Collect the KB or press Refresh to load the summary.</div>
+            <div id="mine-progress" class="inline-progress hidden" aria-live="polite">
+              <div class="inline-progress-meta">
+                <span id="mine-progress-label">Mining repositories...</span>
+                <span id="mine-progress-pct" class="muted small"></span>
+              </div>
+              <div class="inline-progress-track"><div id="mine-progress-fill" class="inline-progress-fill"></div></div>
             </div>
+            <div id="mine-result" class="output-box muted hidden"></div>
+
+            <div class="card-grid two-col">
+              <div>
+                <h3>Proud Projects</h3>
+                <form id="project-form" class="mini-form">
+                  <input class="input input-sm" name="title" placeholder="Project title" required>
+                  <input class="input input-sm" name="repo_url" placeholder="Repo URL (optional)">
+                  <input class="input input-sm" name="stack" placeholder="Stack comma-separated">
+                  <textarea class="textarea textarea-sm" name="summary" rows="2" placeholder="Concise summary"></textarea>
+                  <button class="btn btn-sm btn-primary" type="submit">Add Project</button>
+                </form>
+                <div id="projects-list" class="stack-list"></div>
+              </div>
+
+              <div>
+                <h3>Complex Problems</h3>
+                <form id="problem-form" class="mini-form">
+                  <input class="input input-sm" name="title" placeholder="Problem title" required>
+                  <input class="input input-sm" name="symptom" placeholder="Symptom">
+                  <input class="input input-sm" name="root_cause" placeholder="Root cause">
+                  <textarea class="textarea textarea-sm" name="solution" rows="2" placeholder="Solution &amp; tradeoffs"></textarea>
+                  <input class="input input-sm" name="impact" placeholder="Impact">
+                  <button class="btn btn-sm btn-primary" type="submit">Add Problem</button>
+                </form>
+                <div id="problems-list" class="stack-list"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sub-tab: AI & Settings -->
+        <div class="ws-panel" data-ws-panel="ai">
+          <div class="card">
+            <div class="card-head">
+              <h2>AI Providers &amp; Quota Status</h2>
+              <div class="btn-group">
+                <button class="btn btn-sm" id="btn-test-providers" type="button">Test</button>
+                <button class="btn btn-sm" id="btn-bench-providers" type="button">Bench</button>
+              </div>
+            </div>
+            <div id="ai-stats-strip" class="stat-pill-grid"></div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Provider</th><th>Kind</th><th>Status</th><th>Detail</th><th>Toggle</th></tr>
+                </thead>
+                <tbody id="providers-tbody"></tbody>
+              </table>
+            </div>
+            <div id="providers-output" class="output-box muted hidden"></div>
           </div>
 
           <div class="card">
@@ -293,8 +395,9 @@
                 </div>
               </div>
 
-              <div class="settings-section-title">Privacy &amp; Humanizer</div>
+              <div class="settings-section-title">Privacy, Routing &amp; Humanizer</div>
               <div class="inline-row wrap">
+                <label class="checkbox-label"><input type="checkbox" id="ws-force-cheap-trivial" checked> Keep cheap model for trivial tasks</label>
                 <label class="checkbox-label"><input type="checkbox" id="ws-council-enabled"> Council mode enabled</label>
                 <label class="checkbox-label"><input type="checkbox" id="ws-humanizer-enabled"> Humanizer enabled</label>
                 <label class="checkbox-label"><input type="checkbox" id="ws-learn-edits"> Learn from edits</label>
@@ -308,62 +411,8 @@
           </div>
         </div>
 
-        <div class="card">
-          <div class="card-head">
-            <h2>Proud Projects &amp; Complex Problems</h2>
-            <button class="btn btn-primary" id="btn-mine-now" type="button">Mine Now</button>
-          </div>
-          <div id="mine-result" class="output-box muted hidden"></div>
-
-          <div class="card-grid two-col">
-            <div>
-              <h3>Proud Projects</h3>
-              <form id="project-form" class="mini-form">
-                <input class="input input-sm" name="title" placeholder="Project title" required>
-                <input class="input input-sm" name="repo_url" placeholder="Repo URL (optional)">
-                <input class="input input-sm" name="stack" placeholder="Stack comma-separated">
-                <textarea class="textarea textarea-sm" name="summary" rows="2" placeholder="Concise summary"></textarea>
-                <button class="btn btn-sm btn-primary" type="submit">Add Project</button>
-              </form>
-              <div id="projects-list" class="stack-list"></div>
-            </div>
-
-            <div>
-              <h3>Complex Problems</h3>
-              <form id="problem-form" class="mini-form">
-                <input class="input input-sm" name="title" placeholder="Problem title" required>
-                <input class="input input-sm" name="symptom" placeholder="Symptom">
-                <input class="input input-sm" name="root_cause" placeholder="Root cause">
-                <textarea class="textarea textarea-sm" name="solution" rows="2" placeholder="Solution &amp; tradeoffs"></textarea>
-                <input class="input input-sm" name="impact" placeholder="Impact">
-                <button class="btn btn-sm btn-primary" type="submit">Add Problem</button>
-              </form>
-              <div id="problems-list" class="stack-list"></div>
-            </div>
-          </div>
-        </div>
-
-        <div class="card-grid two-col">
-          <div class="card">
-            <div class="card-head">
-              <h2>AI Providers &amp; Quota Status</h2>
-              <div class="btn-group">
-                <button class="btn btn-sm" id="btn-test-providers" type="button">Test</button>
-                <button class="btn btn-sm" id="btn-bench-providers" type="button">Bench</button>
-              </div>
-            </div>
-            <div id="ai-stats-strip" class="stat-pill-grid"></div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr><th>Provider</th><th>Kind</th><th>Status</th><th>Detail</th></tr>
-                </thead>
-                <tbody id="providers-tbody"></tbody>
-              </table>
-            </div>
-            <div id="providers-output" class="output-box muted hidden"></div>
-          </div>
-
+        <!-- Sub-tab: DB Backup -->
+        <div class="ws-panel" data-ws-panel="backup">
           <div class="card">
             <div class="card-head">
               <h2>Database Export &amp; Import</h2>
@@ -397,6 +446,7 @@
           <div class="card-head">
             <h2>Discovery Actions &amp; Single URL</h2>
             <div class="btn-group">
+              <label class="checkbox-label small"><input type="checkbox" id="discover-force-poll"> Force Poll All</label>
               <button class="btn btn-primary" id="btn-run-discover" type="button">Discover</button>
               <button class="btn" id="btn-run-discover-web" type="button">Discover Web Sources</button>
               <button class="btn" id="btn-pull-packs" type="button">Pull Packs</button>
@@ -404,6 +454,21 @@
               <button class="btn" id="btn-view-digest" type="button">View Digest</button>
             </div>
           </div>
+          <div id="discover-progress" class="inline-progress hidden" aria-live="polite">
+            <div class="inline-progress-meta">
+              <span id="discover-progress-label">Ready</span>
+              <span id="discover-progress-pct" class="muted small"></span>
+            </div>
+            <div class="inline-progress-track"><div id="discover-progress-fill" class="inline-progress-fill"></div></div>
+          </div>
+          <div class="collapsible-head">
+            <button class="btn btn-sm" id="btn-discover-log-toggle" type="button" aria-expanded="false">
+              <span>Live Discovery Log</span>
+              <span id="discover-log-badge" class="badge info hidden">0</span>
+            </button>
+            <button class="btn btn-sm" id="btn-discover-log-clear" type="button">Clear</button>
+          </div>
+          <div id="discover-log-box" class="log-box hidden">No discovery events yet.</div>
           <div class="inline-row">
             <input id="pull-packs-url" class="input input-sm" type="url" placeholder="Pack URL (optional)">
             <input id="pull-packs-file" class="input input-sm" type="text" placeholder="Pack file in state/packs/ (optional)">
@@ -503,6 +568,10 @@
           <div class="card-head">
             <h2>Batch Pipeline Runner</h2>
             <div class="inline-row wrap">
+              <button class="btn btn-sm" id="btn-sse-collapse" type="button" aria-expanded="false">
+                <span>Event Log</span>
+                <span id="sse-unread-badge" class="badge info hidden">0</span>
+              </button>
               <div class="btn-group" id="sse-filter-chips">
                 <button class="btn btn-sm active" data-sse-filter="all" type="button">All</button>
                 <button class="btn btn-sm" data-sse-filter="job" type="button">Jobs</button>
@@ -518,7 +587,15 @@
               <button class="btn btn-primary" id="btn-start-run" type="button">Start Run</button>
             </div>
           </div>
-          <div id="sse-log" class="log-box">Waiting for pipeline events...</div>
+          <div id="run-apply-mode-hint" class="muted small hidden"></div>
+          <div id="run-progress" class="inline-progress hidden" aria-live="polite">
+            <div class="inline-progress-meta">
+              <span id="run-progress-label">Running batch...</span>
+              <span id="run-progress-pct" class="muted small"></span>
+            </div>
+            <div class="inline-progress-track"><div id="run-progress-fill" class="inline-progress-fill"></div></div>
+          </div>
+          <div id="sse-log" class="log-box hidden">Waiting for pipeline events...</div>
         </div>
 
         <div class="card-grid bundle-split">
@@ -579,7 +656,56 @@
         </div>
       </section>
 
-      <!-- VIEW 4: HELP & CLI CATALOG -->
+      <!-- VIEW 4: PROCESS LOGS EXPLORER -->
+      <section class="view" id="view-logs">
+        <div class="card">
+          <div class="card-head">
+            <div>
+              <h2>Process Logs Explorer</h2>
+              <p class="muted small">Step-by-step JSONL logs persisted per operation run.</p>
+            </div>
+            <div class="inline-row wrap">
+              <span class="badge info" id="logs-level-badge">JOBMATE_LOG_LEVEL: info</span>
+              <button class="btn btn-sm" id="btn-logs-refresh" type="button">Refresh</button>
+            </div>
+          </div>
+
+          <div class="logs-explorer">
+            <div class="logs-pane">
+              <div class="field-label">Operations</div>
+              <div id="logs-categories-list" class="stack-list"></div>
+            </div>
+
+            <div class="logs-pane">
+              <div class="field-label" id="logs-runs-heading">Runs</div>
+              <div id="logs-runs-list" class="stack-list"></div>
+            </div>
+
+            <div class="logs-pane logs-detail-pane">
+              <div class="inline-row space-between wrap">
+                <div class="btn-group" id="logs-level-chips">
+                  <button class="btn btn-sm active" data-log-level="" type="button">All</button>
+                  <button class="btn btn-sm" data-log-level="debug" type="button">DEBUG</button>
+                  <button class="btn btn-sm" data-log-level="info" type="button">INFO</button>
+                  <button class="btn btn-sm" data-log-level="warn" type="button">WARN</button>
+                  <button class="btn btn-sm" data-log-level="error" type="button">ERROR</button>
+                </div>
+                <div class="inline-row">
+                  <select id="logs-stage-select" class="select select-sm" aria-label="Filter by stage">
+                    <option value="">All stages</option>
+                  </select>
+                  <input id="logs-search-input" class="input input-sm" type="search" placeholder="Search log entries...">
+                  <button class="btn btn-sm" id="btn-logs-copy-jsonl" type="button">Copy JSONL</button>
+                </div>
+              </div>
+              <div id="logs-run-meta" class="muted small">Select an operation and run to inspect step-by-step entries.</div>
+              <div id="logs-entries-list" class="logs-entries"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: HELP & CLI CATALOG -->
       <section class="view" id="view-help">
         <div class="card">
           <div class="card-head">
@@ -604,7 +730,9 @@
               <div class="shortcut-row"><span class="kbd">1</span><span class="small">Workspace, KB &amp; Memory</span></div>
               <div class="shortcut-row"><span class="kbd">2</span><span class="small">Discover &amp; Jobs</span></div>
               <div class="shortcut-row"><span class="kbd">3</span><span class="small">Run &amp; Deliverables</span></div>
-              <div class="shortcut-row"><span class="kbd">4</span><span class="small">Help &amp; CLI Catalog</span></div>
+              <div class="shortcut-row"><span class="kbd">4</span><span class="small">Process Logs</span></div>
+              <div class="shortcut-row"><span class="kbd">5</span><span class="small">Help &amp; CLI Catalog</span></div>
+              <div class="shortcut-row"><span class="kbd">a</span><span class="small">Toggle Agent sidebar</span></div>
               <div class="shortcut-row"><span class="kbd">/</span><span class="small">Focus active search input</span></div>
               <div class="shortcut-row"><span class="kbd">t</span><span class="small">Toggle light / dark theme</span></div>
               <div class="shortcut-row"><span class="kbd">Esc</span><span class="small">Close open dialog</span></div>
@@ -613,6 +741,79 @@
         </div>
       </section>
     </main>
+
+    <!-- RIGHT-SIDE COLLAPSIBLE AGENT SIDEBAR -->
+    <aside class="agent-rail" id="agent-rail" aria-label="Agent Activity &amp; Model Control">
+      <div class="agent-rail-head">
+        <div class="agent-rail-title">
+          <span class="status-dot off" id="agent-rail-dot"></span>
+          <span class="agent-rail-label">Agent</span>
+        </div>
+        <div class="agent-rail-actions">
+          <button id="btn-agent-popout" class="btn btn-sm btn-icon" type="button" title="Pop out Agent monitor" aria-label="Pop out Agent monitor">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
+          </button>
+          <button id="btn-agent-collapse" class="btn btn-sm btn-icon" type="button" title="Collapse/expand Agent sidebar (a)" aria-label="Collapse or expand Agent sidebar">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="13 17 18 12 13 7"></polyline><polyline points="6 17 11 12 6 7"></polyline></svg>
+          </button>
+        </div>
+      </div>
+
+      <div id="agent-rail-dock" class="agent-rail-dock">
+        <div id="agent-stream-body" class="agent-stream-body">
+          <div class="agent-config-box">
+            <div class="field-group">
+              <label class="field-label" for="agent-mode-select">AI Mode</label>
+              <select id="agent-mode-select" class="select select-sm">
+                <option value="auto">auto</option>
+                <option value="pinned">pinned</option>
+                <option value="offline_local_only">offline_local_only</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="agent-model-select">Provider / Model</label>
+              <div class="inline-row">
+                <select id="agent-model-select" class="select select-sm">
+                  <option value="">Loading models...</option>
+                </select>
+                <button id="btn-agent-apply-model" class="btn btn-sm btn-primary" type="button">Apply</button>
+              </div>
+            </div>
+            <label class="checkbox-label small"><input type="checkbox" id="agent-keep-cheap" checked> Keep cheap model for trivial tasks</label>
+            <div class="agent-active-row">
+              <span class="badge info" id="agent-active-model-pill">auto</span>
+              <span class="muted small" id="agent-active-task">Idle</span>
+            </div>
+          </div>
+
+          <div class="inline-row space-between">
+            <span class="field-label">Live Reasoning &amp; Output</span>
+            <button id="btn-agent-clear" class="btn btn-sm" type="button">Clear</button>
+          </div>
+
+          <div id="agent-stream-list" class="agent-stream-list">
+            <div class="muted small">Agent thoughts, streaming output, token stats, and errors appear here in real time.</div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  </div>
+
+  <!-- Large Pop-out Agent Modal -->
+  <div id="agent-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="agent-modal-title">
+    <div class="modal-card agent-modal-card">
+      <div class="card-head">
+        <div class="inline-row">
+          <span class="status-dot off" id="agent-modal-dot"></span>
+          <h2 id="agent-modal-title">Agent Live Monitor</h2>
+        </div>
+        <div class="btn-group">
+          <button id="agent-modal-dock-btn" class="btn btn-sm" type="button">Dock to Sidebar</button>
+          <button id="agent-modal-close-btn" class="btn btn-sm" type="button">Close</button>
+        </div>
+      </div>
+      <div id="agent-modal-body" class="agent-modal-body"></div>
+    </div>
   </div>
 
   <!-- Appearance customization modal -->

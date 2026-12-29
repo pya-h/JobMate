@@ -119,7 +119,12 @@ func profileLinkUpdates(links domain.IdentityLinks) map[string]string {
 			updates[key] = v
 		}
 	}
-	setIfNonEmpty("github", links.GitHub)
+	ghAll := make([]string, 0, 1+len(links.GitHubs))
+	ghAll = appendUniqueFold(ghAll, []string{links.GitHub})
+	ghAll = appendUniqueFold(ghAll, links.GitHubs)
+	if len(ghAll) > 0 {
+		updates["github"] = strings.Join(ghAll, ", ")
+	}
 	setIfNonEmpty("linkedin", links.LinkedIn)
 	setIfNonEmpty("portfolio", links.Portfolio)
 	setIfNonEmpty("website", links.Website)
@@ -202,8 +207,9 @@ func syncProfileSection(content, heading string, keys []profileKey, updates map[
 			section = append(section, lines[i])
 			continue
 		}
-		seen[strings.ToLower(key)] = true
-		newVal, ok := updates[strings.ToLower(key)]
+		canonKey := canonicalProfileKey(key)
+		seen[canonKey] = true
+		newVal, ok := updates[canonKey]
 		if !ok || strings.TrimSpace(value) == newVal {
 			section = append(section, lines[i])
 			continue
@@ -242,6 +248,34 @@ func syncProfileSection(content, heading string, keys []profileKey, updates map[
 	return strings.Join(out, "\n")
 }
 
+func canonicalProfileKey(raw string) string {
+	k := strings.ToLower(strings.TrimSpace(strings.Trim(raw, "*_`")))
+	switch k {
+	case "name":
+		return "full name"
+	case "e-mail":
+		return "email"
+	case "mobile", "tel", "telephone":
+		return "phone"
+	case "country", "location", "residence", "current location", "based in", "city":
+		return "residence country"
+	case "nationality":
+		return "citizenship"
+	case "time zone":
+		return "timezone"
+	case "work auth", "visa", "work permit":
+		return "work authorization"
+	case "relocation willingness":
+		return "relocation"
+	case "notice", "availability", "start date":
+		return "notice period"
+	case "twitter":
+		return "x"
+	default:
+		return k
+	}
+}
+
 // splitProfileFieldLine recognizes "Key: value" lines with an optional "- " or
 // "* " bullet prefix. It returns the prefix, the key text as written, the value
 // text, and whether the line is a field line at all.
@@ -257,9 +291,9 @@ func splitProfileFieldLine(trimmed string) (prefix, key, value string, ok bool) 
 	if !found {
 		return "", "", "", false
 	}
-	key = strings.TrimSpace(k)
+	key = strings.TrimSpace(strings.Trim(k, "*_`"))
 	if key == "" {
 		return "", "", "", false
 	}
-	return prefix, key, strings.TrimSpace(v), true
+	return prefix, key, strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(v), "*_")), true
 }

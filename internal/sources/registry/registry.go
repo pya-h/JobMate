@@ -16,9 +16,13 @@ import (
 	"github.com/pya-h/JobMate/internal/ports"
 )
 
-// ErrRobotsDisallowed signals a robots.txt block so health updates pause the
-// source politely without relying on error string matching.
+// ErrRobotsDisallowed signals an explicit robots.txt block so health updates
+// pause the source politely without relying on error string matching.
 var ErrRobotsDisallowed = errors.New("disallowed by robots.txt")
+
+// ErrRobotsUnavailable signals a transient robots.txt fetch failure (network
+// error or 5xx) so callers skip the fetch without permanently pausing the source.
+var ErrRobotsUnavailable = errors.New("robots.txt temporarily unavailable")
 
 const (
 	StatusActive = "active"

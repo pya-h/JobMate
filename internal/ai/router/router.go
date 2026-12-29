@@ -15,6 +15,7 @@ import (
 	"github.com/pya-h/JobMate/internal/ai/bench"
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/ai/redact"
+	"github.com/pya-h/JobMate/internal/applog"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/ports"
@@ -25,10 +26,33 @@ const (
 	modelDiscoveryRetryTTL = 30 * time.Second
 	promptCacheTTL         = 24 * time.Hour
 	maxMemCacheEntries     = 512
+	streamFlushInterval    = 80 * time.Millisecond
+	streamFlushBytes       = 64
+	maxEventTextPreview    = 1200
 	DefaultNanoBatch       = 25
 	minNanoBatchItems      = 1
 	maxNanoBatchItems      = 30
 )
+
+// AgentEvent reports live LLM call lifecycle, thinking chunks, output deltas,
+// and errors to UI/SSE listeners without coupling the router to HTTP.
+type AgentEvent struct {
+	CallID       string `json:"call_id"`
+	Kind         string `json:"kind"` // "start", "thinking", "delta", "done", "error"
+	Task         string `json:"task,omitempty"`
+	Tier         string `json:"tier,omitempty"`
+	Mode         string `json:"mode,omitempty"`
+	Provider     string `json:"provider,omitempty"`
+	Model        string `json:"model,omitempty"`
+	Text         string `json:"text,omitempty"`
+	TokensIn     int    `json:"tokens_in,omitempty"`
+	TokensOut    int    `json:"tokens_out,omitempty"`
+	LatencyMs    int64  `json:"latency_ms,omitempty"`
+	Cached       bool   `json:"cached,omitempty"`
+	ErrorKind    string `json:"error_kind,omitempty"`
+	Error        string `json:"error,omitempty"`
+	WillFallback bool   `json:"will_fallback,omitempty"`
+}
 
 // Process-wide sequence avoids ai_calls primary-key collisions when multiple
 // routers (e.g. council proposers and judge) finish within the same nanosecond.
@@ -48,6 +72,7 @@ type Options struct {
 	Tracker                *bench.ThompsonTracker
 	AIStore                ports.AIStore
 	OnStoreError           func(error)
+	OnAgentEvent           func(AgentEvent)
 	UserID                 int64
 	RunID                  string
 	Now                    func() time.Time
@@ -280,20 +305,65 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 			req.Prompt + "\n" +
 			string(req.JSONSchema),
 	))
+	callID := fmt.Sprintf("agent-%d", globalCallSeq.Add(1))
+	logRun := applog.FromContext(ctx)
+
 	if cached, ok := r.lookupCache(ctx, promptHash); ok {
+		logRun.Debug("ai", "prompt cache hit", map[string]any{
+			"call_id":  callID,
+			"task":     req.Task,
+			"tier":     string(req.Tier),
+			"provider": cached.Provider,
+			"model":    cached.Model,
+		})
+		r.emitAgentEvent(AgentEvent{
+			CallID:   callID,
+			Kind:     "start",
+			Task:     req.Task,
+			Tier:     string(req.Tier),
+			Mode:     string(r.opts.Mode),
+			Provider: cached.Provider,
+			Model:    cached.Model,
+			Cached:   true,
+		})
+		r.emitAgentEvent(AgentEvent{
+			CallID:    callID,
+			Kind:      "done",
+			Task:      req.Task,
+			Tier:      string(req.Tier),
+			Mode:      string(r.opts.Mode),
+			Provider:  cached.Provider,
+			Model:     cached.Model,
+			Text:      previewText(cached.Text, maxEventTextPreview),
+			TokensIn:  cached.TokensIn,
+			TokensOut: cached.TokensOut,
+			Cached:    true,
+		})
 		return cached, nil
 	}
 
 	candidates := r.selectCandidates(req)
 	if len(candidates) == 0 {
-		return provider.GenerateResponse{}, domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "no eligible AI providers available", domain.ErrValidationFailed)
+		err := domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "no eligible AI providers available", domain.ErrValidationFailed)
+		logRun.Warn("ai", "no eligible AI providers available", map[string]any{"task": req.Task, "tier": string(req.Tier), "mode": string(r.opts.Mode)})
+		r.emitAgentEvent(AgentEvent{
+			CallID:    callID,
+			Kind:      "error",
+			Task:      req.Task,
+			Tier:      string(req.Tier),
+			Mode:      string(r.opts.Mode),
+			ErrorKind: string(domain.ErrKindValidationFailed),
+			Error:     err.Error(),
+		})
+		return provider.GenerateResponse{}, err
 	}
 
 	var lastErr error
-	for _, cand := range candidates {
+	for idx, cand := range candidates {
 		// Reserve cloud request slot before dispatching to prevent concurrent budget overrun.
 		if err := r.reserveBudget(cand.IsLocal()); err != nil {
 			lastErr = err
+			logRun.Warn("ai", "budget blocked provider candidate", map[string]any{"provider": cand.Name(), "error": err.Error()})
 			continue
 		}
 
@@ -327,13 +397,81 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 			}
 		}
 
+		modelLabel := modelOrDefault(dispatchReq.Model)
+		logRun.Info("ai", "dispatching LLM call", map[string]any{
+			"call_id":  callID,
+			"task":     req.Task,
+			"tier":     string(req.Tier),
+			"mode":     string(r.opts.Mode),
+			"provider": cand.Name(),
+			"model":    modelLabel,
+		})
+		r.emitAgentEvent(AgentEvent{
+			CallID:   callID,
+			Kind:     "start",
+			Task:     req.Task,
+			Tier:     string(req.Tier),
+			Mode:     string(r.opts.Mode),
+			Provider: cand.Name(),
+			Model:    modelLabel,
+		})
+
+		var flusher *streamCoalescer
+		if r.opts.OnAgentEvent != nil {
+			flusher = newStreamCoalescer(func(kind, text string) {
+				r.emitAgentEvent(AgentEvent{
+					CallID:   callID,
+					Kind:     kind,
+					Task:     req.Task,
+					Tier:     string(req.Tier),
+					Mode:     string(r.opts.Mode),
+					Provider: cand.Name(),
+					Model:    modelLabel,
+					Text:     text,
+				})
+			})
+			userOnStream := req.OnStream
+			dispatchReq.OnStream = func(ch provider.StreamChunk) {
+				if userOnStream != nil {
+					userOnStream(ch)
+				}
+				flusher.Push(ch.Kind, ch.Text)
+			}
+		}
+
 		resp, err := cand.Generate(ctx, dispatchReq)
+		if flusher != nil {
+			flusher.Flush()
+		}
 		if err != nil {
 			r.refundBudget(cand.IsLocal())
 			if r.opts.Tracker != nil {
-				r.opts.Tracker.Observe(cand.Name()+":"+modelOrDefault(dispatchReq.Model), false)
+				r.opts.Tracker.Observe(cand.Name()+":"+modelLabel, false)
 			}
 			lastErr = err
+			willFallback := idx < len(candidates)-1
+			errKind := classifyErrorKind(err)
+			logRun.Warn("ai", "LLM call failed", map[string]any{
+				"call_id":       callID,
+				"task":          req.Task,
+				"provider":      cand.Name(),
+				"model":         modelLabel,
+				"error_kind":    errKind,
+				"error":         err.Error(),
+				"will_fallback": willFallback,
+			})
+			r.emitAgentEvent(AgentEvent{
+				CallID:       callID,
+				Kind:         "error",
+				Task:         req.Task,
+				Tier:         string(req.Tier),
+				Mode:         string(r.opts.Mode),
+				Provider:     cand.Name(),
+				Model:        modelLabel,
+				ErrorKind:    errKind,
+				Error:        err.Error(),
+				WillFallback: willFallback,
+			})
 			r.handleFailure(ctx, cand, dispatchReq.Model, promptHash, req.Tier, err)
 			continue
 		}
@@ -346,6 +484,28 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 		}
 		r.recordSuccess(ctx, cand, resp, promptHash, req.Tier)
 		r.storeCache(ctx, promptHash, resp)
+		logRun.Info("ai", "LLM call completed", map[string]any{
+			"call_id":    callID,
+			"task":       req.Task,
+			"provider":   resp.Provider,
+			"model":      modelOrDefault(resp.Model),
+			"tokens_in":  resp.TokensIn,
+			"tokens_out": resp.TokensOut,
+			"latency_ms": resp.LatencyMs,
+		})
+		r.emitAgentEvent(AgentEvent{
+			CallID:    callID,
+			Kind:      "done",
+			Task:      req.Task,
+			Tier:      string(req.Tier),
+			Mode:      string(r.opts.Mode),
+			Provider:  resp.Provider,
+			Model:     modelOrDefault(resp.Model),
+			Text:      previewText(resp.Text, maxEventTextPreview),
+			TokensIn:  resp.TokensIn,
+			TokensOut: resp.TokensOut,
+			LatencyMs: resp.LatencyMs,
+		})
 		return resp, nil
 	}
 
@@ -848,6 +1008,89 @@ func NextResetClock(provName string, now time.Time) *time.Time {
 func (r *Router) reportStoreErr(err error) {
 	if r.opts.OnStoreError != nil {
 		r.opts.OnStoreError(err)
+	}
+}
+
+func (r *Router) emitAgentEvent(ev AgentEvent) {
+	if r.opts.OnAgentEvent != nil {
+		r.opts.OnAgentEvent(ev)
+	}
+}
+
+func classifyErrorKind(err error) string {
+	for _, kind := range []domain.ErrorKind{
+		domain.ErrKindRateLimited,
+		domain.ErrKindRegionRefused,
+		domain.ErrKindAuthRequired,
+		domain.ErrKindValidationFailed,
+		domain.ErrKindTransport,
+	} {
+		if domain.IsKind(err, kind) {
+			return string(kind)
+		}
+	}
+	return "error"
+}
+
+func previewText(s string, maxRunes int) string {
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes]) + "..."
+}
+
+type streamCoalescer struct {
+	mu        sync.Mutex
+	emit      func(kind, text string)
+	kind      string
+	buf       strings.Builder
+	lastFlush time.Time
+}
+
+func newStreamCoalescer(emit func(kind, text string)) *streamCoalescer {
+	return &streamCoalescer{emit: emit, lastFlush: time.Now()}
+}
+
+func (c *streamCoalescer) Push(kind, text string) {
+	if text == "" {
+		return
+	}
+	c.mu.Lock()
+	var flushKind, flushText string
+	if c.kind != "" && c.kind != kind && c.buf.Len() > 0 {
+		flushKind = c.kind
+		flushText = c.buf.String()
+		c.buf.Reset()
+		c.lastFlush = time.Now()
+	}
+	c.kind = kind
+	c.buf.WriteString(text)
+	if flushText == "" && (c.buf.Len() >= streamFlushBytes || time.Since(c.lastFlush) >= streamFlushInterval) {
+		flushKind = c.kind
+		flushText = c.buf.String()
+		c.buf.Reset()
+		c.lastFlush = time.Now()
+	}
+	c.mu.Unlock()
+	if flushText != "" && c.emit != nil {
+		c.emit(flushKind, flushText)
+	}
+}
+
+func (c *streamCoalescer) Flush() {
+	c.mu.Lock()
+	if c.buf.Len() == 0 {
+		c.mu.Unlock()
+		return
+	}
+	kind := c.kind
+	text := c.buf.String()
+	c.buf.Reset()
+	c.lastFlush = time.Now()
+	c.mu.Unlock()
+	if c.emit != nil {
+		c.emit(kind, text)
 	}
 }
 

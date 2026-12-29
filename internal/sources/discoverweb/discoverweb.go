@@ -41,6 +41,7 @@ type Report struct {
 	Promoted          []string `json:"promoted,omitempty"`
 	Rejected          []string `json:"rejected,omitempty"`
 	Pruned            []string `json:"pruned,omitempty"`
+	Errors            []string `json:"errors,omitempty"`
 	SearchProvider    string   `json:"search_provider,omitempty"`
 	ValidationAttempt int      `json:"validation_attempts"`
 }
@@ -105,6 +106,7 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 		for _, q := range queries {
 			hits, err := opts.Search.Search(ctx, q, 10)
 			if err != nil {
+				report.Errors = append(report.Errors, fmt.Sprintf("search %q: %v", q, err))
 				continue
 			}
 			for _, h := range hits {
@@ -165,10 +167,10 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 				report.Rejected = append(report.Rejected, cand.EndpointURL+" (zero yield)")
 				continue
 			}
-			ts := now
-			cand.LastPolledAt = &ts
-			cand.ETag = res.ETag
-			cand.LastModified = res.LastModified
+			// Leave LastPolledAt nil so the very next DiscoverJobs run actually fetches and stores its jobs.
+			cand.LastPolledAt = nil
+			cand.ETag = ""
+			cand.LastModified = ""
 			cand.HealthScore = 0.95
 			cand.FailureCount = 0
 			cand.Status = registry.StatusActive
@@ -181,6 +183,8 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 	}
 
 	// Prune dead existing sources (404/410/NXDOMAIN/threshold failures).
+	// Do not re-poll healthy due sources here because discoverweb discards fetched jobs;
+	// let DiscoverJobs poll healthy sources so their postings are persisted.
 	var updatedExisting []registry.Source
 	if opts.HTTPClient != nil && opts.Runner != nil {
 		for _, src := range opts.Existing {
@@ -193,8 +197,7 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 				report.Pruned = append(report.Pruned, src.ID)
 				continue
 			}
-			// Actively probe stale or failing sources during web refresh.
-			if src.FailureCount == 0 && !src.IsDue(now) {
+			if src.FailureCount == 0 {
 				continue
 			}
 			res, err := opts.Runner.Fetch(ctx, src, opts.HTTPClient)

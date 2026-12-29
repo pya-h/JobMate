@@ -107,9 +107,9 @@ func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.Prou
 	replaced := false
 	for i := range items {
 		if items[i].ID == item.ID || strings.EqualFold(items[i].Title, item.Title) ||
-			(item.RepoURL != "" && strings.EqualFold(items[i].RepoURL, item.RepoURL)) {
-			// Preserve user-confirmed status and edits unless explicitly overwritten.
-			if items[i].Status == domain.ItemConfirmed && item.Status == domain.ItemAutoMined {
+			(item.RepoURL != "" && strings.EqualFold(strings.TrimRight(items[i].RepoURL, "/"), strings.TrimRight(item.RepoURL, "/"))) {
+			// Preserve user-confirmed or archived decisions so dismissed junk repos are not re-added.
+			if (items[i].Status == domain.ItemConfirmed || items[i].Status == domain.ItemArchived) && item.Status == domain.ItemAutoMined {
 				return items[i], false, nil
 			}
 			item.ID = items[i].ID
@@ -240,7 +240,7 @@ func UpsertSolvedProblemFile(kbDir string, item domain.SolvedProblem) (domain.So
 	for i := range items {
 		if items[i].ID == item.ID || sameProblemCommit(items[i], item) || sameProblemTitle(items[i], item) ||
 			sharesSourceRef(itemSources, problemSourceRefs(items[i])) {
-			if items[i].Status == domain.ItemConfirmed && item.Status == domain.ItemAutoMined {
+			if (items[i].Status == domain.ItemConfirmed || items[i].Status == domain.ItemArchived) && item.Status == domain.ItemAutoMined {
 				return items[i], false, nil
 			}
 			matched = append(matched, i)

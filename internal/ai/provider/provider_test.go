@@ -147,3 +147,85 @@ func TestOpenAICompatLazyAutoModelDiscovery(t *testing.T) {
 		t.Fatalf("unexpected response text: %q", resp.Text)
 	}
 }
+
+func TestOpenAICompatStreamingAndThinkTags(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if body["stream"] != true {
+			t.Errorf("expected stream=true")
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = w.Write([]byte("data: {\"model\":\"reasoner-1\",\"choices\":[{\"delta\":{\"reasoning_content\":\"plan step\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"nk>check</think>{\"}}]}\n\n"))
+		_, _ = w.Write([]byte("data: {\"choices\":[{\"delta\":{\"content\":\"\\\"ok\\\":true}\"}}],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":8}}\n\n"))
+		_, _ = w.Write([]byte("data: [DONE]\n\n"))
+	}))
+	defer srv.Close()
+
+	p := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		Name:    "stream-test",
+		BaseURL: srv.URL + "/v1",
+	})
+	var thinkOut, textOut strings.Builder
+	resp, err := p.Generate(context.Background(), provider.GenerateRequest{
+		Model:  "reasoner-1",
+		Prompt: "go",
+		OnStream: func(ch provider.StreamChunk) {
+			if ch.Kind == "thinking" {
+				thinkOut.WriteString(ch.Text)
+			} else {
+				textOut.WriteString(ch.Text)
+			}
+		},
+	})
+	if err != nil {
+		t.Fatalf("streaming Generate: %v", err)
+	}
+	if resp.Text != `{"ok":true}` || textOut.String() != `{"ok":true}` {
+		t.Fatalf("unexpected text=%q streamed=%q", resp.Text, textOut.String())
+	}
+	if !strings.Contains(resp.Thinking, "plan step") || !strings.Contains(resp.Thinking, "check") {
+		t.Fatalf("expected combined thinking, got %q", resp.Thinking)
+	}
+	if resp.TokensIn != 12 || resp.TokensOut != 8 {
+		t.Fatalf("unexpected usage: in=%d out=%d", resp.TokensIn, resp.TokensOut)
+	}
+}
+
+func TestOpenAICompatSchemaFallbackOn400(t *testing.T) {
+	attempts := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts++
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if _, hasSchema := body["response_format"]; hasSchema {
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"response_format not supported"}`))
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"model":"m1","choices":[{"message":{"content":"<think>hmm</think>{\"ok\":true}"}}]}`))
+	}))
+	defer srv.Close()
+
+	p := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		Name:    "fallback-test",
+		BaseURL: srv.URL + "/v1",
+	})
+	resp, err := p.Generate(context.Background(), provider.GenerateRequest{
+		Model:      "m1",
+		Prompt:     "test",
+		JSONSchema: []byte(`{"type":"object","properties":{"ok":{"type":"boolean"}}}`),
+	})
+	if err != nil {
+		t.Fatalf("Generate fallback failed: %v", err)
+	}
+	if attempts != 2 {
+		t.Fatalf("expected 2 attempts (schema + fallback), got %d", attempts)
+	}
+	if resp.Text != `{"ok":true}` || resp.Thinking != "hmm" {
+		t.Fatalf("unexpected resp: text=%q thinking=%q", resp.Text, resp.Thinking)
+	}
+}

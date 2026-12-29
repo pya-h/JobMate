@@ -15,6 +15,7 @@ import (
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/ai/router"
+	"github.com/pya-h/JobMate/internal/applog"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -132,11 +133,49 @@ type Input struct {
 	NegativeConstraints []string
 }
 
+// experienceBulletMap accepts both the strict array schema
+// [{"experience_id":"...","bullet_ids":["..."]}] and legacy map form
+// {"exp_id":["..."]} so cached or non-strict responses still decode cleanly.
+type experienceBulletMap map[string][]string
+
+func (m *experienceBulletMap) UnmarshalJSON(data []byte) error {
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "" || trimmed == "null" {
+		*m = nil
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "[") {
+		var rows []struct {
+			ExperienceID string   `json:"experience_id"`
+			BulletIDs    []string `json:"bullet_ids"`
+		}
+		if err := json.Unmarshal(data, &rows); err != nil {
+			return fmt.Errorf("decode experience_bullets array: %w", err)
+		}
+		out := make(map[string][]string, len(rows))
+		for _, r := range rows {
+			id := strings.TrimSpace(r.ExperienceID)
+			if id == "" {
+				continue
+			}
+			out[id] = r.BulletIDs
+		}
+		*m = out
+		return nil
+	}
+	var legacy map[string][]string
+	if err := json.Unmarshal(data, &legacy); err != nil {
+		return fmt.Errorf("decode experience_bullets map: %w", err)
+	}
+	*m = legacy
+	return nil
+}
+
 type compactLLMPlan struct {
 	TargetRoleTitle    string              `json:"target_role_title,omitempty"`
 	FocusLine          string              `json:"focus_line,omitempty"`
 	SummaryLines       []string            `json:"summary_lines,omitempty"`
-	ExperienceBullets  map[string][]string `json:"experience_bullets,omitempty"`
+	ExperienceBullets  experienceBulletMap `json:"experience_bullets,omitempty"`
 	SelectedProjectIDs []string            `json:"selected_project_ids,omitempty"`
 }
 
@@ -261,7 +300,7 @@ func refineWithLLM(ctx context.Context, in Input, base SelectionPlan) (Selection
 		"company":         in.Job.Company,
 		"required_skills": in.Job.RequiredSkills,
 		"matched_skills":  base.MatchedKeywords,
-		"jd_excerpt":      clipRunes(jdExcerpt, 450),
+		"jd_excerpt":      clipRunes(jdExcerpt, 1200),
 		"experiences":     exps,
 		"projects":        projSnippets,
 	}
@@ -270,25 +309,28 @@ func refineWithLLM(ctx context.Context, in Input, base SelectionPlan) (Selection
 		return base, "", false
 	}
 
-	sys := "Return ONLY compact JSON matching {target_role_title, focus_line, summary_lines, experience_bullets:{exp_id:[bullet_id]}, selected_project_ids:[id]}. Pick the most relevant bullet IDs and project IDs using their snippets (t/s) against jd_excerpt and required_skills. Use ONLY provided IDs. Never invent skills, metrics, or claims."
+	sys := `Return ONLY compact JSON matching {"target_role_title":"","focus_line":"","summary_lines":[""],"experience_bullets":[{"experience_id":"","bullet_ids":[""]}],"selected_project_ids":[""]}. Pick the most relevant bullet IDs and project IDs using their snippets (t/s) against jd_excerpt and required_skills. Use ONLY provided IDs. Never invent skills, metrics, or claims.`
 	if len(in.NegativeConstraints) > 0 {
 		sys += " Avoid: " + strings.Join(in.NegativeConstraints, "; ") + "."
 	}
 	sys += voiceGuidanceSuffix(in.KB)
 
-	schema := []byte(`{"type":"object","properties":{"target_role_title":{"type":"string"},"focus_line":{"type":"string"},"summary_lines":{"type":"array","items":{"type":"string"}},"experience_bullets":{"type":"object"},"selected_project_ids":{"type":"array","items":{"type":"string"}}}}`)
+	schema := []byte(`{"type":"object","additionalProperties":false,"required":["target_role_title","focus_line","summary_lines","experience_bullets","selected_project_ids"],"properties":{"target_role_title":{"type":"string"},"focus_line":{"type":"string"},"summary_lines":{"type":"array","items":{"type":"string"}},"experience_bullets":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["experience_id","bullet_ids"],"properties":{"experience_id":{"type":"string"},"bullet_ids":{"type":"array","items":{"type":"string"}}}}},"selected_project_ids":{"type":"array","items":{"type":"string"}}}}`)
 	resp, err := in.Router.Generate(ctx, provider.GenerateRequest{
+		Task:       "tailor_plan",
 		Tier:       domain.TierStandard,
 		System:     sys,
 		Prompt:     string(rawPayload),
 		JSONSchema: schema,
-		MaxTokens:  400,
+		MaxTokens:  900,
 	})
 	if err != nil {
+		applog.FromContext(ctx).Warn("tailor_plan", fmt.Sprintf("LLM tailoring failed, using deterministic plan: %v", err), map[string]any{"job_id": in.Job.CanonicalID})
 		return base, "", false
 	}
 	parsed, err := DecodeCompactJSON(resp.Text)
 	if err != nil {
+		applog.FromContext(ctx).Warn("tailor_plan", fmt.Sprintf("invalid LLM tailoring JSON, using deterministic plan: %v", err), map[string]any{"job_id": in.Job.CanonicalID})
 		return base, "", false
 	}
 

@@ -1,6 +1,7 @@
 package provider
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -21,6 +22,7 @@ import (
 const (
 	// Cap provider response reads so a misbehaving endpoint cannot exhaust RAM.
 	maxResponseBytes       = 4 * 1024 * 1024
+	maxStreamScannerBytes  = 1 * 1024 * 1024
 	defaultTimeout         = 60 * time.Second
 	modelDiscoveryRetryTTL = 30 * time.Second
 )
@@ -54,6 +56,7 @@ type OpenAICompatConfig struct {
 
 type OpenAICompat struct {
 	cfg                OpenAICompatConfig
+	streamClient       *http.Client
 	sem                chan struct{}
 	mu                 sync.Mutex
 	cachedModels       []ModelInfo
@@ -73,14 +76,24 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *OpenAICompat {
 			cfg.CostTier = "cloud_free"
 		}
 	}
+	var streamClient *http.Client
 	if cfg.HTTPClient == nil {
 		cfg.HTTPClient = &http.Client{Timeout: defaultTimeout}
+		if base, ok := http.DefaultTransport.(*http.Transport); ok {
+			tr := base.Clone()
+			tr.ResponseHeaderTimeout = defaultTimeout
+			streamClient = &http.Client{Transport: tr}
+		} else {
+			streamClient = &http.Client{}
+		}
+	} else {
+		streamClient = cfg.HTTPClient
 	}
 	var sem chan struct{}
 	if cfg.MaxInFlight > 0 {
 		sem = make(chan struct{}, cfg.MaxInFlight)
 	}
-	return &OpenAICompat{cfg: cfg, sem: sem}
+	return &OpenAICompat{cfg: cfg, streamClient: streamClient, sem: sem}
 }
 
 func (p *OpenAICompat) Name() string           { return p.cfg.Name }
@@ -292,67 +305,156 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 	}
 	messages = append(messages, map[string]string{"role": "user", "content": req.Prompt})
 
-	payload := map[string]any{
-		"model":    model,
-		"messages": messages,
-	}
-	if req.MaxTokens > 0 {
-		payload["max_tokens"] = req.MaxTokens
-	}
-	if req.Temperature > 0 {
-		payload["temperature"] = req.Temperature
-	}
-	if len(req.JSONSchema) > 0 && json.Valid(req.JSONSchema) {
-		var schemaObj any
-		if err := json.Unmarshal(req.JSONSchema, &schemaObj); err == nil {
-			if p.cfg.Dialect == DialectOllama {
-				payload["format"] = schemaObj
-			} else {
-				payload["response_format"] = map[string]any{
-					"type": "json_schema",
-					"json_schema": map[string]any{
-						"name":   "jobmate_output",
-						"strict": true,
-						"schema": schemaObj,
-					},
+	wantStream := req.OnStream != nil
+	includeSchema := len(req.JSONSchema) > 0 && json.Valid(req.JSONSchema)
+	includeStreamOpts := wantStream && p.cfg.Dialect != DialectCloudflare
+
+	buildPayload := func(withSchema, withStreamOpts bool) ([]byte, bool, error) {
+		payload := map[string]any{
+			"model":    model,
+			"messages": messages,
+		}
+		if req.MaxTokens > 0 {
+			payload["max_tokens"] = req.MaxTokens
+		}
+		if req.Temperature > 0 {
+			payload["temperature"] = req.Temperature
+		}
+		if wantStream {
+			payload["stream"] = true
+			if withStreamOpts {
+				payload["stream_options"] = map[string]any{"include_usage": true}
+			}
+		}
+		sentSchema := false
+		if withSchema {
+			var schemaObj any
+			if err := json.Unmarshal(req.JSONSchema, &schemaObj); err == nil {
+				sentSchema = true
+				if p.cfg.Dialect == DialectOllama {
+					payload["format"] = schemaObj
+				} else {
+					payload["response_format"] = map[string]any{
+						"type": "json_schema",
+						"json_schema": map[string]any{
+							"name":   "jobmate_output",
+							"strict": true,
+							"schema": schemaObj,
+						},
+					}
 				}
 			}
 		}
+		b, err := json.Marshal(payload)
+		if err != nil {
+			return nil, sentSchema, fmt.Errorf("marshal chat payload: %w", err)
+		}
+		return b, sentSchema, nil
 	}
 
-	bodyBytes, err := json.Marshal(payload)
+	client := p.cfg.HTTPClient
+	if wantStream && p.streamClient != nil {
+		client = p.streamClient
+	}
+
+	doRequest := func(bodyBytes []byte) (*http.Response, error) {
+		httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.BaseURL+"/chat/completions", bytes.NewReader(bodyBytes))
+		if err != nil {
+			return nil, fmt.Errorf("%s build request: %w", p.cfg.Name, err)
+		}
+		httpReq.Header.Set("Content-Type", "application/json")
+		if wantStream {
+			httpReq.Header.Set("Accept", "text/event-stream, application/json")
+		}
+		p.applyAuth(httpReq)
+		resp, err := client.Do(httpReq)
+		if err != nil {
+			return nil, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "request failed", err)
+		}
+		if resp == nil {
+			return nil, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "empty http response", domain.ErrTransport)
+		}
+		return resp, nil
+	}
+
+	bodyBytes, sentSchema, err := buildPayload(includeSchema, includeStreamOpts)
 	if err != nil {
 		return GenerateResponse{}, fmt.Errorf("%s marshal request: %w", p.cfg.Name, err)
 	}
 
 	start := time.Now()
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, p.cfg.BaseURL+"/chat/completions", bytes.NewReader(bodyBytes))
+	resp, err := doRequest(bodyBytes)
 	if err != nil {
-		return GenerateResponse{}, fmt.Errorf("%s build request: %w", p.cfg.Name, err)
+		return GenerateResponse{}, err
 	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	p.applyAuth(httpReq)
 
-	resp, err := p.cfg.HTTPClient.Do(httpReq)
-	if err != nil {
-		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "request failed", err)
+	// Retry once without strict response_format / stream_options when a provider rejects them with 400/422.
+	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && (sentSchema || includeStreamOpts) {
+		if _, drainErr := readAndClose(resp); drainErr != nil {
+			return GenerateResponse{}, drainErr
+		}
+		retryBytes, _, mErr := buildPayload(false, false)
+		if mErr != nil {
+			return GenerateResponse{}, fmt.Errorf("%s marshal fallback request: %w", p.cfg.Name, mErr)
+		}
+		retryResp, rErr := doRequest(retryBytes)
+		if rErr != nil {
+			return GenerateResponse{}, rErr
+		}
+		resp = retryResp
 	}
-	if resp == nil {
-		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "empty http response", domain.ErrTransport)
+	respOwned := true
+	defer func() {
+		if respOwned && resp != nil && resp.Body != nil {
+			if cErr := resp.Body.Close(); cErr != nil {
+				return
+			}
+		}
+	}()
+
+	if resp.StatusCode >= 400 {
+		respOwned = false
+		respBody, readErr := readAndClose(resp)
+		if readErr != nil {
+			return GenerateResponse{}, readErr
+		}
+		return GenerateResponse{}, classifyHTTPError(p.cfg.Name+".Generate", resp, respBody)
 	}
+
+	ct := strings.ToLower(resp.Header.Get("Content-Type"))
+	if wantStream && strings.Contains(ct, "text/event-stream") {
+		respOwned = false
+		return p.readSSEResponse(resp, model, start, req.OnStream)
+	}
+
+	respOwned = false
 	respBody, readErr := readAndClose(resp)
 	if readErr != nil {
 		return GenerateResponse{}, readErr
 	}
-	if resp.StatusCode >= 400 {
-		return GenerateResponse{}, classifyHTTPError(p.cfg.Name+".Generate", resp, respBody)
+	out, err := p.parseChatCompletionJSON(respBody, model, start, parseRateLimitHeaders(resp.Header))
+	if err != nil {
+		return GenerateResponse{}, err
 	}
+	if wantStream {
+		if out.Thinking != "" {
+			req.OnStream(StreamChunk{Kind: "thinking", Text: out.Thinking})
+		}
+		if out.Text != "" {
+			req.OnStream(StreamChunk{Kind: "delta", Text: out.Text})
+		}
+	}
+	return out, nil
+}
 
+func (p *OpenAICompat) parseChatCompletionJSON(respBody []byte, fallbackModel string, start time.Time, rl RateLimitSnapshot) (GenerateResponse, error) {
 	var parsed struct {
 		Model   string `json:"model"`
 		Choices []struct {
 			Message struct {
-				Content string `json:"content"`
+				Content          string `json:"content"`
+				ReasoningContent string `json:"reasoning_content"`
+				Reasoning        string `json:"reasoning"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
@@ -368,17 +470,238 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 	}
 	usedModel := parsed.Model
 	if usedModel == "" {
-		usedModel = model
+		usedModel = fallbackModel
 	}
+	msg := parsed.Choices[0].Message
+	extraThink := strings.TrimSpace(msg.ReasoningContent)
+	if extraThink == "" {
+		extraThink = strings.TrimSpace(msg.Reasoning)
+	}
+	inlineThink, cleanText := extractThinkTags(msg.Content)
+	thinking := joinThinking(extraThink, inlineThink)
 	return GenerateResponse{
-		Text:       parsed.Choices[0].Message.Content,
+		Text:       cleanText,
+		Thinking:   thinking,
 		Provider:   p.cfg.Name,
 		Model:      usedModel,
 		TokensIn:   parsed.Usage.PromptTokens,
 		TokensOut:  parsed.Usage.CompletionTokens,
 		LatencyMs:  time.Since(start).Milliseconds(),
-		RateLimits: parseRateLimitHeaders(resp.Header),
+		RateLimits: rl,
 	}, nil
+}
+
+func (p *OpenAICompat) readSSEResponse(resp *http.Response, fallbackModel string, start time.Time, onStream func(StreamChunk)) (GenerateResponse, error) {
+	defer func() {
+		if err := resp.Body.Close(); err != nil {
+			return
+		}
+	}()
+	rl := parseRateLimitHeaders(resp.Header)
+
+	var (
+		textBuf     strings.Builder
+		thinkingBuf strings.Builder
+		usedModel   = fallbackModel
+		tokensIn    int
+		tokensOut   int
+		bytesRead   int64
+	)
+
+	splitter := newThinkSplitter(func(kind, chunk string) {
+		if chunk == "" {
+			return
+		}
+		if kind == "thinking" {
+			thinkingBuf.WriteString(chunk)
+		} else {
+			textBuf.WriteString(chunk)
+		}
+		if onStream != nil {
+			onStream(StreamChunk{Kind: kind, Text: chunk})
+		}
+	})
+
+	sc := bufio.NewScanner(resp.Body)
+	sc.Buffer(make([]byte, 0, 64*1024), maxStreamScannerBytes)
+	for sc.Scan() {
+		line := sc.Text()
+		bytesRead += int64(len(line)) + 1
+		if bytesRead > maxResponseBytes {
+			break
+		}
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+			continue
+		}
+		if !strings.HasPrefix(trimmed, "data:") {
+			continue
+		}
+		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
+		if payload == "[DONE]" {
+			break
+		}
+		var chunk struct {
+			Model   string `json:"model"`
+			Choices []struct {
+				Delta struct {
+					Content          string `json:"content"`
+					ReasoningContent string `json:"reasoning_content"`
+					Reasoning        string `json:"reasoning"`
+				} `json:"delta"`
+			} `json:"choices"`
+			Usage *struct {
+				PromptTokens     int `json:"prompt_tokens"`
+				CompletionTokens int `json:"completion_tokens"`
+			} `json:"usage"`
+		}
+		if json.Unmarshal([]byte(payload), &chunk) != nil {
+			continue
+		}
+		if chunk.Model != "" {
+			usedModel = chunk.Model
+		}
+		if chunk.Usage != nil {
+			if chunk.Usage.PromptTokens > 0 {
+				tokensIn = chunk.Usage.PromptTokens
+			}
+			if chunk.Usage.CompletionTokens > 0 {
+				tokensOut = chunk.Usage.CompletionTokens
+			}
+		}
+		for _, ch := range chunk.Choices {
+			reason := ch.Delta.ReasoningContent
+			if reason == "" {
+				reason = ch.Delta.Reasoning
+			}
+			if reason != "" {
+				thinkingBuf.WriteString(reason)
+				if onStream != nil {
+					onStream(StreamChunk{Kind: "thinking", Text: reason})
+				}
+			}
+			if ch.Delta.Content != "" {
+				splitter.Write(ch.Delta.Content)
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "stream read failed", err)
+	}
+	splitter.Flush()
+
+	return GenerateResponse{
+		Text:       textBuf.String(),
+		Thinking:   strings.TrimSpace(thinkingBuf.String()),
+		Provider:   p.cfg.Name,
+		Model:      usedModel,
+		TokensIn:   tokensIn,
+		TokensOut:  tokensOut,
+		LatencyMs:  time.Since(start).Milliseconds(),
+		RateLimits: rl,
+	}, nil
+}
+
+func joinThinking(a, b string) string {
+	a = strings.TrimSpace(a)
+	b = strings.TrimSpace(b)
+	switch {
+	case a == "":
+		return b
+	case b == "":
+		return a
+	default:
+		return a + "\n" + b
+	}
+}
+
+func extractThinkTags(raw string) (thinking, clean string) {
+	if !strings.Contains(raw, "<think>") {
+		return "", raw
+	}
+	var thinkBuf, cleanBuf strings.Builder
+	s := newThinkSplitter(func(kind, chunk string) {
+		if kind == "thinking" {
+			thinkBuf.WriteString(chunk)
+		} else {
+			cleanBuf.WriteString(chunk)
+		}
+	})
+	s.Write(raw)
+	s.Flush()
+	return strings.TrimSpace(thinkBuf.String()), strings.TrimSpace(cleanBuf.String())
+}
+
+// thinkSplitter incrementally splits inline <think>...</think> blocks from
+// streamed delta.content without leaking partial tag prefixes into output.
+type thinkSplitter struct {
+	emit    func(kind, chunk string)
+	inThink bool
+	pending string
+}
+
+func newThinkSplitter(emit func(kind, chunk string)) *thinkSplitter {
+	return &thinkSplitter{emit: emit}
+}
+
+func (s *thinkSplitter) Write(chunk string) {
+	s.pending += chunk
+	for len(s.pending) > 0 {
+		if s.inThink {
+			const closeTag = "</think>"
+			if idx := strings.Index(s.pending, closeTag); idx >= 0 {
+				if idx > 0 {
+					s.emit("thinking", s.pending[:idx])
+				}
+				s.pending = s.pending[idx+len(closeTag):]
+				s.inThink = false
+				continue
+			}
+			keep := partialSuffixLen(s.pending, closeTag)
+			if len(s.pending) > keep {
+				s.emit("thinking", s.pending[:len(s.pending)-keep])
+				s.pending = s.pending[len(s.pending)-keep:]
+			}
+			return
+		}
+		const openTag = "<think>"
+		if idx := strings.Index(s.pending, openTag); idx >= 0 {
+			if idx > 0 {
+				s.emit("delta", s.pending[:idx])
+			}
+			s.pending = s.pending[idx+len(openTag):]
+			s.inThink = true
+			continue
+		}
+		keep := partialSuffixLen(s.pending, openTag)
+		if len(s.pending) > keep {
+			s.emit("delta", s.pending[:len(s.pending)-keep])
+			s.pending = s.pending[len(s.pending)-keep:]
+		}
+		return
+	}
+}
+
+func (s *thinkSplitter) Flush() {
+	if s.pending == "" {
+		return
+	}
+	if s.inThink {
+		s.emit("thinking", s.pending)
+	} else {
+		s.emit("delta", s.pending)
+	}
+	s.pending = ""
+}
+
+func partialSuffixLen(s, tag string) int {
+	maxCheck := min(len(s), len(tag)-1)
+	for n := maxCheck; n > 0; n-- {
+		if strings.HasSuffix(s, tag[:n]) {
+			return n
+		}
+	}
+	return 0
 }
 
 func (p *OpenAICompat) HealthCheck(ctx context.Context) HealthStatus {

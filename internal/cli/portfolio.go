@@ -130,7 +130,7 @@ func newProjectsMineCmd(r *Runner) *cobra.Command {
 		Use:   "mine",
 		Short: "Mine proud projects from linked GitHub/GitLab repos and KB projects",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 			defer cancel()
 			sum, err := r.serviceForFlags().MinePortfolio(ctx, r.Flags.UserSlug, true, false)
 			if err != nil {
@@ -139,7 +139,15 @@ func newProjectsMineCmd(r *Runner) *cobra.Command {
 			if r.Flags.JSON {
 				return writeJSON(r.Out, sum)
 			}
-			return renderStatusLine(r.Out, "Mined", fmt.Sprintf("%d projects (repos checked=%d, 304=%d, warnings=%d)", sum.ProjectsAdded, sum.ReposChecked, sum.ReposNotModified, len(sum.Warnings)), styleOK)
+			if err := renderStatusLine(r.Out, "Mined", fmt.Sprintf("%d projects (repos checked=%d, 304=%d, warnings=%d)", sum.ProjectsAdded, sum.ReposChecked, sum.ReposNotModified, len(sum.Warnings)), styleOK); err != nil {
+				return err
+			}
+			for _, w := range sum.Warnings {
+				if err := renderStatusLine(r.Out, "Warning", w, styleWarn); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 }
@@ -325,7 +333,7 @@ func newProblemsMineCmd(r *Runner) *cobra.Command {
 		Use:   "mine",
 		Short: "Mine complex solved problems from commit history of linked repos",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
+			ctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 			defer cancel()
 			sum, err := r.serviceForFlags().MinePortfolio(ctx, r.Flags.UserSlug, false, true)
 			if err != nil {
@@ -334,7 +342,15 @@ func newProblemsMineCmd(r *Runner) *cobra.Command {
 			if r.Flags.JSON {
 				return writeJSON(r.Out, sum)
 			}
-			return renderStatusLine(r.Out, "Mined", fmt.Sprintf("%d problems (commits scanned=%d, skipped=%d, unchanged repos=%d, warnings=%d)", sum.ProblemsAdded, sum.CommitsScanned, sum.CommitsSkipped, sum.CommitsUnchanged, len(sum.Warnings)), styleOK)
+			if err := renderStatusLine(r.Out, "Mined", fmt.Sprintf("%d problems (commits scanned=%d, skipped=%d, unchanged repos=%d, warnings=%d)", sum.ProblemsAdded, sum.CommitsScanned, sum.CommitsSkipped, sum.CommitsUnchanged, len(sum.Warnings)), styleOK); err != nil {
+				return err
+			}
+			for _, w := range sum.Warnings {
+				if err := renderStatusLine(r.Out, "Warning", w, styleWarn); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	}
 }

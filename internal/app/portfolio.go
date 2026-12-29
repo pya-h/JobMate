@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/router"
+	"github.com/pya-h/JobMate/internal/applog"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -180,23 +181,31 @@ func (s *Service) AddFact(ctx context.Context, userSlug, text string, confirmed 
 // solved problems, persisting grounded [AUTO-MINED — REVIEW] entries to both
 // Markdown and Postgres incrementally.
 func (s *Service) MinePortfolio(ctx context.Context, userSlug string, mineProjects, mineProblems bool) (MineSummary, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "mining", "Portfolio & Problem Mining")
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return MineSummary{}, err
 	}
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
+		logRun.Warn("mining", "postgres sync skipped", map[string]any{"error": dbErr.Error()})
 		s.emitWarning("miner", ws.UserSlug, fmt.Sprintf("postgres sync skipped: %v", dbErr))
-		return s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+		sum, mErr := s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+		logRun.Finish(mErr, fmt.Sprintf("projects=%d problems=%d warnings=%d", sum.ProjectsAdded, sum.ProblemsAdded, len(sum.Warnings)))
+		return sum, mErr
 	}
 	if st == nil {
-		return s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+		sum, mErr := s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+		logRun.Finish(mErr, fmt.Sprintf("projects=%d problems=%d warnings=%d", sum.ProjectsAdded, sum.ProblemsAdded, len(sum.Warnings)))
+		return sum, mErr
 	}
 	if owned {
 		defer st.Close()
 	}
 	user, uErr := st.EnsureUser(ctx, ws.UserSlug)
 	if uErr != nil {
+		logRun.Finish(uErr, "")
 		return MineSummary{}, fmt.Errorf("ensure user for mining: %w", uErr)
 	}
 	var sum MineSummary
@@ -205,6 +214,7 @@ func (s *Service) MinePortfolio(ctx context.Context, userSlug string, mineProjec
 		sum, mErr = s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, st, user.ID)
 		return mErr
 	})
+	logRun.Finish(err, fmt.Sprintf("projects=%d problems=%d warnings=%d", sum.ProjectsAdded, sum.ProblemsAdded, len(sum.Warnings)))
 	return sum, err
 }
 
@@ -247,6 +257,17 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 		GitLabToken:   glToken,
 		TargetTracks:  cfg.Filters.PrimaryTitles,
 		Analyzer:      analyzer,
+		OnProgress: func(stage, msg string, current, total int) {
+			applog.FromContext(ctx).Info("mining_"+stage, msg, map[string]any{"current": current, "total": total})
+			s.emitEvent(Event{
+				Kind:      EventProgress,
+				Stage:     "mining",
+				Message:   msg,
+				UserSlug:  ws.UserSlug,
+				Timestamp: time.Now().UTC(),
+				Data:      map[string]any{"phase": stage, "current": current, "total": total},
+			})
+		},
 	})
 
 	mRes, err := m.Mine(ctx, compiledRes.Compiled, &mst, mineProjects, mineProblems)
@@ -289,11 +310,13 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 		}
 	}
 
+	recompiledWithDB := false
 	if sum.ProjectsAdded > 0 || sum.ProblemsAdded > 0 {
 		// Recompile without re-triggering recursive auto-mining.
 		if _, err := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); err != nil {
 			return sum, err
 		}
+		recompiledWithDB = st != nil
 	}
 
 	owned := false
@@ -318,14 +341,20 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 				userID = user.ID
 			}
 			for _, sp := range savedProjects {
+				// Avoid redundant DB write after collectKBWithStore unless we have a fresh ETag to persist.
+				if recompiledWithDB && etags[sp.ID] == "" {
+					continue
+				}
 				// Persist saved (not raw mp.Project) so user-confirmed edits stay intact.
 				if err := ps.UpsertProudProject(ctx, userID, sp, etags[sp.ID]); err != nil {
 					return sum, fmt.Errorf("upsert mined project: %w", err)
 				}
 			}
-			for _, sp := range savedProblems {
-				if err := ps.UpsertSolvedProblem(ctx, userID, sp); err != nil {
-					return sum, fmt.Errorf("upsert mined problem: %w", err)
+			if !recompiledWithDB {
+				for _, sp := range savedProblems {
+					if err := ps.UpsertSolvedProblem(ctx, userID, sp); err != nil {
+						return sum, fmt.Errorf("upsert mined problem: %w", err)
+					}
 				}
 			}
 		}
@@ -337,6 +366,7 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 	}
 
 	for _, w := range sum.Warnings {
+		applog.FromContext(ctx).Warn("mining", w, nil)
 		s.emitWarning("miner", ws.UserSlug, w)
 	}
 	return sum, nil
@@ -778,7 +808,7 @@ func (s *Service) getenvNonEmpty(key string) (string, bool) {
 }
 
 func (s *Service) emitWarning(stage, userSlug, msg string) {
-	s.events.Emit(Event{
+	s.emitEvent(Event{
 		Kind:      EventWarning,
 		Stage:     stage,
 		Message:   msg,

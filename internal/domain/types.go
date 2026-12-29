@@ -16,6 +16,7 @@ type LanguageSkill struct {
 
 type IdentityLinks struct {
 	GitHub    string   `json:"github,omitempty"`
+	GitHubs   []string `json:"githubs,omitempty"`
 	LinkedIn  string   `json:"linkedin,omitempty"`
 	Portfolio string   `json:"portfolio,omitempty"`
 	Website   string   `json:"website,omitempty"`

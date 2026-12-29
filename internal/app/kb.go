@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/applog"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -42,7 +43,7 @@ type CollectSummary struct {
 }
 
 func (s *Service) resolveUserAndConfig(userSlug string) (workspace.Paths, config.Config, error) {
-	ws, err := workspace.Resolve(s.workspacesRoot, userSlug)
+	ws, err := workspace.Resolve(s.getWorkspacesRoot(), userSlug)
 	if err != nil {
 		return workspace.Paths{}, config.Config{}, fmt.Errorf("resolve workspace: %w", err)
 	}
@@ -126,23 +127,31 @@ func (s *Service) withWorkspaceLock(ctx context.Context, st ports.Store, userID 
 }
 
 func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummary, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "collect", "Knowledge Base Collection")
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return CollectSummary{}, err
 	}
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
+		logRun.Warn("collect", "postgres unavailable, skipping DB sync", map[string]any{"error": dbErr.Error()})
 		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("skipping postgres KB sync: %v", dbErr))
-		return s.collectKBWithStore(ctx, userSlug, true, true, nil, 0, true)
+		out, cErr := s.collectKBWithStore(ctx, userSlug, true, true, nil, 0, true)
+		logRun.Finish(cErr, fmt.Sprintf("%d files, %dms", out.FilesScanned, out.DurationMs))
+		return out, cErr
 	}
 	if st == nil {
-		return s.collectKBWithStore(ctx, userSlug, true, true, nil, 0, true)
+		out, cErr := s.collectKBWithStore(ctx, userSlug, true, true, nil, 0, true)
+		logRun.Finish(cErr, fmt.Sprintf("%d files, %dms", out.FilesScanned, out.DurationMs))
+		return out, cErr
 	}
 	if owned {
 		defer st.Close()
 	}
 	user, err := st.EnsureUser(ctx, ws.UserSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return CollectSummary{}, fmt.Errorf("ensure user for collect: %w", err)
 	}
 	var out CollectSummary
@@ -151,6 +160,7 @@ func (s *Service) CollectKB(ctx context.Context, userSlug string) (CollectSummar
 		out, cErr = s.collectKBWithStore(ctx, userSlug, true, true, st, user.ID, true)
 		return cErr
 	})
+	logRun.Finish(err, fmt.Sprintf("%d files (%d changed), %dms", out.FilesScanned, out.FilesRehashed, out.DurationMs))
 	return out, err
 }
 
@@ -159,6 +169,8 @@ func (s *Service) collectKBInternal(ctx context.Context, userSlug string, allowA
 }
 
 func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allowAutoMine, runAIFinalize bool, st ports.Store, userID int64, dbChecked bool) (CollectSummary, error) {
+	totalStart := time.Now()
+	logRun := applog.FromContext(ctx)
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return CollectSummary{}, err
@@ -167,20 +179,34 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 		return CollectSummary{}, fmt.Errorf("ensure dirs: %w", err)
 	}
 
+	logRun.Info("compile", "compiling knowledge base documents", map[string]any{"kb_dir": ws.KBDir})
 	res, err := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser)
 	if err != nil {
+		logRun.Error("compile", "kb compile failed", err, nil)
 		return CollectSummary{}, fmt.Errorf("compile kb: %w", err)
 	}
+	logRun.Info("compile", "compiled KB", map[string]any{
+		"files_scanned":   res.FilesScanned,
+		"files_rehashed":  res.FilesRehashed,
+		"chunks_total":    res.ChunksTotal,
+		"chunks_reparsed": res.ChunksReparsed,
+		"warm_load":       res.WarmLoad,
+		"full_name":       res.Compiled.Identity.FullName,
+		"email_present":   res.Compiled.Identity.Email != "",
+		"github_count":    len(res.Compiled.Identity.Links.GitHubs),
+	})
 
 	// AI final-analysis phase runs only on explicit collection/upload passes,
 	// never during incremental post-mutation syncs like add-fact or project edits.
 	if runAIFinalize {
 		applied, aErr := s.finalizeKBWithAI(ctx, ws, cfg, st, userID, res)
 		if aErr != nil {
+			logRun.Warn("ai_finalize", "ai kb finalize incomplete", map[string]any{"error": aErr.Error()})
 			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("ai kb finalize incomplete: %v", aErr))
 		}
 		if applied {
 			if res2, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr != nil {
+				logRun.Warn("compile", "recompile after ai finalize failed", map[string]any{"error": cErr.Error()})
 				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("recompile after ai kb finalize: %v", cErr))
 			} else {
 				res = res2
@@ -192,8 +218,10 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 	// information (name, email, links, ...) is reflected in the KB file itself.
 	// A write triggers one more compile so downstream steps see the final state.
 	if changed, pErr := kb.SyncProfileIdentity(ws.KBDir, res.Compiled.Identity); pErr != nil {
+		logRun.Warn("profile_sync", "profile identity sync failed", map[string]any{"error": pErr.Error()})
 		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("profile identity sync: %v", pErr))
 	} else if changed {
+		logRun.Info("profile_sync", "updated profile.md with collected identity fields", nil)
 		if res2, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr != nil {
 			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("recompile after profile sync: %v", cErr))
 		} else {
@@ -209,7 +237,7 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 		ChunksTotal:    res.ChunksTotal,
 		ChunksReused:   res.ChunksReused,
 		ChunksReparsed: res.ChunksReparsed,
-		DurationMs:     res.DurationMs,
+		DurationMs:     time.Since(totalStart).Milliseconds(),
 		CompiledKBPath: res.CompiledKBPath,
 	}
 
@@ -303,14 +331,19 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 
 	if allowAutoMine && !res.WarmLoad && miner.HasLinks(res.Compiled.Identity.Links) {
 		mst, mErr := miner.LoadState(ws.StateDir)
-		if mErr == nil && mst.LinksHash != miner.LinksHash(res.Compiled.Identity.Links) {
+		if mErr != nil {
+			logRun.Warn("auto_mine", "load miner state failed; skipping auto-mine", map[string]any{"error": mErr.Error()})
+		} else if mst.LinksHash != miner.LinksHash(res.Compiled.Identity.Links) {
+			logRun.Info("auto_mine", "identity links changed; starting portfolio mining", nil)
 			if _, mineErr := s.minePortfolioInternal(ctx, ws.UserSlug, true, true, st, userID); mineErr != nil {
+				logRun.Warn("auto_mine", "auto-mine skipped", map[string]any{"error": mineErr.Error()})
 				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("auto-mine skipped: %v", mineErr))
 			}
 		}
 	}
 
-	s.events.Emit(Event{
+	summary.DurationMs = time.Since(totalStart).Milliseconds()
+	s.emitEvent(Event{
 		Kind:      EventProgress,
 		Stage:     "collect",
 		Message:   fmt.Sprintf("compiled %d files (%d reused, %d reparsed, warm=%v) in %dms", summary.FilesScanned, summary.ChunksReused, summary.ChunksReparsed, summary.WarmLoad, summary.DurationMs),

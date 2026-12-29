@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/pya-h/JobMate/internal/applog"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/pdfextract"
@@ -111,14 +112,29 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 	preferences := make([]string, 0)
 	voiceSamples := make([]string, 0)
 
-	for _, ch := range chunks {
+	// Process profile.md chunks last so explicit user edits in profile.md win
+	// over incidental mentions in other KB docs while still allowing other files
+	// to fill empty fields or untouched starter placeholders.
+	orderedChunks := make([]ports.KBChunk, len(chunks))
+	copy(orderedChunks, chunks)
+	sort.SliceStable(orderedChunks, func(i, j int) bool {
+		pi := strings.EqualFold(orderedChunks[i].RelPath, ProfileFile)
+		pj := strings.EqualFold(orderedChunks[j].RelPath, ProfileFile)
+		if pi != pj {
+			return !pi && pj
+		}
+		return false
+	})
+
+	for _, ch := range orderedChunks {
 		prov := domain.Provenance{File: ch.RelPath, LineStart: ch.LineStart, LineEnd: ch.LineEnd}
 		body := string(ch.Body)
-		heading := strings.ToLower(strings.TrimSpace(ch.Heading))
+		heading := canonicalHeading(ch.Heading)
 
 		switch heading {
 		case "identity":
 			parseIdentity(&compiled.Identity, body)
+			extractInlineIdentityHints(&compiled.Identity, body)
 		case "links":
 			parseLinks(&compiled.Identity.Links, body)
 		case "skills":
@@ -257,6 +273,7 @@ func walkKBFiles(ctx context.Context, kbDir string) ([]ports.RawKBFile, map[stri
 			if pErr != nil || strings.TrimSpace(ext.Text) == "" {
 				// Record the hash so unreadable or scanned PDFs do not trigger repeated parsing on warm runs.
 				hashes[relSlash] = rawHash
+				applog.FromContext(ctx).Warn("kb_compile", "skipped unreadable or scanned PDF", map[string]any{"file": relSlash})
 				return nil //nolint:nilerr // unreadable/scanned PDFs are skipped gracefully after hashing
 			}
 			content = []byte(ext.Text)
@@ -347,13 +364,20 @@ func mapsEqual(a, b map[string]string) bool {
 func parseKVLines(body string) map[string]string {
 	out := make(map[string]string)
 	for _, line := range strings.Split(body, "\n") {
-		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "- "))
-		k, v, ok := strings.Cut(line, ":")
+		t := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(t, "- "):
+			t = strings.TrimSpace(t[2:])
+		case strings.HasPrefix(t, "* "):
+			t = strings.TrimSpace(t[2:])
+		}
+		k, v, ok := strings.Cut(t, ":")
 		if !ok {
 			continue
 		}
-		key := strings.ToLower(strings.TrimSpace(strings.Trim(k, "*_")))
-		val := strings.TrimSpace(v)
+		key := strings.ToLower(strings.TrimSpace(strings.Trim(k, "*_`")))
+		// Handle "- **Full Name:** Jane" where the closing "**" lands after ":".
+		val := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(v), "*_"))
 		if key != "" && val != "" {
 			out[key] = val
 		}
@@ -376,11 +400,41 @@ func parseBulletLines(body string) []string {
 }
 
 var (
-	htmlCommentRe = regexp.MustCompile(`(?s)<!--.*?-->`)
-	skillYearsRe  = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(?:y|yr|yrs|year|years)$`)
-	mdLinkRe      = regexp.MustCompile(`^\[([^\]]+)\]\((https?://[^)\s]+)\)$`)
-	contractionRe = regexp.MustCompile(`(?i)\b(?:n't|'re|'ve|'ll|'d|'m|it's|that's|there's|here's|what's|who's|let's)\b`)
+	htmlCommentRe     = regexp.MustCompile(`(?s)<!--.*?-->`)
+	skillYearsRe      = regexp.MustCompile(`(?i)^(\d+(?:\.\d+)?)\s*(?:y|yr|yrs|year|years)$`)
+	mdLinkRe          = regexp.MustCompile(`\[([^\]]+)\]\((https?://[^)\s]+)\)`)
+	headingNumberRe   = regexp.MustCompile(`^\d+(?:\.\d+)*[.)]?\s+`)
+	rawHTTPURLRe      = regexp.MustCompile(`https?://[^\s"'<>)\],;]+`)
+	bareProfileHostRe = regexp.MustCompile(`(?i)\b((?:www\.)?(?:github|linkedin)\.com/[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*)`)
+	inlineEmailRe     = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	inlinePhoneRe     = regexp.MustCompile(`(?:\+\d{1,3}[\s\-]?)?(?:\(?\d{2,4}\)?[\s\-])\d{3,4}[\s\-]\d{3,4}`)
+	contractionRe     = regexp.MustCompile(`(?i)\b(?:n't|'re|'ve|'ll|'d|'m|it's|that's|there's|here's|what's|who's|let's)\b`)
 )
+
+func canonicalHeading(raw string) string {
+	h := strings.ToLower(strings.TrimSpace(raw))
+	h = headingNumberRe.ReplaceAllString(h, "")
+	h = strings.TrimSpace(h)
+	switch h {
+	case "identity", "candidate profile", "personal info", "personal information",
+		"contact", "contact information", "about", "about me", "profile",
+		"identity and logistics", "identity & logistics", "basics":
+		return "identity"
+	case "links", "profiles", "online profiles", "social links", "urls",
+		"links & profiles", "links and profiles":
+		return "links"
+	case "skills", "technical skills", "core skills", "tech stack", "technologies", "competencies":
+		return "skills"
+	case "experience", "work experience", "professional experience", "employment", "career history":
+		return "experience"
+	case "projects", "selected projects", "key projects", "personal projects":
+		return "projects"
+	case "education", "academic background", "degrees":
+		return "education"
+	default:
+		return h
+	}
+}
 
 func discoverBaseTemplates(kbDir string) []domain.BaseTemplate {
 	tplDir := filepath.Join(kbDir, "templates")
@@ -525,50 +579,138 @@ func splitCSVField(v string) []string {
 
 func parseIdentity(id *domain.Identity, body string) {
 	kv := parseKVLines(body)
-	setIfPresent := func(dst *string, keys ...string) {
+	setIfPresent := func(dst *string, canonicalKey string, keys ...string) {
 		for _, k := range keys {
-			if v, ok := kv[k]; ok {
-				*dst = v
+			v, ok := kv[k]
+			if !ok {
+				continue
+			}
+			v = strings.TrimSpace(v)
+			if v == "" {
+				continue
+			}
+			// Never overwrite a real value with an untouched starter placeholder.
+			if *dst != "" && !IsStarterIdentityValue(canonicalKey, *dst) && IsStarterIdentityValue(canonicalKey, v) {
 				return
 			}
+			if *dst == "" || IsStarterIdentityValue(canonicalKey, *dst) || !IsStarterIdentityValue(canonicalKey, v) {
+				*dst = v
+			}
+			return
 		}
 	}
-	setIfPresent(&id.FullName, "full name", "name")
-	setIfPresent(&id.DisplayName, "display name")
-	setIfPresent(&id.Email, "email")
-	setIfPresent(&id.Phone, "phone")
-	setIfPresent(&id.ResidenceCountry, "residence country", "country", "location")
-	setIfPresent(&id.Timezone, "timezone")
-	setIfPresent(&id.RelocationWillingness, "relocation", "relocation willingness")
-	setIfPresent(&id.NoticePeriod, "notice period", "notice")
-	if v, ok := kv["citizenship"]; ok {
-		id.CitizenshipCountries = splitListField(v)
+	setIfPresent(&id.FullName, "full name", "full name", "name")
+	setIfPresent(&id.DisplayName, "display name", "display name")
+	setIfPresent(&id.Email, "email", "email", "e-mail")
+	setIfPresent(&id.Phone, "phone", "phone", "mobile", "tel", "telephone")
+	setIfPresent(&id.ResidenceCountry, "residence country", "residence country", "country", "location", "residence", "current location", "based in", "city")
+	setIfPresent(&id.Timezone, "timezone", "timezone", "time zone")
+	setIfPresent(&id.RelocationWillingness, "relocation", "relocation", "relocation willingness")
+	setIfPresent(&id.NoticePeriod, "notice period", "notice period", "notice", "availability", "start date")
+	for _, k := range []string{"citizenship", "nationality"} {
+		if v, ok := kv[k]; ok {
+			id.CitizenshipCountries = appendUniqueFold(id.CitizenshipCountries, splitListField(v))
+		}
 	}
-	if v, ok := kv["work authorization"]; ok {
-		id.WorkAuthorizationFacts = splitListField(v)
+	for _, k := range []string{"work authorization", "work auth", "visa", "work permit"} {
+		if v, ok := kv[k]; ok {
+			id.WorkAuthorizationFacts = appendUniqueFold(id.WorkAuthorizationFacts, splitListField(v))
+		}
 	}
 	if v, ok := kv["languages"]; ok {
 		for _, part := range splitCSVField(v) {
 			name, level, hasLevel := strings.Cut(part, "(")
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
 			level = strings.TrimSuffix(strings.TrimSpace(level), ")")
-			if !hasLevel {
+			if !hasLevel || level == "" {
 				level = "unspecified"
 			}
-			id.Languages = append(id.Languages, domain.LanguageSkill{
-				Name:  strings.TrimSpace(name),
-				Level: level,
-			})
+			found := false
+			for i := range id.Languages {
+				if strings.EqualFold(id.Languages[i].Name, name) {
+					if level != "unspecified" && (id.Languages[i].Level == "" || strings.EqualFold(id.Languages[i].Level, "unspecified")) {
+						id.Languages[i].Level = level
+					}
+					found = true
+					break
+				}
+			}
+			if !found {
+				id.Languages = append(id.Languages, domain.LanguageSkill{Name: name, Level: level})
+			}
 		}
 	}
+}
+
+func extractInlineIdentityHints(id *domain.Identity, body string) {
+	if id.Email == "" || IsStarterIdentityValue("email", id.Email) {
+		if m := inlineEmailRe.FindString(body); m != "" && !strings.EqualFold(m, "you@example.com") {
+			id.Email = m
+		}
+	}
+	if id.Phone == "" {
+		if m := inlinePhoneRe.FindString(body); m != "" {
+			id.Phone = strings.TrimSpace(m)
+		}
+	}
+	if strings.Contains(strings.ToLower(body), "github.com/") || strings.Contains(strings.ToLower(body), "linkedin.com/") {
+		parseLinks(&id.Links, body)
+	}
+}
+
+func appendUniqueFold(dst, add []string) []string {
+	for _, item := range add {
+		v := strings.TrimSpace(item)
+		if v == "" {
+			continue
+		}
+		dup := false
+		for _, ex := range dst {
+			if strings.EqualFold(ex, v) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			dst = append(dst, v)
+		}
+	}
+	return dst
+}
+
+func addGitHubLink(links *domain.IdentityLinks, raw string) {
+	u := strings.TrimRight(strings.TrimSpace(raw), ".,;)")
+	if u == "" {
+		return
+	}
+	if !strings.Contains(u, "://") {
+		u = "https://" + u
+	}
+	lower := strings.ToLower(u)
+	if !strings.Contains(lower, "github.com/") {
+		return
+	}
+	if links.GitHub == "" {
+		links.GitHub = u
+	}
+	for _, ex := range links.GitHubs {
+		if strings.EqualFold(strings.TrimRight(ex, "/"), strings.TrimRight(u, "/")) {
+			return
+		}
+	}
+	links.GitHubs = append(links.GitHubs, u)
 }
 
 func parseLinks(links *domain.IdentityLinks, body string) {
 	seenCustom := make(map[string]bool, len(links.Custom))
 	for _, existing := range links.Custom {
-		seenCustom[strings.ToLower(strings.TrimSpace(existing))] = true
+		seenCustom[strings.ToLower(strings.TrimRight(strings.TrimSpace(existing), "/"))] = true
 	}
 	appendCustom := func(val string) {
-		v := strings.TrimSpace(val)
+		v := strings.TrimRight(strings.TrimSpace(val), ".,;)")
 		if v == "" {
 			return
 		}
@@ -579,58 +721,83 @@ func parseLinks(links *domain.IdentityLinks, body string) {
 		seenCustom[key] = true
 		links.Custom = append(links.Custom, v)
 	}
+	assignURL := func(label, urlVal string) {
+		urlVal = strings.TrimRight(strings.TrimSpace(urlVal), ".,;)")
+		if urlVal == "" {
+			return
+		}
+		if !strings.Contains(urlVal, "://") && (strings.Contains(strings.ToLower(urlVal), "github.com/") || strings.Contains(strings.ToLower(urlVal), "linkedin.com/")) {
+			urlVal = "https://" + urlVal
+		}
+		lowerLabel := strings.ToLower(strings.TrimSpace(label))
+		lowerURL := strings.ToLower(urlVal)
+		switch {
+		case strings.Contains(lowerLabel, "github") || strings.Contains(lowerURL, "github.com/"):
+			addGitHubLink(links, urlVal)
+		case strings.Contains(lowerLabel, "linkedin") || strings.Contains(lowerURL, "linkedin.com/"):
+			if links.LinkedIn == "" || strings.EqualFold(lowerLabel, "linkedin") {
+				links.LinkedIn = urlVal
+			} else {
+				appendCustom(urlVal)
+			}
+		case lowerLabel == "portfolio":
+			links.Portfolio = urlVal
+		case lowerLabel == "website":
+			links.Website = urlVal
+		case lowerLabel == "x" || lowerLabel == "twitter":
+			links.X = urlVal
+		default:
+			appendCustom(urlVal)
+		}
+	}
+
 	for _, rawLine := range strings.Split(body, "\n") {
 		line := strings.TrimSpace(rawLine)
 		line = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(line, "- "), "* "))
 		if line == "" {
 			continue
 		}
-		if m := mdLinkRe.FindStringSubmatch(line); len(m) == 3 {
-			label := strings.ToLower(strings.TrimSpace(m[1]))
-			urlVal := strings.TrimSpace(m[2])
-			switch label {
-			case "github":
-				links.GitHub = urlVal
-			case "linkedin":
-				links.LinkedIn = urlVal
-			case "portfolio":
-				links.Portfolio = urlVal
-			case "website":
-				links.Website = urlVal
-			case "x", "twitter":
-				links.X = urlVal
-			default:
-				appendCustom(urlVal)
+		// Extract all inline markdown links on the line (handles multi-link lines and "GitHub: [user](url)").
+		mdMatches := mdLinkRe.FindAllStringSubmatch(line, -1)
+		if len(mdMatches) > 0 {
+			for _, m := range mdMatches {
+				assignURL(m[1], m[2])
 			}
 			continue
 		}
-		lowerLine := strings.ToLower(line)
-		if strings.HasPrefix(lowerLine, "http://") || strings.HasPrefix(lowerLine, "https://") {
-			appendCustom(line)
+		k, v, hasKV := strings.Cut(line, ":")
+		if hasKV && !strings.HasPrefix(v, "//") {
+			key := strings.ToLower(strings.TrimSpace(strings.Trim(k, "*_`")))
+			val := strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(v), "*_"))
+			if key != "" && val != "" {
+				// Support comma/semicolon-separated multiple URLs on a single GitHub: line.
+				if strings.Contains(key, "github") {
+					tokens := strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == ';' || r == ' ' || r == '\t' })
+					matchedAny := false
+					for _, tok := range tokens {
+						if strings.Contains(strings.ToLower(tok), "github.com/") || strings.HasPrefix(strings.ToLower(tok), "http") {
+							addGitHubLink(links, tok)
+							matchedAny = true
+						}
+					}
+					if matchedAny {
+						continue
+					}
+				}
+				assignURL(key, val)
+				continue
+			}
+		}
+		// Bare HTTP(S) URLs and scheme-less github.com / linkedin.com URLs.
+		httpMatches := rawHTTPURLRe.FindAllString(line, -1)
+		if len(httpMatches) > 0 {
+			for _, u := range httpMatches {
+				assignURL("", u)
+			}
 			continue
 		}
-		k, v, ok := strings.Cut(line, ":")
-		if !ok || strings.HasPrefix(v, "//") {
-			continue
-		}
-		key := strings.ToLower(strings.TrimSpace(strings.Trim(k, "*_")))
-		val := strings.TrimSpace(v)
-		if key == "" || val == "" {
-			continue
-		}
-		switch key {
-		case "github":
-			links.GitHub = val
-		case "linkedin":
-			links.LinkedIn = val
-		case "portfolio":
-			links.Portfolio = val
-		case "website":
-			links.Website = val
-		case "x", "twitter":
-			links.X = val
-		default:
-			appendCustom(val)
+		for _, u := range bareProfileHostRe.FindAllString(line, -1) {
+			assignURL("", u)
 		}
 	}
 }

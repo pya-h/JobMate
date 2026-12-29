@@ -3,6 +3,7 @@ package cli
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -128,6 +129,130 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 				return fmt.Errorf("providers bench: %d provider(s) failed or scored below 100%%", failed)
 			}
 			return nil
+		},
+	})
+
+	var modelProvider string
+	modelsCmd := &cobra.Command{
+		Use:   "models [provider]",
+		Short: "List live and configured models for active AI providers",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			filter := modelProvider
+			if len(args) == 1 {
+				filter = args[0]
+			}
+			cctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+			defer cancel()
+
+			views, err := r.serviceForFlags().ListProviderModels(cctx, r.Flags.UserSlug, filter)
+			if err != nil {
+				return fmt.Errorf("providers models: %w", err)
+			}
+			if r.Flags.JSON {
+				return writeJSON(r.Out, map[string]any{"providers": views})
+			}
+			for _, v := range views {
+				header := fmt.Sprintf("%s (%d models)", v.Provider, len(v.Models))
+				if v.Error != "" {
+					header += " — error: " + v.Error
+				}
+				if _, err := fmt.Fprintln(r.Out, styleTitle.Render(header)); err != nil {
+					return fmt.Errorf("write provider header: %w", err)
+				}
+				for _, m := range v.Models {
+					tag := "paid"
+					if m.IsFree {
+						tag = "free"
+					}
+					if _, err := fmt.Fprintf(r.Out, "  %s:%s [%s]\n", v.Provider, m.ID, tag); err != nil {
+						return fmt.Errorf("write model row: %w", err)
+					}
+				}
+			}
+			return nil
+		},
+	}
+	modelsCmd.Flags().StringVar(&modelProvider, "provider", "", "filter to a single provider name")
+	cmd.AddCommand(modelsCmd)
+
+	var keepCheapTrivial bool
+	selectCmd := &cobra.Command{
+		Use:     "select <auto|offline|provider:model|model>",
+		Aliases: []string{"use"},
+		Short:   "Select AI routing mode or pin a specific provider/model",
+		Args:    cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			spec := strings.TrimSpace(args[0])
+			mode := ""
+			pinned := ""
+			var forceCheap *bool
+			switch strings.ToLower(spec) {
+			case "auto":
+				mode = "auto"
+				if cmd.Flags().Changed("keep-cheap-trivial") {
+					forceCheap = &keepCheapTrivial
+				}
+			case "offline", "offline_local_only", "local":
+				mode = "offline_local_only"
+			default:
+				mode = "pinned"
+				pinned = spec
+				fc := keepCheapTrivial
+				forceCheap = &fc
+			}
+			cctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			view, err := r.serviceForFlags().SelectAIModel(cctx, r.Flags.UserSlug, mode, pinned, forceCheap)
+			if err != nil {
+				return fmt.Errorf("providers select: %w", err)
+			}
+			if r.Flags.JSON {
+				return writeJSON(r.Out, view)
+			}
+			label := view.AIMode
+			if view.PinnedModel != "" {
+				label += " -> " + view.PinnedModel
+			}
+			return renderStatusLine(r.Out, "AI Selection", label, styleOK)
+		},
+	}
+	selectCmd.Flags().BoolVar(&keepCheapTrivial, "keep-cheap-trivial", false, "keep routing trivial nano tasks to cheap free models when pinned")
+	cmd.AddCommand(selectCmd)
+
+	cmd.AddCommand(&cobra.Command{
+		Use:   "enable <provider>",
+		Short: "Enable a built-in AI provider in workspace config.toml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			infos, err := r.serviceForFlags().SetProviderEnabled(cctx, r.Flags.UserSlug, args[0], true)
+			if err != nil {
+				return fmt.Errorf("providers enable: %w", err)
+			}
+			if r.Flags.JSON {
+				return writeJSON(r.Out, map[string]any{"providers": infos})
+			}
+			return renderStatusLine(r.Out, args[0], "enabled", styleOK)
+		},
+	})
+
+	cmd.AddCommand(&cobra.Command{
+		Use:   "disable <provider>",
+		Short: "Disable a built-in AI provider in workspace config.toml",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			infos, err := r.serviceForFlags().SetProviderEnabled(cctx, r.Flags.UserSlug, args[0], false)
+			if err != nil {
+				return fmt.Errorf("providers disable: %w", err)
+			}
+			if r.Flags.JSON {
+				return writeJSON(r.Out, map[string]any{"providers": infos})
+			}
+			return renderStatusLine(r.Out, args[0], "disabled", styleDim)
 		},
 	})
 

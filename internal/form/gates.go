@@ -17,14 +17,23 @@ var ownWordsPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)own original work`),
 }
 
-var antiBotHTMLPatterns = []struct {
+var antiBotWidgetPatterns = []struct {
 	re     *regexp.Regexp
 	detail string
 }{
-	{regexp.MustCompile(`(?i)cf-turnstile|challenges\.cloudflare\.com`), "Cloudflare Turnstile detected"},
-	{regexp.MustCompile(`(?i)g-recaptcha|recaptcha/api\.js|recaptcha/enterprise\.js`), "reCAPTCHA (visible or invisible) detected"},
-	{regexp.MustCompile(`(?i)h-captcha|js\.hcaptcha\.com|hcaptcha\.com/1/api\.js`), "hCaptcha detected"},
+	{regexp.MustCompile(`(?i)class\s*=\s*["'][^"']*\bcf-turnstile\b`), "Cloudflare Turnstile widget detected"},
+	{regexp.MustCompile(`(?i)class\s*=\s*["'][^"']*\bg-recaptcha\b|data-sitekey\s*=|recaptcha/(?:api|enterprise)\.js\?[^"'<>]*render=`), "reCAPTCHA (visible or invisible) detected"},
+	{regexp.MustCompile(`(?i)class\s*=\s*["'][^"']*\bh-captcha\b`), "hCaptcha widget detected"},
 	{regexp.MustCompile(`(?i)arkoselabs|funcaptcha`), "Arkose/FunCaptcha detected"},
+}
+
+var antiBotScriptPatterns = []struct {
+	re     *regexp.Regexp
+	detail string
+}{
+	{regexp.MustCompile(`(?i)challenges\.cloudflare\.com`), "Cloudflare Turnstile script detected"},
+	{regexp.MustCompile(`(?i)recaptcha/api\.js|recaptcha/enterprise\.js`), "reCAPTCHA script detected"},
+	{regexp.MustCompile(`(?i)js\.hcaptcha\.com|hcaptcha\.com/1/api\.js`), "hCaptcha script detected"},
 }
 
 var antiBotTextPattern = regexp.MustCompile(`(?i)verify you are human|complete the captcha|i am not a robot|security check to continue`)
@@ -81,13 +90,26 @@ var aiDirectedInstructionPatterns = []*regexp.Regexp{
 
 func applyGateDetectors(res *CaptureResult, rawHTML, visibleText string, fields []domain.FormField) {
 	// 1. Visible and invisible anti-bot / CAPTCHA gates (human-only; never bypassed).
-	for _, pat := range antiBotHTMLPatterns {
+	// When real form inputs exist, require an actual rendered widget or visible challenge text
+	// so passive telemetry scripts (e.g. recaptcha/api.js on Greenhouse boards) do not false-positive.
+	for _, pat := range antiBotWidgetPatterns {
 		if pat.re.MatchString(rawHTML) {
 			res.HasAntiBotGate = true
 			res.AntiBotDetail = pat.detail
 			res.PrimaryBlocker = domain.BlockerAntiBot
 			res.PrimaryBlockerNotes = pat.detail
 			break
+		}
+	}
+	if !res.HasAntiBotGate && len(fields) == 0 {
+		for _, pat := range antiBotScriptPatterns {
+			if pat.re.MatchString(rawHTML) {
+				res.HasAntiBotGate = true
+				res.AntiBotDetail = pat.detail
+				res.PrimaryBlocker = domain.BlockerAntiBot
+				res.PrimaryBlockerNotes = pat.detail
+				break
+			}
 		}
 	}
 	if !res.HasAntiBotGate && antiBotTextPattern.MatchString(visibleText) {

@@ -399,13 +399,15 @@ func inferWorkMode(location, desc string) string {
 		return "hybrid"
 	}
 	d := strings.ToLower(desc)
-	if strings.Contains(d, "fully remote") || strings.Contains(d, "100% remote") || strings.Contains(d, "remote-first") {
+	hasNegatedRemote := strings.Contains(d, "not remote") || strings.Contains(d, "no remote") || strings.Contains(d, "not a remote") || strings.Contains(d, "in-office") || strings.Contains(d, "in office")
+	if !hasNegatedRemote && (strings.Contains(d, "fully remote") || strings.Contains(d, "100% remote") || strings.Contains(d, "remote-first")) {
 		return "remote"
 	}
-	if strings.Contains(d, "hybrid") {
+	if strings.Contains(d, "hybrid role") || strings.Contains(d, "hybrid work") || strings.Contains(d, "hybrid schedule") || strings.Contains(d, "hybrid position") {
 		return "hybrid"
 	}
-	if strings.Contains(d, "on-site") || strings.Contains(d, "onsite") {
+	hasNegatedOnsite := strings.Contains(d, "onsite retreat") || strings.Contains(d, "on-site retreat") || strings.Contains(d, "onsite offsite") || strings.Contains(d, "annual onsite") || strings.Contains(d, "quarterly onsite") || strings.Contains(d, "company onsite") || strings.Contains(d, "team onsite")
+	if !hasNegatedOnsite && (strings.Contains(d, "on-site") || strings.Contains(d, "onsite")) {
 		return "onsite"
 	}
 	return ""

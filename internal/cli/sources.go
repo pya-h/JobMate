@@ -203,6 +203,7 @@ func newDiscoverCmd(r *Runner) *cobra.Command {
 		maxSources int
 		noSnowball bool
 		noRefresh  bool
+		force      bool
 	)
 	cmd := &cobra.Command{
 		Use:   "discover",
@@ -217,6 +218,7 @@ func newDiscoverCmd(r *Runner) *cobra.Command {
 				MaxSources: maxSources,
 				NoSnowball: noSnowball,
 				NoRefresh:  noRefresh,
+				Force:      force,
 			})
 			if err != nil {
 				return fmt.Errorf("discover: %w", err)
@@ -239,6 +241,11 @@ func newDiscoverCmd(r *Runner) *cobra.Command {
 			if err := renderStatusLine(r.Out, "AI Calls", fmt.Sprintf("%d", res.AICalls), styleOK); err != nil {
 				return err
 			}
+			for _, e := range res.Errors {
+				if err := renderStatusLine(r.Out, "Error", e, styleWarn); err != nil {
+					return err
+				}
+			}
 			return nil
 		},
 	}
@@ -247,5 +254,6 @@ func newDiscoverCmd(r *Runner) *cobra.Command {
 	cmd.Flags().IntVar(&maxSources, "max-sources", 0, "maximum sources to poll in this run")
 	cmd.Flags().BoolVar(&noSnowball, "no-snowball", false, "disable Type-B ATS slug snowballing")
 	cmd.Flags().BoolVar(&noRefresh, "no-refresh", false, "skip periodic web source discovery refresh")
+	cmd.Flags().BoolVar(&force, "force", false, "poll active sources regardless of refresh interval")
 	return cmd
 }

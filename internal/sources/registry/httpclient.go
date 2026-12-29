@@ -75,13 +75,19 @@ func NewClient(opts ClientOptions) *Client {
 	if hc == nil {
 		safe := netguard.NewHTTPClient(timeout, netguard.Options{MaxRedirects: maxRedirects})
 		if opts.RespectRobots {
-			robots = NewRobotsChecker(safe, ua)
+			// Use a dedicated client without the robots redirect hook to avoid recursive /robots.txt checks.
+			robotsClient := netguard.NewHTTPClient(10*time.Second, netguard.Options{MaxRedirects: 4})
+			robots = NewRobotsChecker(robotsClient, ua)
 			origCheck := safe.CheckRedirect
 			safe.CheckRedirect = func(req *http.Request, via []*http.Request) error {
 				if err := origCheck(req, via); err != nil {
 					return err
 				}
-				if allowed, _ := robots.Allowed(req.Context(), req.URL.String()); !allowed {
+				allowed, _, unavailable := robots.AllowedWithStatus(req.Context(), req.URL.String())
+				if unavailable {
+					return domain.NewError(domain.ErrKindTransport, "registry.Client", "robots.txt temporarily unavailable for redirect: "+req.URL.String(), ErrRobotsUnavailable)
+				}
+				if !allowed {
 					return domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "redirect disallowed by robots.txt: "+req.URL.String(), ErrRobotsDisallowed)
 				}
 				return nil
@@ -126,12 +132,14 @@ func (c *Client) PostJSON(ctx context.Context, target string, payload []byte) (H
 }
 
 func (c *Client) do(ctx context.Context, method, target, accept, contentType string, payload []byte, etag, lastModified string) (HTTPResponse, error) {
-	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
-	defer cancel()
-
 	var crawlFloor time.Duration
 	if c.respectRobots && c.robots != nil {
-		allowed, crawlDelay := c.robots.Allowed(reqCtx, target)
+		robotsCtx, cancelRobots := context.WithTimeout(ctx, 10*time.Second)
+		allowed, crawlDelay, unavailable := c.robots.AllowedWithStatus(robotsCtx, target)
+		cancelRobots()
+		if unavailable {
+			return HTTPResponse{}, domain.NewError(domain.ErrKindTransport, "registry.Client", "robots.txt temporarily unavailable: "+target, ErrRobotsUnavailable)
+		}
 		if !allowed {
 			return HTTPResponse{}, domain.NewError(domain.ErrKindAntiBotBlocked, "registry.Client", "disallowed by robots.txt: "+target, ErrRobotsDisallowed)
 		}
@@ -142,9 +150,51 @@ func (c *Client) do(ctx context.Context, method, target, accept, contentType str
 			crawlFloor = crawlDelay
 		}
 	}
-	if err := c.limiter.WaitWithFloor(reqCtx, HostOf(target), crawlFloor); err != nil {
+	// Wait on per-host rate limiter before starting the per-request HTTP timeout.
+	if err := c.limiter.WaitWithFloor(ctx, HostOf(target), crawlFloor); err != nil {
 		return HTTPResponse{}, fmt.Errorf("rate limit wait: %w", err)
 	}
+
+	out, err := c.doOnce(ctx, method, target, accept, contentType, payload, etag, lastModified)
+	if err != nil && shouldRetryOnce(ctx, out.StatusCode, err) {
+		backoff := 500 * time.Millisecond
+		if out.StatusCode == http.StatusTooManyRequests {
+			if d := domain.RetryAfter(err); d > 0 && d <= 5*time.Second {
+				backoff = d
+			} else if d > 5*time.Second {
+				return out, err
+			}
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return out, err
+		case <-t.C:
+		}
+		return c.doOnce(ctx, method, target, accept, contentType, payload, etag, lastModified)
+	}
+	return out, err
+}
+
+func shouldRetryOnce(ctx context.Context, statusCode int, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if statusCode >= 500 && statusCode <= 599 {
+		return true
+	}
+	if statusCode == http.StatusTooManyRequests {
+		d := domain.RetryAfter(err)
+		return d <= 5*time.Second
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "eof") || strings.Contains(msg, "connection reset")
+}
+
+func (c *Client) doOnce(ctx context.Context, method, target, accept, contentType string, payload []byte, etag, lastModified string) (HTTPResponse, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
 
 	var bodyReader io.Reader
 	if len(payload) > 0 {

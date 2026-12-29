@@ -836,3 +836,78 @@ func TestSyncProfileIdentityRoundTripsCommasAndSemicolons(t *testing.T) {
 		t.Fatalf("round-tripped WorkAuthorizationFacts = %#v, want %#v", res2.Compiled.Identity.WorkAuthorizationFacts, want)
 	}
 }
+
+func TestFlexibleIdentityHeadingsBoldKVAndMultiGitHub(t *testing.T) {
+	root := t.TempDir()
+	kbDir := filepath.Join(root, "kb")
+	stateDir := filepath.Join(root, "state")
+	if err := os.MkdirAll(kbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, "IDENTITY.md"), []byte(`## Candidate profile
+- **Full Name:** Ada Lovelace
+- **Email:** ada@example.org
+- **Mobile:** +44 20 7946 0958
+- **Based in:** London, UK
+- **Nationality:** British
+- **Languages:** English (Native), French
+
+## Online profiles
+- [GitHub ada](https://github.com/ada) · [GitHub ada-lab](https://github.com/ada-lab)
+- LinkedIn: https://linkedin.com/in/adalovelace
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(kbDir, kb.ProfileFile), []byte(`## Identity
+Full Name: Your Name
+Email: you@example.com
+Timezone: UTC+00:00
+Relocation: Open to remote
+Notice Period: 2 weeks
+Languages: English (Native)
+
+## Links
+GitHub: 
+LinkedIn: 
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := kb.Compile(context.Background(), kbDir, stateDir, compute.NewKBChunkParser())
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	id := res.Compiled.Identity
+	if id.FullName != "Ada Lovelace" {
+		t.Fatalf("FullName = %q, want Ada Lovelace", id.FullName)
+	}
+	if id.Email != "ada@example.org" {
+		t.Fatalf("Email = %q, want ada@example.org", id.Email)
+	}
+	if id.Phone != "+44 20 7946 0958" {
+		t.Fatalf("Phone = %q, want +44 20 7946 0958", id.Phone)
+	}
+	if id.ResidenceCountry != "London, UK" {
+		t.Fatalf("ResidenceCountry = %q, want London, UK", id.ResidenceCountry)
+	}
+	if len(id.Links.GitHubs) != 2 {
+		t.Fatalf("GitHubs = %v, want 2 accounts", id.Links.GitHubs)
+	}
+	if id.Links.LinkedIn != "https://linkedin.com/in/adalovelace" {
+		t.Fatalf("LinkedIn = %q", id.Links.LinkedIn)
+	}
+	if _, err := kb.SyncProfileIdentity(kbDir, id); err != nil {
+		t.Fatalf("SyncProfileIdentity: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(kbDir, kb.ProfileFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(raw)
+	if !strings.Contains(text, "https://github.com/ada, https://github.com/ada-lab") {
+		t.Fatalf("expected both GitHub accounts in synced profile.md, got:\n%s", text)
+	}
+	if !strings.Contains(text, "Ada Lovelace") {
+		t.Fatalf("expected Ada Lovelace in synced profile.md, got:\n%s", text)
+	}
+}

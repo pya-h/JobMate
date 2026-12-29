@@ -1,6 +1,7 @@
 package cli_agent
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
@@ -201,10 +202,62 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 	cmd.WaitDelay = 2 * time.Second
 	stdout := &cappedBuffer{max: maxCLIStdoutBytes}
 	stderr := &cappedBuffer{max: maxCLIStderrBytes}
-	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	start := time.Now()
+	if req.OnStream != nil {
+		pipe, pErr := cmd.StdoutPipe()
+		if pErr != nil {
+			return provider.GenerateResponse{}, fmt.Errorf("cli_agent stdout pipe: %w", pErr)
+		}
+		if sErr := cmd.Start(); sErr != nil {
+			return provider.GenerateResponse{}, domain.NewError(domain.ErrKindTransport, a.cfg.Name+".Generate", "cli_agent start failed", sErr)
+		}
+		sc := bufio.NewScanner(pipe)
+		sc.Buffer(make([]byte, 0, 64*1024), maxCLIStdoutBytes)
+		var streamedText, streamedThink strings.Builder
+		for sc.Scan() {
+			line := sc.Bytes()
+			if _, wErr := stdout.Write(line); wErr != nil {
+				return provider.GenerateResponse{}, fmt.Errorf("cli_agent buffer stdout: %w", wErr)
+			}
+			if _, wErr := stdout.Write([]byte("\n")); wErr != nil {
+				return provider.GenerateResponse{}, fmt.Errorf("cli_agent buffer newline: %w", wErr)
+			}
+			if kind, chunk := parseCLILineEvent(a.cfg.Mode, line); chunk != "" {
+				if kind == "thinking" {
+					streamedThink.WriteString(chunk)
+				} else {
+					streamedText.WriteString(chunk)
+				}
+				req.OnStream(provider.StreamChunk{Kind: kind, Text: chunk})
+			}
+		}
+		if err := cmd.Wait(); err != nil {
+			msg := strings.TrimSpace(stderr.String())
+			if msg == "" {
+				msg = strings.TrimSpace(stdout.String())
+			}
+			kind := domain.ErrKindTransport
+			if cctx.Err() == nil {
+				kind = classifyCLIError(msg)
+			}
+			return provider.GenerateResponse{}, domain.NewError(kind, a.cfg.Name+".Generate", fmt.Sprintf("cli_agent failed: %s", msg), err)
+		}
+		text := streamedText.String()
+		if text == "" {
+			text = parseCLIOutput(a.cfg.Mode, stdout.Bytes())
+		}
+		return provider.GenerateResponse{
+			Text:      text,
+			Thinking:  strings.TrimSpace(streamedThink.String()),
+			Provider:  a.cfg.Name,
+			Model:     model,
+			LatencyMs: time.Since(start).Milliseconds(),
+		}, nil
+	}
+
+	cmd.Stdout = stdout
 	if err := cmd.Run(); err != nil {
 		msg := strings.TrimSpace(stderr.String())
 		if msg == "" {
@@ -228,6 +281,39 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 		Model:     model,
 		LatencyMs: time.Since(start).Milliseconds(),
 	}, nil
+}
+
+func parseCLILineEvent(mode Mode, line []byte) (kind, chunk string) {
+	trimmed := bytes.TrimSpace(line)
+	if len(trimmed) == 0 {
+		return "", ""
+	}
+	if mode == ModeOpenCodeServe || mode == ModeOpenCodeRunCLI {
+		var ev struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+			Part struct {
+				Text string `json:"text"`
+			} `json:"part"`
+		}
+		if json.Unmarshal(trimmed, &ev) == nil {
+			txt := ev.Text
+			if txt == "" {
+				txt = ev.Part.Text
+			}
+			switch strings.ToLower(ev.Type) {
+			case "reasoning", "thinking":
+				return "thinking", txt
+			case "error", "step_start", "step_finish", "tool_use":
+				return "", ""
+			default:
+				if txt != "" {
+					return "delta", txt
+				}
+			}
+		}
+	}
+	return "", ""
 }
 
 func safePositionalPrompt(prompt string) string {

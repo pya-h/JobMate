@@ -75,7 +75,7 @@ func DefaultSeedSources() []Source {
 			Name:             "HN Who Is Hiring (Algolia)",
 			Origin:           OriginSeed,
 			Adapter:          "hn_algolia",
-			EndpointURL:      "https://hn.algolia.com/api/v1/search_by_date?tags=story,author_whoishiring&hitsPerPage=1",
+			EndpointURL:      "https://hn.algolia.com/api/v1/search_by_date?query=%22Who+is+hiring%22&tags=story,author_whoishiring&hitsPerPage=3",
 			Selectors:        SelectorCache{Attribution: "Source: Hacker News Who Is Hiring"},
 			RefreshIntervalS: 24 * 3600,
 			HealthScore:      1.0,

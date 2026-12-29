@@ -3,7 +3,6 @@ package cli
 import (
 	"context"
 	"fmt"
-	"net/url"
 	"strings"
 	"time"
 
@@ -25,14 +24,13 @@ func newRunCmd(r *Runner) *cobra.Command {
 			defer cancel()
 
 			targets := make([]app.BatchTarget, 0, len(urls))
-			for i, u := range urls {
+			for _, u := range urls {
 				u = strings.TrimSpace(u)
 				if u == "" {
 					continue
 				}
+				// Leave Slug and JobID empty so RunBatch adopts fetched.CanonicalID and company/title slug.
 				targets = append(targets, app.BatchTarget{
-					Slug:     slugFromURL(u, i+1),
-					JobID:    slugFromURL(u, i+1),
 					ApplyURL: u,
 					QAClean:  false,
 				})
@@ -69,33 +67,6 @@ func newRunCmd(r *Runner) *cobra.Command {
 	cmd.Flags().StringVar(&applyMode, "apply-mode", "", "override apply mode (prepare_only|confirm_each|full_auto)")
 	cmd.Flags().StringSliceVar(&urls, "urls", nil, "comma-separated apply URLs to process")
 	return cmd
-}
-
-func slugFromURL(raw string, idx int) string {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return fmt.Sprintf("role-%d", idx)
-	}
-	base := strings.Trim(strings.ToLower(u.Path), "/")
-	if base == "" {
-		return fmt.Sprintf("role-%d", idx)
-	}
-	var b strings.Builder
-	for _, r := range base {
-		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') {
-			b.WriteRune(r)
-		} else if b.Len() > 0 && b.String()[b.Len()-1] != '-' {
-			b.WriteByte('-')
-		}
-	}
-	out := strings.Trim(b.String(), "-")
-	if out == "" {
-		return fmt.Sprintf("role-%d", idx)
-	}
-	if len(out) > 48 {
-		out = out[:48]
-	}
-	return fmt.Sprintf("%d-%s", idx, out)
 }
 
 func newApproveCmd(r *Runner) *cobra.Command {

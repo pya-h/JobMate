@@ -74,10 +74,13 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":            true,
-		"auth_required": s.cfg.AuthToken != "",
-		"default_user":  s.cfg.DefaultUserSlug,
-		"time":          time.Now().UTC(),
+		"ok":              true,
+		"auth_required":   s.cfg.AuthToken != "",
+		"default_user":    s.cfg.DefaultUserSlug,
+		"allow_full_auto": s.cfg.AllowFullAuto,
+		"is_loopback":     IsLoopbackHost(s.cfg.Host),
+		"log_level":       s.svc.LogLevel(),
+		"time":            time.Now().UTC(),
 	})
 }
 
@@ -103,6 +106,156 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"providers": infos,
 		"warnings":  warnings,
+	})
+}
+
+func (s *Server) handleListProviderModels(w http.ResponseWriter, r *http.Request) {
+	providerFilter := strings.TrimSpace(r.URL.Query().Get("provider"))
+	res, err := s.svc.ListProviderModels(r.Context(), s.userSlug(r), providerFilter)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"providers": res})
+}
+
+func (s *Server) handleSelectAIModel(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Spec                 string `json:"spec"`
+		Mode                 string `json:"mode"`
+		PinnedModel          string `json:"pinned_model"`
+		ForceCheapForTrivial *bool  `json:"force_cheap_for_trivial"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	mode := strings.TrimSpace(body.Mode)
+	pinned := strings.TrimSpace(body.PinnedModel)
+	if spec := strings.TrimSpace(body.Spec); spec != "" && mode == "" && pinned == "" {
+		switch strings.ToLower(spec) {
+		case "auto":
+			mode = string(domain.AIModeAuto)
+		case "offline", "offline_local_only":
+			mode = string(domain.AIModeOfflineLocalOnly)
+		default:
+			mode = string(domain.AIModePinned)
+			pinned = spec
+		}
+	}
+	if mode == "" && pinned != "" {
+		mode = string(domain.AIModePinned)
+	}
+	if mode == "" {
+		writeError(w, http.StatusBadRequest, "missing_spec", "spec or mode/pinned_model is required")
+		return
+	}
+	updated, err := s.svc.SelectAIModel(r.Context(), s.userSlug(r), mode, pinned, body.ForceCheapForTrivial)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleToggleProvider(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Provider string `json:"provider"`
+		Enabled  *bool  `json:"enabled"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(body.Provider) == "" || body.Enabled == nil {
+		writeError(w, http.StatusBadRequest, "invalid_request", "provider and enabled are required")
+		return
+	}
+	updated, err := s.svc.SetProviderEnabled(r.Context(), s.userSlug(r), body.Provider, *body.Enabled)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"providers": updated})
+}
+
+func (s *Server) handleListLogCategories(w http.ResponseWriter, r *http.Request) {
+	cats, err := s.svc.ListLogCategories(s.userSlug(r))
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"log_level":  s.svc.LogLevel(),
+		"categories": cats,
+	})
+}
+
+func (s *Server) handleListLogRuns(w http.ResponseWriter, r *http.Request) {
+	category := strings.TrimSpace(r.URL.Query().Get("category"))
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	limit := 50
+	if lv := strings.TrimSpace(r.URL.Query().Get("limit")); lv != "" {
+		n, err := strconv.Atoi(lv)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be a non-negative integer")
+			return
+		}
+		limit = n
+	}
+	runs, err := s.svc.ListLogRuns(s.userSlug(r), category, status, limit)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"runs": runs})
+}
+
+func (s *Server) handleGetLogRun(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	limit := 500
+	if lv := strings.TrimSpace(q.Get("limit")); lv != "" {
+		n, err := strconv.Atoi(lv)
+		if err != nil || n < 0 {
+			writeError(w, http.StatusBadRequest, "invalid_limit", "limit must be a non-negative integer")
+			return
+		}
+		limit = n
+	}
+	detail, err := s.svc.GetLogRun(
+		s.userSlug(r),
+		r.PathValue("run_id"),
+		q.Get("level"),
+		q.Get("stage"),
+		q.Get("q"),
+		limit,
+	)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, detail)
+}
+
+func (s *Server) startAsyncOp(w http.ResponseWriter, r *http.Request, op, stage, user string, timeout time.Duration, fn func(context.Context) error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
+	s.runWG.Add(1)
+	go func() {
+		defer s.runWG.Done()
+		defer cancel()
+		if err := fn(ctx); err != nil {
+			s.hub.Emit(app.Event{
+				Kind:      app.EventWarning,
+				Stage:     stage,
+				Message:   fmt.Sprintf("%s failed: %v", op, err),
+				UserSlug:  user,
+				Timestamp: time.Now().UTC(),
+				Data:      map[string]any{"phase": "error", "operation": op, "error": err.Error()},
+			})
+		}
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]any{
+		"started":   true,
+		"operation": op,
+		"user_slug": user,
 	})
 }
 
@@ -439,6 +592,7 @@ func (s *Server) handleMinePortfolio(w http.ResponseWriter, r *http.Request) {
 	body, ok := decodeJSONBody[struct {
 		Projects *bool `json:"projects"`
 		Problems *bool `json:"problems"`
+		Async    bool  `json:"async"`
 	}](w, r)
 	if !ok {
 		return
@@ -450,7 +604,31 @@ func (s *Server) handleMinePortfolio(w http.ResponseWriter, r *http.Request) {
 	if body.Problems != nil {
 		mineProb = *body.Problems
 	}
-	sum, err := s.svc.MinePortfolio(r.Context(), s.userSlug(r), mineProj, mineProb)
+	user := s.userSlug(r)
+	if body.Async {
+		s.startAsyncOp(w, r, "portfolio_mine", "mining", user, 5*time.Minute, func(ctx context.Context) error {
+			sum, err := s.svc.MinePortfolio(ctx, user, mineProj, mineProb)
+			if err != nil {
+				return fmt.Errorf("mine portfolio: %w", err)
+			}
+			s.hub.Emit(app.Event{
+				Kind:      app.EventProgress,
+				Stage:     "mining",
+				Message:   fmt.Sprintf("mining done: %d projects, %d problems added", sum.ProjectsAdded, sum.ProblemsAdded),
+				UserSlug:  user,
+				Timestamp: time.Now().UTC(),
+				Data: map[string]any{
+					"phase":          "done",
+					"projects_added": sum.ProjectsAdded,
+					"problems_added": sum.ProblemsAdded,
+					"warnings":       len(sum.Warnings),
+				},
+			})
+			return nil
+		})
+		return
+	}
+	sum, err := s.svc.MinePortfolio(r.Context(), user, mineProj, mineProb)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -689,6 +867,25 @@ func (s *Server) handleAddSource(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusCreated, src)
 }
 
+func (s *Server) handleResumeSource(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		SourceID string `json:"source_id"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if strings.TrimSpace(body.SourceID) == "" {
+		writeError(w, http.StatusBadRequest, "missing_source_id", "source_id is required")
+		return
+	}
+	rec, err := s.svc.ResumeSource(r.Context(), s.userSlug(r), body.SourceID)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, rec)
+}
+
 func (s *Server) handleTestSource(w http.ResponseWriter, r *http.Request) {
 	body, ok := decodeJSONBody[struct {
 		IDOrURL string `json:"id_or_url"`
@@ -714,16 +911,37 @@ func (s *Server) handleDiscoverWeb(w http.ResponseWriter, r *http.Request) {
 		PruneOnly     bool     `json:"prune_only"`
 		Queries       []string `json:"queries"`
 		MaxCandidates int      `json:"max_candidates"`
+		Async         bool     `json:"async"`
 	}](w, r)
 	if !ok {
 		return
 	}
-	rep, err := s.svc.DiscoverWebSources(r.Context(), s.userSlug(r), app.DiscoverWebOptions{
+	user := s.userSlug(r)
+	opts := app.DiscoverWebOptions{
 		Force:         body.Force,
 		PruneOnly:     body.PruneOnly,
 		Queries:       body.Queries,
 		MaxCandidates: body.MaxCandidates,
-	})
+	}
+	if body.Async {
+		s.startAsyncOp(w, r, "discover_web", "discover", user, 5*time.Minute, func(ctx context.Context) error {
+			rep, err := s.svc.DiscoverWebSources(ctx, user, opts)
+			if err != nil {
+				return fmt.Errorf("discover web sources: %w", err)
+			}
+			s.hub.Emit(app.Event{
+				Kind:      app.EventProgress,
+				Stage:     "discover",
+				Message:   fmt.Sprintf("web discovery done: %d candidates, %d promoted, %d rejected, %d pruned", rep.CandidatesFound, len(rep.Promoted), len(rep.Rejected), len(rep.Pruned)),
+				UserSlug:  user,
+				Timestamp: time.Now().UTC(),
+				Data:      map[string]any{"phase": "done", "operation": "discover_web"},
+			})
+			return nil
+		})
+		return
+	}
+	rep, err := s.svc.DiscoverWebSources(r.Context(), user, opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -758,17 +976,31 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		MaxSources int      `json:"max_sources"`
 		NoSnowball bool     `json:"no_snowball"`
 		NoRefresh  bool     `json:"no_refresh"`
+		Force      bool     `json:"force"`
+		Async      bool     `json:"async"`
 	}](w, r)
 	if !ok {
 		return
 	}
-	res, err := s.svc.DiscoverJobs(r.Context(), s.userSlug(r), app.DiscoverOptions{
+	user := s.userSlug(r)
+	opts := app.DiscoverOptions{
 		SourceIDs:  body.SourceIDs,
 		Limit:      body.Limit,
 		MaxSources: body.MaxSources,
 		NoSnowball: body.NoSnowball,
 		NoRefresh:  body.NoRefresh,
-	})
+		Force:      body.Force,
+	}
+	if body.Async {
+		s.startAsyncOp(w, r, "discover", "discover", user, 5*time.Minute, func(ctx context.Context) error {
+			if _, err := s.svc.DiscoverJobs(ctx, user, opts); err != nil {
+				return fmt.Errorf("discover jobs: %w", err)
+			}
+			return nil
+		})
+		return
+	}
+	res, err := s.svc.DiscoverJobs(r.Context(), user, opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -778,14 +1010,26 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 	body, ok := decodeJSONBody[struct {
-		Limit int `json:"limit"`
+		Limit int  `json:"limit"`
+		Async bool `json:"async"`
 	}](w, r)
 	if !ok {
 		return
 	}
-	res, err := s.svc.EvaluateJobs(r.Context(), s.userSlug(r), app.EvaluateOptions{
+	user := s.userSlug(r)
+	opts := app.EvaluateOptions{
 		Limit: body.Limit,
-	})
+	}
+	if body.Async {
+		s.startAsyncOp(w, r, "evaluate", "evaluate", user, 5*time.Minute, func(ctx context.Context) error {
+			if _, err := s.svc.EvaluateJobs(ctx, user, opts); err != nil {
+				return fmt.Errorf("evaluate jobs: %w", err)
+			}
+			return nil
+		})
+		return
+	}
+	res, err := s.svc.EvaluateJobs(r.Context(), user, opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -889,6 +1133,7 @@ func (s *Server) handleInspectForm(w http.ResponseWriter, r *http.Request) {
 		URL          string `json:"url"`
 		ForceRefresh bool   `json:"force_refresh"`
 		CanaryOnly   bool   `json:"canary_only"`
+		NoBrowser    bool   `json:"no_browser"`
 	}](w, r)
 	if !ok {
 		return
@@ -900,7 +1145,7 @@ func (s *Server) handleInspectForm(w http.ResponseWriter, r *http.Request) {
 	res, err := s.svc.InspectForm(r.Context(), s.userSlug(r), strings.TrimSpace(body.URL), app.FormInspectOptions{
 		ForceRefresh: body.ForceRefresh,
 		CanaryOnly:   body.CanaryOnly,
-		NoBrowser:    true,
+		NoBrowser:    body.NoBrowser,
 	})
 	if err != nil {
 		writeDomainError(w, err)
@@ -942,15 +1187,25 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	user := s.userSlug(r)
+	wsSettings, wsErr := s.svc.GetWorkspaceSettings(user)
+	if wsErr != nil {
+		wsSettings = app.WorkspaceSettingsView{}
+	}
 	mode := domain.ApplyMode(strings.TrimSpace(body.ApplyMode))
 	if mode == "" {
-		mode = domain.ApplyModePrepareOnly
+		if wsSettings.ApplyMode != "" {
+			mode = domain.ApplyMode(wsSettings.ApplyMode)
+		} else {
+			mode = domain.ApplyModePrepareOnly
+		}
 	}
 	switch mode {
 	case domain.ApplyModePrepareOnly, domain.ApplyModeConfirmEach:
 	case domain.ApplyModeFullAuto:
-		if !s.cfg.AllowFullAuto {
-			writeError(w, http.StatusForbidden, "full_auto_disabled", "full_auto mode requires explicit server opt-in")
+		loopbackConfigOptIn := IsLoopbackHost(s.cfg.Host) && wsSettings.ApplyMode == string(domain.ApplyModeFullAuto)
+		if !s.cfg.AllowFullAuto && !loopbackConfigOptIn {
+			writeError(w, http.StatusForbidden, "full_auto_disabled", "full_auto mode requires explicit server opt-in (--allow-full-auto / JOBMATE_ALLOW_FULL_AUTO=1) or loopback config.toml apply_mode=full_auto")
 			return
 		}
 	default:
@@ -962,7 +1217,6 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 	if body.Unattended != nil {
 		unattended = *body.Unattended
 	}
-	user := s.userSlug(r)
 	opts := app.RunBatchOptions{
 		Unattended: unattended,
 		ApplyMode:  mode,

@@ -64,6 +64,7 @@ type RunReportPayload struct {
 // handoff.json and continues uninterrupted to the next job, then writes a
 // timestamped run report in output/reports/.
 func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOptions) (RunReportPayload, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "run", "Batch Application Run")
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -72,18 +73,22 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return RunReportPayload{}, err
 	}
 	if err := ws.EnsureDirs(); err != nil {
+		logRun.Finish(err, "")
 		return RunReportPayload{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
 	compiled, kbErr := s.loadOrCompileKB(ctx, ws)
 	if kbErr != nil {
+		logRun.Warn("kb", fmt.Sprintf("continuing without compiled kb: %v", kbErr), nil)
 		s.emitWarning("run", ws.UserSlug, fmt.Sprintf("continuing without compiled kb: %v", kbErr))
 	}
 
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
+		logRun.Warn("store", fmt.Sprintf("postgres unavailable: %v", dbErr), nil)
 		st = nil
 		owned = false
 	}
@@ -181,7 +186,26 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			ATSScores:        make(map[string]int),
 		}
 
-		for _, tgt := range targets {
+		logRun.Info("start", fmt.Sprintf("selected %d targets (default_mode=%s unattended=%t)", len(targets), defaultMode, opts.Unattended), map[string]any{
+			"targets":      len(targets),
+			"default_mode": string(defaultMode),
+			"unattended":   opts.Unattended,
+		})
+		sink.Emit(Event{
+			Kind:      EventProgress,
+			Stage:     "run",
+			Message:   fmt.Sprintf("starting batch run over %d target(s) (%s)", len(targets), defaultMode),
+			UserSlug:  ws.UserSlug,
+			Timestamp: nowFn().UTC(),
+			Data: map[string]any{
+				"phase":   "start",
+				"current": 0,
+				"total":   len(targets),
+				"mode":    string(defaultMode),
+			},
+		})
+
+		for i, tgt := range targets {
 			slug := strings.TrimSpace(tgt.Slug)
 			if slug == "" {
 				slug = slugifyCompany(tgt.Company + "-" + tgt.ApplyURL)
@@ -193,9 +217,16 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			sink.Emit(Event{
 				Kind:      EventProgress,
 				Stage:     "run",
-				Message:   fmt.Sprintf("processing %s (%s)", slug, mode),
+				Message:   fmt.Sprintf("[%d/%d] processing %s (%s)", i+1, len(targets), slug, mode),
 				UserSlug:  ws.UserSlug,
 				Timestamp: nowFn().UTC(),
+				Data: map[string]any{
+					"phase":   "process",
+					"current": i + 1,
+					"total":   len(targets),
+					"slug":    slug,
+					"mode":    string(mode),
+				},
 			})
 
 			resumePDF, coverPDF := existingBundlePDFs(ws, slug)
@@ -203,6 +234,19 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			if pDir, cErr := workspace.Confine(ws.PendingDir, slug); cErr == nil {
 				if info, sErr := os.Stat(filepath.Join(pDir, "resume.html")); sErr == nil && !info.IsDir() {
 					hasBundle = true
+				}
+				if hasBundle && !tgt.QAClean {
+					if raw, rErr := os.ReadFile(filepath.Join(pDir, "handoff.json")); rErr == nil {
+						var hp apply.HandoffPayload
+						if json.Unmarshal(raw, &hp) == nil {
+							if hp.QAPassed != nil {
+								tgt.QAClean = *hp.QAPassed
+							}
+							if tgt.ATSScore == 0 && hp.ATSScore > 0 {
+								tgt.ATSScore = hp.ATSScore
+							}
+						}
+					}
 				}
 			}
 
@@ -272,7 +316,7 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 					}
 				}
 			}
-			s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF)
+			s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF, job.CompensationParsed)
 
 			// Save capture cache under the canonical formCacheKey for reuse across job/triage/approve.
 			if !capLoaded {
@@ -335,7 +379,7 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 				bulletIDs = prepOut.BulletIDs
 				prepModelUsed = prepOut.ModelUsed
 				// Refresh form file upload suggestions after PDFs are rendered.
-				s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF)
+				s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF, job.CompensationParsed)
 			}
 
 			approved := false
@@ -435,6 +479,13 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 				}
 			}
 
+			logRun.Info("target", fmt.Sprintf("%s -> %s (blocker=%s)", slug, out.State, out.Blocker), map[string]any{
+				"slug":    slug,
+				"state":   string(out.State),
+				"blocker": string(out.Blocker),
+				"mode":    string(mode),
+				"detail":  out.BlockerDetail,
+			})
 			sink.Emit(Event{
 				Kind:      EventJobCompleted,
 				Stage:     "run",
@@ -442,6 +493,9 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 				UserSlug:  ws.UserSlug,
 				Timestamp: now,
 				Data: map[string]any{
+					"phase":   "done_item",
+					"current": i + 1,
+					"total":   len(targets),
 					"slug":    slug,
 					"state":   string(out.State),
 					"blocker": string(out.Blocker),
@@ -494,13 +548,22 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			Message:   fmt.Sprintf("applied=%d pending=%d report=%s", len(report.AppliedSlugs), len(report.PendingSlugs), reportPath),
 			UserSlug:  ws.UserSlug,
 			Timestamp: report.FinishedAt,
+			Data: map[string]any{
+				"phase":   "done",
+				"current": len(targets),
+				"total":   len(targets),
+				"applied": len(report.AppliedSlugs),
+				"pending": len(report.PendingSlugs),
+			},
 		})
 		return nil
 	}
 
 	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, execBatch); err != nil {
+		logRun.Finish(err, "")
 		return report, err
 	}
+	logRun.Finish(nil, fmt.Sprintf("applied=%d pending=%d rejected=%d", len(report.AppliedSlugs), len(report.PendingSlugs), report.RejectedCount))
 	return report, nil
 }
 
@@ -529,56 +592,178 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 		}
 	}
 
-	ledger := s.loadMergedApplicationsLedger(ctx, ws, st, userID)
-	if slug == "" {
-		// Pick the first awaiting_approval application when omitted.
-		var keys []string
-		for k, rec := range ledger {
-			if rec.State == domain.StateAwaitingApproval {
-				keys = append(keys, k)
+	var result apply.Outcome
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		ledger := s.loadMergedApplicationsLedger(ctx, ws, st, userID)
+		if slug == "" {
+			// Pick the first awaiting_approval application when omitted.
+			var keys []string
+			for k, rec := range ledger {
+				if rec.State == domain.StateAwaitingApproval {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+			if len(keys) == 0 {
+				return domain.NewError(domain.ErrKindNotFound, "app.ApproveApplication", "no applications awaiting approval", domain.ErrNotFound)
+			}
+			slug = keys[0]
+		}
+
+		if rec, exists := ledger[slug]; exists && rec.State != domain.StateAwaitingApproval {
+			return domain.NewError(domain.ErrKindConflict, "app.ApproveApplication", fmt.Sprintf("application %q is in state %s (expected awaiting_approval)", slug, rec.State), domain.ErrConflict)
+		}
+
+		pendingDir, cErr := workspace.Confine(ws.PendingDir, slug)
+		if cErr != nil {
+			return fmt.Errorf("confine pending dir: %w", cErr)
+		}
+		handoffRaw, rErr := os.ReadFile(filepath.Join(pendingDir, "handoff.json"))
+		if rErr != nil {
+			return domain.NewError(domain.ErrKindNotFound, "app.ApproveApplication", fmt.Sprintf("handoff not found for %q", slug), rErr)
+		}
+		var hp apply.HandoffPayload
+		if uErr := json.Unmarshal(handoffRaw, &hp); uErr != nil {
+			return fmt.Errorf("decode handoff.json: %w", uErr)
+		}
+
+		now := time.Now().UTC()
+		if !approve {
+			hp.Status = "MANUAL_HANDOFF"
+			hp.Blocker = domain.BlockerUserDeclined
+			hp.BlockerDetail = "user declined submission"
+			handoffPath, hErr := apply.WriteHandoff(pendingDir, hp)
+			if hErr != nil {
+				return fmt.Errorf("write declined handoff: %w", hErr)
+			}
+			rec := ledger[slug]
+			rec.Slug = slug
+			rec.JobID = firstNonEmptyStr(rec.JobID, hp.JobID)
+			rec.State = domain.StateManualHandoff
+			rec.Blocker = domain.BlockerUserDeclined
+			rec.UpdatedAt = now
+			if rec.Outcome == "" {
+				rec.Outcome = domain.OutcomePending
+			}
+			ledger[slug] = rec
+			if wErr := saveApplicationsLedger(ws.StateDir, ledger); wErr != nil {
+				s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("save applications ledger: %v", wErr))
+			}
+			if js, ok := st.(ports.JobApplicationStore); ok && userID > 0 {
+				if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
+					s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("db upsert application: %v", uErr))
+				}
+			}
+			result = apply.Outcome{
+				Slug:        slug,
+				State:       domain.StateManualHandoff,
+				Blocker:     domain.BlockerUserDeclined,
+				BundleDir:   pendingDir,
+				HandoffPath: handoffPath,
+				Channel:     domain.ChannelManual,
+			}
+			return nil
+		}
+
+		compiled, kbErr := s.loadOrCompileKB(ctx, ws)
+		if kbErr != nil {
+			s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("continuing without compiled kb: %v", kbErr))
+		}
+		var browserCap form.BrowserCapturer
+		if submitter == nil {
+			eng, oErr := cdp.Open(ctx, cdp.Options{
+				ChromiumPath: cfg.Browser.ChromiumPath,
+				Headless:     cfg.Browser.Headless,
+				MaxTabs:      cfg.Browser.MaxTabs,
+			})
+			if oErr != nil {
+				return fmt.Errorf("open browser for approve: %w", oErr)
+			}
+			defer func() {
+				if closeErr := eng.Close(); closeErr != nil {
+					s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("close browser: %v", closeErr))
+				}
+			}()
+			submitter = eng
+			browserCap = eng
+		} else if bc, ok := submitter.(form.BrowserCapturer); ok {
+			browserCap = bc
+		}
+
+		resumePDF, coverPDF := existingBundlePDFs(ws, slug)
+		capRes := loadCachedForm(ws.StateDir, formCacheKey(hp.JobID, hp.ApplyURL), slug)
+		if len(capRes.Schema.Fields) == 0 {
+			var fErr error
+			capRes, fErr = form.CaptureForm(ctx, hp.ApplyURL, form.CaptureOptions{
+				Browser: browserCap,
+				Now:     time.Now,
+			})
+			if fErr != nil {
+				return fmt.Errorf("recapture form for approval: %w", fErr)
 			}
 		}
-		sort.Strings(keys)
-		if len(keys) == 0 {
-			return apply.Outcome{}, domain.NewError(domain.ErrKindNotFound, "app.ApproveApplication", "no applications awaiting approval", domain.ErrNotFound)
+
+		storedJobs, sjErr := s.loadStoredJobs(ctx, ws, st, userID, 10000)
+		if sjErr != nil {
+			s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("load stored jobs: %v", sjErr))
 		}
-		slug = keys[0]
-	}
+		jobCompanySlug := make(map[string]string, len(storedJobs))
+		var jobComp *domain.CompensationRange
+		for _, j := range storedJobs {
+			if j.CanonicalID != "" && j.CompanySlug != "" {
+				jobCompanySlug[j.CanonicalID] = j.CompanySlug
+			}
+			if (hp.JobID != "" && j.CanonicalID == hp.JobID) || (hp.ApplyURL != "" && j.ApplyURL == hp.ApplyURL) {
+				jobComp = j.CompensationParsed
+			}
+		}
+		s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF, jobComp)
 
-	if rec, exists := ledger[slug]; exists && rec.State != domain.StateAwaitingApproval {
-		return apply.Outcome{}, domain.NewError(domain.ErrKindConflict, "app.ApproveApplication", fmt.Sprintf("application %q is in state %s (expected awaiting_approval)", slug, rec.State), domain.ErrConflict)
-	}
+		qaClean := false
+		if hp.QAPassed != nil {
+			qaClean = *hp.QAPassed
+		}
 
-	pendingDir, err := workspace.Confine(ws.PendingDir, slug)
-	if err != nil {
-		return apply.Outcome{}, fmt.Errorf("confine pending dir: %w", err)
-	}
-	handoffRaw, err := os.ReadFile(filepath.Join(pendingDir, "handoff.json"))
-	if err != nil {
-		return apply.Outcome{}, domain.NewError(domain.ErrKindNotFound, "app.ApproveApplication", fmt.Sprintf("handoff not found for %q", slug), err)
-	}
-	var hp apply.HandoffPayload
-	if err := json.Unmarshal(handoffRaw, &hp); err != nil {
-		return apply.Outcome{}, fmt.Errorf("decode handoff.json: %w", err)
-	}
-
-	now := time.Now().UTC()
-	if !approve {
-		hp.Status = "MANUAL_HANDOFF"
-		hp.Blocker = domain.BlockerUserDeclined
-		hp.BlockerDetail = "user declined submission"
-		handoffPath, hErr := apply.WriteHandoff(pendingDir, hp)
-		if hErr != nil {
-			return apply.Outcome{}, fmt.Errorf("write declined handoff: %w", hErr)
+		out, exErr := apply.Execute(ctx, apply.Request{
+			Workspace:      ws,
+			Slug:           slug,
+			JobID:          hp.JobID,
+			Title:          hp.Title,
+			Company:        hp.Company,
+			ApplyURL:       hp.ApplyURL,
+			CompanyURL:     hp.CompanyURL,
+			Capture:        capRes,
+			QAClean:        qaClean,
+			ATSScore:       hp.ATSScore,
+			RequiredSkills: hp.RequiredSkills,
+			UserApproved:   true,
+			Submitter:      submitter,
+			ResumePDFPath:  resumePDF,
+			CoverPDFPath:   coverPDF,
+			Policy: apply.Policy{
+				ApplyMode:              domain.ApplyModeConfirmEach,
+				DailyApplyCap:          cfg.Limits.DailyApplyCap,
+				PerCompanyCooldownDays: cfg.Limits.PerCompanyCooldownDays,
+				AppliedToday:           countAppliedSince(ledger, now.Truncate(24*time.Hour)),
+				AlreadyAppliedJob:      isAlreadyApplied(ledger, hp.JobID, slug),
+				CompanyLastAppliedAt:   lastAppliedForCompany(ws, ledger, jobCompanySlug, hp.Company),
+			},
+		})
+		if exErr != nil {
+			return fmt.Errorf("approve execute: %w", exErr)
 		}
 		rec := ledger[slug]
 		rec.Slug = slug
 		rec.JobID = firstNonEmptyStr(rec.JobID, hp.JobID)
-		rec.State = domain.StateManualHandoff
-		rec.Blocker = domain.BlockerUserDeclined
+		rec.State = out.State
+		rec.Channel = out.Channel
+		rec.Blocker = out.Blocker
 		rec.UpdatedAt = now
 		if rec.Outcome == "" {
 			rec.Outcome = domain.OutcomePending
+		}
+		if out.Submitted {
+			rec.SubmittedAt = &now
 		}
 		ledger[slug] = rec
 		if wErr := saveApplicationsLedger(ws.StateDir, ledger); wErr != nil {
@@ -589,114 +774,10 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 				s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("db upsert application: %v", uErr))
 			}
 		}
-		return apply.Outcome{
-			Slug:        slug,
-			State:       domain.StateManualHandoff,
-			Blocker:     domain.BlockerUserDeclined,
-			BundleDir:   pendingDir,
-			HandoffPath: handoffPath,
-			Channel:     domain.ChannelManual,
-		}, nil
-	}
-
-	compiled, kbErr := s.loadOrCompileKB(ctx, ws)
-	if kbErr != nil {
-		s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("continuing without compiled kb: %v", kbErr))
-	}
-	resumePDF, coverPDF := existingBundlePDFs(ws, slug)
-	capRes := loadCachedForm(ws.StateDir, formCacheKey(hp.JobID, hp.ApplyURL), slug)
-	if len(capRes.Schema.Fields) == 0 {
-		var cErr error
-		capRes, cErr = form.CaptureForm(ctx, hp.ApplyURL, form.CaptureOptions{Now: time.Now})
-		if cErr != nil {
-			return apply.Outcome{}, fmt.Errorf("recapture form for approval: %w", cErr)
-		}
-	}
-	s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, resumePDF, coverPDF)
-
-	if submitter == nil {
-		eng, cErr := cdp.Open(ctx, cdp.Options{
-			ChromiumPath: cfg.Browser.ChromiumPath,
-			Headless:     cfg.Browser.Headless,
-			MaxTabs:      cfg.Browser.MaxTabs,
-		})
-		if cErr != nil {
-			return apply.Outcome{}, fmt.Errorf("open browser for approve: %w", cErr)
-		}
-		defer func() {
-			if closeErr := eng.Close(); closeErr != nil {
-				s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("close browser: %v", closeErr))
-			}
-		}()
-		submitter = eng
-	}
-
-	storedJobs, sjErr := s.loadStoredJobs(ctx, ws, st, userID, 10000)
-	if sjErr != nil {
-		s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("load stored jobs: %v", sjErr))
-	}
-	jobCompanySlug := make(map[string]string, len(storedJobs))
-	for _, j := range storedJobs {
-		if j.CanonicalID != "" && j.CompanySlug != "" {
-			jobCompanySlug[j.CanonicalID] = j.CompanySlug
-		}
-	}
-	qaClean := false
-	if hp.QAPassed != nil {
-		qaClean = *hp.QAPassed
-	}
-
-	out, err := apply.Execute(ctx, apply.Request{
-		Workspace:      ws,
-		Slug:           slug,
-		JobID:          hp.JobID,
-		Title:          hp.Title,
-		Company:        hp.Company,
-		ApplyURL:       hp.ApplyURL,
-		CompanyURL:     hp.CompanyURL,
-		Capture:        capRes,
-		QAClean:        qaClean,
-		ATSScore:       hp.ATSScore,
-		RequiredSkills: hp.RequiredSkills,
-		UserApproved:   true,
-		Submitter:      submitter,
-		ResumePDFPath:  resumePDF,
-		CoverPDFPath:   coverPDF,
-		Policy: apply.Policy{
-			ApplyMode:              domain.ApplyModeConfirmEach,
-			DailyApplyCap:          cfg.Limits.DailyApplyCap,
-			PerCompanyCooldownDays: cfg.Limits.PerCompanyCooldownDays,
-			AppliedToday:           countAppliedSince(ledger, now.Truncate(24*time.Hour)),
-			AlreadyAppliedJob:      isAlreadyApplied(ledger, hp.JobID, slug),
-			CompanyLastAppliedAt:   lastAppliedForCompany(ws, ledger, jobCompanySlug, hp.Company),
-		},
+		result = out
+		return nil
 	})
-	if err != nil {
-		return apply.Outcome{}, fmt.Errorf("approve execute: %w", err)
-	}
-	rec := ledger[slug]
-	rec.Slug = slug
-	rec.JobID = firstNonEmptyStr(rec.JobID, hp.JobID)
-	rec.State = out.State
-	rec.Channel = out.Channel
-	rec.Blocker = out.Blocker
-	rec.UpdatedAt = now
-	if rec.Outcome == "" {
-		rec.Outcome = domain.OutcomePending
-	}
-	if out.Submitted {
-		rec.SubmittedAt = &now
-	}
-	ledger[slug] = rec
-	if wErr := saveApplicationsLedger(ws.StateDir, ledger); wErr != nil {
-		s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("save applications ledger: %v", wErr))
-	}
-	if js, ok := st.(ports.JobApplicationStore); ok && userID > 0 {
-		if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
-			s.emitWarning("approve", ws.UserSlug, fmt.Sprintf("db upsert application: %v", uErr))
-		}
-	}
-	return out, nil
+	return result, err
 }
 
 // MarkApplicationState transitions an application bundle/state manually.
@@ -708,27 +789,6 @@ func (s *Service) MarkApplicationState(ctx context.Context, userSlug, slug strin
 	if err != nil {
 		return domain.ApplicationRecord{}, err
 	}
-	switch state {
-	case domain.StateApplied:
-		if _, err := apply.TransitionFolder(ws, slug, ws.AppliedDir); err != nil {
-			return domain.ApplicationRecord{}, fmt.Errorf("move to applied: %w", err)
-		}
-	case domain.StateArchived:
-		if _, err := apply.TransitionFolder(ws, slug, ws.ArchiveDir); err != nil {
-			return domain.ApplicationRecord{}, fmt.Errorf("move to archive: %w", err)
-		}
-	case domain.StateReadyPending, domain.StateManualHandoff, domain.StateAwaitingApproval:
-		if _, err := apply.TransitionFolder(ws, slug, ws.PendingDir); err != nil {
-			return domain.ApplicationRecord{}, fmt.Errorf("move to pending: %w", err)
-		}
-	case domain.StateDiscovered, domain.StateFilteredOut, domain.StateCandidate,
-		domain.StateEligibilityRejected, domain.StateExpired, domain.StateSkipped,
-		domain.StateResearching, domain.StateNeedsUserInput, domain.StateTailoring,
-		domain.StateQAFailed, domain.StateSubmitting, domain.StateAssessmentPrep,
-		domain.StateInterviewing, domain.StateOffer, domain.StateRejected,
-		domain.StateWithdrawn:
-	}
-	now := time.Now().UTC()
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
 		s.emitWarning("mark", ws.UserSlug, fmt.Sprintf("postgres unavailable: %v", dbErr))
@@ -744,34 +804,60 @@ func (s *Service) MarkApplicationState(ctx context.Context, userSlug, slug strin
 			userID = u.ID
 		}
 	}
-	ledger := s.loadMergedApplicationsLedger(ctx, ws, st, userID)
-	rec, exists := ledger[slug]
-	if !exists {
-		if _, _, locErr := locateBundleWithBucket(ws, slug); locErr != nil {
-			return domain.ApplicationRecord{}, domain.NewError(domain.ErrKindNotFound, "app.MarkApplicationState", fmt.Sprintf("application %q not found", slug), domain.ErrNotFound)
+	var rec domain.ApplicationRecord
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		switch state {
+		case domain.StateApplied:
+			if _, tErr := apply.TransitionFolder(ws, slug, ws.AppliedDir); tErr != nil {
+				return fmt.Errorf("move to applied: %w", tErr)
+			}
+		case domain.StateArchived:
+			if _, tErr := apply.TransitionFolder(ws, slug, ws.ArchiveDir); tErr != nil {
+				return fmt.Errorf("move to archive: %w", tErr)
+			}
+		case domain.StateReadyPending, domain.StateManualHandoff, domain.StateAwaitingApproval:
+			if _, tErr := apply.TransitionFolder(ws, slug, ws.PendingDir); tErr != nil {
+				return fmt.Errorf("move to pending: %w", tErr)
+			}
+		case domain.StateDiscovered, domain.StateFilteredOut, domain.StateCandidate,
+			domain.StateEligibilityRejected, domain.StateExpired, domain.StateSkipped,
+			domain.StateResearching, domain.StateNeedsUserInput, domain.StateTailoring,
+			domain.StateQAFailed, domain.StateSubmitting, domain.StateAssessmentPrep,
+			domain.StateInterviewing, domain.StateOffer, domain.StateRejected,
+			domain.StateWithdrawn:
 		}
-	}
-	rec.Slug = slug
-	rec.State = state
-	rec.UpdatedAt = now
-	if state == domain.StateApplied && rec.SubmittedAt == nil {
-		rec.SubmittedAt = &now
-	}
-	if rec.Outcome == "" {
-		rec.Outcome = domain.OutcomePending
-	}
-	ledger[slug] = rec
-	if err := saveApplicationsLedger(ws.StateDir, ledger); err != nil {
-		return domain.ApplicationRecord{}, fmt.Errorf("save ledger: %w", err)
-	}
-	if st != nil && userID > 0 {
-		if js, ok := st.(ports.JobApplicationStore); ok {
-			if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
-				s.emitWarning("mark", ws.UserSlug, fmt.Sprintf("db upsert application: %v", uErr))
+		now := time.Now().UTC()
+		ledger := s.loadMergedApplicationsLedger(ctx, ws, st, userID)
+		var exists bool
+		rec, exists = ledger[slug]
+		if !exists {
+			if _, _, locErr := locateBundleWithBucket(ws, slug); locErr != nil {
+				return domain.NewError(domain.ErrKindNotFound, "app.MarkApplicationState", fmt.Sprintf("application %q not found", slug), domain.ErrNotFound)
 			}
 		}
-	}
-	return rec, nil
+		rec.Slug = slug
+		rec.State = state
+		rec.UpdatedAt = now
+		if state == domain.StateApplied && rec.SubmittedAt == nil {
+			rec.SubmittedAt = &now
+		}
+		if rec.Outcome == "" {
+			rec.Outcome = domain.OutcomePending
+		}
+		ledger[slug] = rec
+		if wErr := saveApplicationsLedger(ws.StateDir, ledger); wErr != nil {
+			return fmt.Errorf("save ledger: %w", wErr)
+		}
+		if st != nil && userID > 0 {
+			if js, ok := st.(ports.JobApplicationStore); ok {
+				if uErr := js.UpsertApplication(ctx, userID, rec); uErr != nil {
+					s.emitWarning("mark", ws.UserSlug, fmt.Sprintf("db upsert application: %v", uErr))
+				}
+			}
+		}
+		return nil
+	})
+	return rec, err
 }
 
 // ListReports loads all saved JSON run reports sorted newest first.
@@ -923,11 +1009,16 @@ func (s *Service) GeneratePrep(ctx context.Context, userSlug, slug string) (prep
 	}
 	in.Assessments = uniqueEvalStrings(in.Assessments)
 
-	res, err := prep.Generate(bundleDir, in)
-	if err != nil {
-		return prep.Result{}, fmt.Errorf("generate prep: %w", err)
-	}
-	return res, nil
+	var res prep.Result
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		var gErr error
+		res, gErr = prep.Generate(bundleDir, in)
+		if gErr != nil {
+			return fmt.Errorf("generate prep: %w", gErr)
+		}
+		return nil
+	})
+	return res, err
 }
 
 func writeRunReport(ws workspace.Paths, rep RunReportPayload) (string, error) {
@@ -1112,10 +1203,19 @@ func (s *Service) selectStoredBatchTargets(
 	if evErr != nil {
 		s.emitWarning("run", ws.UserSlug, fmt.Sprintf("load stored evaluations: %v", evErr))
 	}
-	if len(evals) == 0 {
+	evaluatedIDs := make(map[string]struct{}, len(evals))
+	for _, ev := range evals {
+		evaluatedIDs[ev.JobID] = struct{}{}
+	}
+	var unevaluated []domain.NormalizedJob
+	for _, j := range jobs {
+		if _, ok := evaluatedIDs[j.CanonicalID]; !ok {
+			unevaluated = append(unevaluated, j)
+		}
+	}
+	if len(unevaluated) > 0 {
 		packExt := loadLocalPackExtensions(ws)
-		var bErr error
-		evals, _, bErr = EvaluateBatch(ctx, jobs, compiled, cfg, EvaluateOptions{
+		freshEvals, _, bErr := EvaluateBatch(ctx, unevaluated, compiled, cfg, EvaluateOptions{
 			ExtraSkills:   packExt.Skills,
 			ExtraAgencies: packExt.Agencies,
 			ExtraEOR:      packExt.EORProviders,
@@ -1126,7 +1226,14 @@ func (s *Service) selectStoredBatchTargets(
 		}, st, userID, now)
 		if bErr != nil {
 			s.emitWarning("run", ws.UserSlug, fmt.Sprintf("evaluate stored jobs: %v", bErr))
-			return nil
+			if len(evals) == 0 {
+				return nil
+			}
+		} else {
+			evals = append(evals, freshEvals...)
+			if pErr := s.persistEvaluations(ctx, ws, st, userID, evals); pErr != nil {
+				s.emitWarning("run", ws.UserSlug, fmt.Sprintf("persist evaluations: %v", pErr))
+			}
 		}
 	}
 	jobByID := make(map[string]domain.NormalizedJob, len(jobs))

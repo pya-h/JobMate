@@ -28,6 +28,7 @@ type robotsPolicy struct {
 	crawlDelay  time.Duration
 	fetchedAt   time.Time
 	ttlOverride time.Duration
+	unavailable bool
 }
 
 // RobotsChecker fetches, caches, and evaluates robots.txt directives.
@@ -37,8 +38,9 @@ type RobotsChecker struct {
 	ttl       time.Duration
 	now       func() time.Time
 
-	mu    sync.Mutex
-	cache map[string]robotsPolicy
+	mu       sync.Mutex
+	cache    map[string]robotsPolicy
+	inFlight map[string]chan struct{}
 }
 
 // NewRobotsChecker builds a cached robots.txt checker.
@@ -55,22 +57,32 @@ func NewRobotsChecker(client *http.Client, userAgent string) *RobotsChecker {
 		ttl:       defaultRobotsTTL,
 		now:       time.Now,
 		cache:     make(map[string]robotsPolicy),
+		inFlight:  make(map[string]chan struct{}),
 	}
 }
 
 // Allowed reports whether fetching rawURL is allowed by the host's robots.txt.
-// Missing or unreachable robots.txt (404/network error) allows fetching unless
-// an explicit Disallow matches.
 func (c *RobotsChecker) Allowed(ctx context.Context, rawURL string) (allowed bool, crawlDelay time.Duration) {
+	ok, delay, _ := c.AllowedWithStatus(ctx, rawURL)
+	return ok, delay
+}
+
+// AllowedWithStatus reports whether fetching rawURL is allowed by robots.txt
+// and distinguishes a transient fetch failure (unavailable=true) from an
+// explicit Disallow directive.
+func (c *RobotsChecker) AllowedWithStatus(ctx context.Context, rawURL string) (allowed bool, crawlDelay time.Duration, unavailable bool) {
 	if c == nil {
-		return true, 0
+		return true, 0, false
 	}
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return false, 0
+		return false, 0, false
 	}
 	origin := strings.ToLower(u.Scheme + "://" + u.Host)
 	policy := c.getPolicy(ctx, origin)
+	if policy.unavailable {
+		return false, 0, true
+	}
 	path := u.EscapedPath()
 	if path == "" {
 		path = "/"
@@ -78,60 +90,83 @@ func (c *RobotsChecker) Allowed(ctx context.Context, rawURL string) (allowed boo
 	if u.RawQuery != "" {
 		path += "?" + u.RawQuery
 	}
-	return evalRobotsRules(policy.rules, path), policy.crawlDelay
+	return evalRobotsRules(policy.rules, path), policy.crawlDelay, false
 }
 
 func (c *RobotsChecker) getPolicy(ctx context.Context, origin string) robotsPolicy {
-	c.mu.Lock()
-	if cached, ok := c.cache[origin]; ok {
-		ttl := c.ttl
-		if cached.ttlOverride > 0 {
-			ttl = cached.ttlOverride
+	for {
+		c.mu.Lock()
+		if cached, ok := c.cache[origin]; ok {
+			ttl := c.ttl
+			if cached.ttlOverride > 0 {
+				ttl = cached.ttlOverride
+			}
+			if c.now().Sub(cached.fetchedAt) < ttl {
+				c.mu.Unlock()
+				return cached
+			}
 		}
-		if c.now().Sub(cached.fetchedAt) < ttl {
+		if wait, busy := c.inFlight[origin]; busy {
 			c.mu.Unlock()
-			return cached
+			select {
+			case <-wait:
+				continue
+			case <-ctx.Done():
+				return robotsPolicy{unavailable: true, fetchedAt: c.now(), ttlOverride: robotsErrorTTL}
+			}
 		}
-	}
-	c.mu.Unlock()
+		ch := make(chan struct{})
+		if c.inFlight == nil {
+			c.inFlight = make(map[string]chan struct{})
+		}
+		c.inFlight[origin] = ch
+		c.mu.Unlock()
 
+		policy := c.fetchPolicy(ctx, origin)
+
+		c.mu.Lock()
+		c.cache[origin] = policy
+		delete(c.inFlight, origin)
+		close(ch)
+		c.mu.Unlock()
+		return policy
+	}
+}
+
+func (c *RobotsChecker) fetchPolicy(ctx context.Context, origin string) robotsPolicy {
 	policy := robotsPolicy{fetchedAt: c.now()}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, origin+"/robots.txt", nil)
-	if err == nil {
-		req.Header.Set("User-Agent", c.userAgent)
-		resp, doErr := c.client.Do(req)
-		if doErr != nil || resp == nil {
-			// Fail closed briefly on unreachable robots.txt rather than caching allow-all for 6h.
-			policy = robotsPolicy{
-				rules:       []robotsRule{{allow: false, pattern: "/"}},
-				fetchedAt:   c.now(),
-				ttlOverride: robotsErrorTTL,
-			}
-		} else {
-			switch {
-			case resp.StatusCode == http.StatusOK:
-				body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRobotsBodyBytes))
-				if readErr == nil {
-					policy = parseRobotsTxt(string(body), c.userAgent, c.now())
-				}
-			case resp.StatusCode >= 500:
-				policy = robotsPolicy{
-					rules:       []robotsRule{{allow: false, pattern: "/"}},
-					fetchedAt:   c.now(),
-					ttlOverride: robotsErrorTTL,
-				}
-			default:
-				// RFC 9309: 4xx (including 404) means unavailable/no restrictions.
-			}
-			if closeErr := resp.Body.Close(); closeErr != nil {
-				_ = closeErr
-			}
+	if err != nil {
+		return robotsPolicy{unavailable: true, fetchedAt: c.now(), ttlOverride: robotsErrorTTL}
+	}
+	req.Header.Set("User-Agent", c.userAgent)
+	resp, doErr := c.client.Do(req)
+	if doErr != nil || resp == nil {
+		// Fail closed briefly on unreachable robots.txt without marking the source permanently disallowed.
+		return robotsPolicy{
+			unavailable: true,
+			fetchedAt:   c.now(),
+			ttlOverride: robotsErrorTTL,
 		}
 	}
-
-	c.mu.Lock()
-	c.cache[origin] = policy
-	c.mu.Unlock()
+	switch {
+	case resp.StatusCode == http.StatusOK:
+		body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRobotsBodyBytes))
+		if readErr == nil {
+			policy = parseRobotsTxt(string(body), c.userAgent, c.now())
+		}
+	case resp.StatusCode >= 500:
+		policy = robotsPolicy{
+			unavailable: true,
+			fetchedAt:   c.now(),
+			ttlOverride: robotsErrorTTL,
+		}
+	default:
+		// RFC 9309: 4xx (including 404) means unavailable/no restrictions.
+	}
+	if closeErr := resp.Body.Close(); closeErr != nil {
+		_ = closeErr
+	}
 	return policy
 }
 

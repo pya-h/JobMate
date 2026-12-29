@@ -14,6 +14,24 @@
     sseAbort: null,
     sseEvents: [],
     sseFilter: "all",
+    sseCollapsed: true,
+    sseUnread: 0,
+    discoverLogEvents: [],
+    discoverLogCollapsed: true,
+    discoverLogUnread: 0,
+    agentPoppedOut: false,
+    agentCards: new Map(),
+    agentCardOrder: [],
+    agentRunningCount: 0,
+    health: { allow_full_auto: false, is_loopback: true, log_level: "info" },
+    wsTab: (() => { try { return sessionStorage.getItem("jobmate_ws_tab") || "kb"; } catch { return "kb"; } })(),
+    logsCategory: "",
+    logsRunID: "",
+    logsLevel: "",
+    logsStage: "",
+    logsQuery: "",
+    logsLastEntries: [],
+    logsPollTimer: null,
     lastWhy: null,
     whyRaw: false,
     qaRaw: false,
@@ -31,6 +49,7 @@
     workspace: ["Workspace, KB & Memory", "Knowledge base ingestion, portfolio mining, facts, providers, and backups."],
     discover: ["Discover & Jobs", "Run discovery, refresh sources, pull registry packs, inspect scores and eligibility."],
     deliverables: ["Run & Deliverables", "Monitor SSE runs, preview resumes/PDFs, ATS scorecards, Humanizer feedback, and reports."],
+    logs: ["Process Logs", "Step-by-step JSONL logs persisted per operation run."],
     help: ["Help & CLI Catalog", "Live command metadata exported directly from the running JobMate binary."],
   };
 
@@ -304,6 +323,7 @@
   }
 
   function switchView(name) {
+    if (state.view === "logs" && name !== "logs") clearLogsPollTimer();
     state.view = name;
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
     document.querySelectorAll(".view").forEach((v) => v.classList.toggle("active", v.id === `view-${name}`));
@@ -319,9 +339,281 @@
       if (state.view === "workspace") await loadWorkspaceView();
       else if (state.view === "discover") await loadDiscoverView();
       else if (state.view === "deliverables") await loadDeliverablesView();
+      else if (state.view === "logs") await loadLogsView();
       else if (state.view === "help") await loadHelpView();
     } catch (err) {
       if (err.message !== "Unauthorized") toast(err.message, true);
+    }
+  }
+
+  function setInlineProgress(prefix, label, current, total, show = true, indeterminate = false) {
+    const wrap = $(`${prefix}-progress`);
+    const lbl = $(`${prefix}-progress-label`);
+    const pctEl = $(`${prefix}-progress-pct`);
+    const fill = $(`${prefix}-progress-fill`);
+    if (!wrap || !lbl || !pctEl || !fill) return;
+    wrap.classList.toggle("hidden", !show);
+    if (!show) return;
+    lbl.textContent = label || "";
+    if (indeterminate || !total || total <= 0) {
+      fill.classList.add("indeterminate");
+      fill.style.width = "";
+      pctEl.textContent = current > 0 ? `${current}` : "";
+    } else {
+      fill.classList.remove("indeterminate");
+      const pct = Math.max(0, Math.min(100, Math.round((current / total) * 100)));
+      fill.style.width = `${pct}%`;
+      pctEl.textContent = `${current}/${total} (${pct}%)`;
+    }
+  }
+
+  function updateAgentStatusUI(text, running = false, isErr = false) {
+    const dotCls = isErr ? "status-dot off" : (running ? "status-dot on" : "status-dot off");
+    for (const id of ["topbar-agent-dot", "agent-rail-dot", "agent-modal-dot"]) {
+      const d = $(id);
+      if (d) d.className = dotCls;
+    }
+    const pillLbl = $("topbar-agent-label");
+    if (pillLbl) pillLbl.textContent = `Agent: ${text}`;
+    const taskEl = $("agent-active-task");
+    if (taskEl) taskEl.textContent = text;
+  }
+
+  function setAgentRailCollapsed(collapsed) {
+    const val = collapsed ? "collapsed" : "expanded";
+    document.documentElement.setAttribute("data-agent-rail", val);
+    writePref("jobmate_agent_rail", val);
+  }
+
+  function openAgentModal() {
+    if (state.agentPoppedOut) return;
+    const body = $("agent-stream-body");
+    const target = $("agent-modal-body");
+    if (!body || !target) return;
+    setAgentRailCollapsed(true);
+    target.appendChild(body);
+    $("agent-modal").classList.remove("hidden");
+    state.agentPoppedOut = true;
+  }
+
+  function closeAgentModal(expandSidebar = true) {
+    if (!state.agentPoppedOut) {
+      $("agent-modal").classList.add("hidden");
+      return;
+    }
+    const body = $("agent-stream-body");
+    const dock = $("agent-rail-dock");
+    if (body && dock) dock.appendChild(body);
+    $("agent-modal").classList.add("hidden");
+    state.agentPoppedOut = false;
+    if (expandSidebar) setAgentRailCollapsed(false);
+  }
+
+  function ensureAgentCard(callID, meta = {}) {
+    const key = callID || `call-${Date.now()}-${state.agentCardOrder.length}`;
+    let entry = state.agentCards.get(key);
+    if (entry) return entry;
+    const list = $("agent-stream-list");
+    if (list && list.firstChild && list.firstChild.classList && list.firstChild.classList.contains("muted") && state.agentCardOrder.length === 0) {
+      clear(list);
+    }
+    const badge = el("span", { class: "badge info", text: "running" });
+    const title = el("strong", { text: [meta.provider, meta.model].filter(Boolean).join(":") || meta.task || "AI Call" });
+    const sub = el("div", { class: "muted small", text: meta.task ? `Task: ${meta.task}${meta.tier ? " • " + meta.tier : ""}` : "" });
+    const thinkPre = el("pre", { text: "" });
+    const thinkBox = el("details", { class: "agent-thinking hidden" }, [
+      el("summary", { text: "Thinking / Reasoning" }),
+      thinkPre,
+    ]);
+    const outPre = el("pre", { class: "agent-output hidden", text: "" });
+    const errDiv = el("div", { class: "error-text hidden", text: "" });
+    const foot = el("div", { class: "muted small", text: "" });
+    const card = el("div", { class: "agent-card running" }, [
+      el("div", { class: "agent-card-head" }, [title, badge]),
+      sub,
+      thinkBox,
+      outPre,
+      errDiv,
+      foot,
+    ]);
+    entry = { card, badge, title, sub, thinkBox, thinkPre, outPre, errDiv, foot, thought: "", output: "" };
+    state.agentCards.set(key, entry);
+    state.agentCardOrder.push(key);
+    while (state.agentCardOrder.length > 40) {
+      const oldKey = state.agentCardOrder.shift();
+      const old = state.agentCards.get(oldKey);
+      if (old && old.card && old.card.parentNode) old.card.parentNode.removeChild(old.card);
+      state.agentCards.delete(oldKey);
+    }
+    if (list) {
+      list.appendChild(card);
+      list.scrollTop = list.scrollHeight;
+    }
+    return entry;
+  }
+
+  function handleAgentEvent(ev) {
+    const d = ev.data || {};
+    const callID = d.call_id || d.id || "";
+    const modelLabel = [d.provider, d.model].filter(Boolean).join(":");
+    if (ev.kind === "agent_config") {
+      if (modelLabel) $("agent-active-model-pill").textContent = modelLabel;
+      return;
+    }
+    if (ev.kind === "agent_start") {
+      state.agentRunningCount += 1;
+      const entry = ensureAgentCard(callID, d);
+      entry.card.className = "agent-card running";
+      entry.badge.className = "badge info";
+      entry.badge.textContent = d.cached ? "cache" : "running";
+      if (modelLabel) {
+        entry.title.textContent = modelLabel;
+        $("agent-active-model-pill").textContent = modelLabel;
+      }
+      updateAgentStatusUI(modelLabel || d.task || "running", true, false);
+      return;
+    }
+    if (ev.kind === "agent_thinking") {
+      const entry = ensureAgentCard(callID, d);
+      const chunk = d.delta || d.text || ev.message || "";
+      if (chunk) {
+        entry.thought += chunk;
+        entry.thinkPre.textContent = entry.thought;
+        entry.thinkBox.classList.remove("hidden");
+        const list = $("agent-stream-list");
+        if (list) list.scrollTop = list.scrollHeight;
+      }
+      return;
+    }
+    if (ev.kind === "agent_delta") {
+      const entry = ensureAgentCard(callID, d);
+      const chunk = d.delta || d.text || ev.message || "";
+      if (chunk) {
+        entry.output += chunk;
+        entry.outPre.textContent = entry.output;
+        entry.outPre.classList.remove("hidden");
+        const list = $("agent-stream-list");
+        if (list) list.scrollTop = list.scrollHeight;
+      }
+      return;
+    }
+    if (ev.kind === "agent_done") {
+      state.agentRunningCount = Math.max(0, state.agentRunningCount - 1);
+      const entry = ensureAgentCard(callID, d);
+      entry.card.className = "agent-card";
+      entry.badge.className = "badge ok";
+      entry.badge.textContent = d.cached ? "cached" : "done";
+      const stats = [];
+      if (d.latency_ms) stats.push(`${d.latency_ms}ms`);
+      if (d.prompt_tokens || d.completion_tokens) stats.push(`tok ${d.prompt_tokens || 0}→${d.completion_tokens || 0}`);
+      if (stats.length) entry.foot.textContent = stats.join(" • ");
+      if (!entry.output && d.text) {
+        entry.output = d.text;
+        entry.outPre.textContent = entry.output;
+        entry.outPre.classList.remove("hidden");
+      }
+      updateAgentStatusUI(state.agentRunningCount > 0 ? "running" : "idle", state.agentRunningCount > 0, false);
+      return;
+    }
+    if (ev.kind === "agent_error") {
+      state.agentRunningCount = Math.max(0, state.agentRunningCount - 1);
+      const entry = ensureAgentCard(callID, d);
+      entry.card.className = "agent-card error";
+      entry.badge.className = "badge err";
+      entry.badge.textContent = "error";
+      entry.errDiv.textContent = d.error || ev.message || "Agent call failed";
+      entry.errDiv.classList.remove("hidden");
+      updateAgentStatusUI("error", false, true);
+    }
+  }
+
+  function appendDiscoverLog(ev) {
+    state.discoverLogEvents.push(ev);
+    if (state.discoverLogEvents.length > 200) state.discoverLogEvents.shift();
+    if (state.discoverLogCollapsed) {
+      state.discoverLogUnread += 1;
+      const b = $("discover-log-badge");
+      if (b) {
+        b.textContent = String(state.discoverLogUnread);
+        b.classList.remove("hidden");
+      }
+    }
+    renderDiscoverLog();
+  }
+
+  function renderDiscoverLog() {
+    const box = $("discover-log-box");
+    if (!box) return;
+    clear(box);
+    if (!state.discoverLogEvents.length) {
+      box.textContent = "No discovery events yet.";
+      return;
+    }
+    for (const ev of state.discoverLogEvents) {
+      const ts = ev.timestamp ? new Date(ev.timestamp).toLocaleTimeString() : "";
+      const k = String(ev.kind || "").toLowerCase();
+      const cls = k.includes("warn") || k.includes("err") ? "log-line warn" : (ev.data?.phase === "done" ? "log-line ok" : "log-line info");
+      box.appendChild(el("span", { class: cls, text: `[${ts}] ${ev.message || ""}` }));
+    }
+    box.scrollTop = box.scrollHeight;
+  }
+
+  function syncRunApplyModeHint() {
+    const sel = $("run-apply-mode");
+    const hint = $("run-apply-mode-hint");
+    if (!sel || !hint) return;
+    const isFull = sel.value === "full_auto";
+    if (!isFull) {
+      hint.classList.add("hidden");
+      hint.textContent = "";
+      return;
+    }
+    if (state.health.allow_full_auto) {
+      hint.textContent = "full_auto enabled by server flag/env.";
+      hint.classList.remove("hidden");
+      return;
+    }
+    if (state.health.is_loopback) {
+      hint.textContent = "On loopback, full_auto requires Workspace Settings Apply Mode = full_auto (or --allow-full-auto / JOBMATE_ALLOW_FULL_AUTO=1).";
+    } else {
+      hint.textContent = "full_auto on non-loopback requires --allow-full-auto or JOBMATE_ALLOW_FULL_AUTO=1.";
+    }
+    hint.classList.remove("hidden");
+  }
+
+  function switchWorkspaceTab(tab) {
+    state.wsTab = tab || "kb";
+    try { sessionStorage.setItem("jobmate_ws_tab", state.wsTab); } catch {}
+    document.querySelectorAll("#workspace-subtabs .subtab").forEach((b) => {
+      b.classList.toggle("active", b.dataset.wsTab === state.wsTab);
+    });
+    document.querySelectorAll(".ws-panel").forEach((p) => {
+      p.classList.toggle("active", p.dataset.wsPanel === state.wsTab);
+    });
+  }
+
+  async function loadAgentModels() {
+    const sel = $("agent-model-select");
+    if (!sel) return;
+    try {
+      const res = await apiFetch("/api/v1/providers/models");
+      const groups = res.providers || [];
+      clear(sel);
+      sel.appendChild(el("option", { value: "", text: "(select model)" }));
+      for (const g of groups) {
+        const og = el("optgroup", { label: `${g.provider}${g.active ? "" : " (inactive)"}` });
+        const models = (g.models && g.models.length) ? g.models : (g.configured_models || []);
+        for (const m of models) {
+          const val = `${g.provider}:${m}`;
+          og.appendChild(el("option", { value: val, text: `${m}` }));
+        }
+        if (og.children.length) sel.appendChild(og);
+      }
+      const curPinned = $("ws-pinned-model")?.value?.trim() || "";
+      if (curPinned) sel.value = curPinned;
+    } catch {
+      clear(sel);
+      sel.appendChild(el("option", { value: "", text: "(models unavailable)" }));
     }
   }
 
@@ -379,6 +671,52 @@
           if (!dataLines.length) continue;
           try {
             const ev = JSON.parse(dataLines.join("\n"));
+            if (ev.kind && ev.kind.startsWith("agent_")) {
+              handleAgentEvent(ev);
+              continue;
+            }
+            const d = ev.data || {};
+            if (ev.stage === "discover" || ev.stage === "evaluate") {
+              appendDiscoverLog(ev);
+              if (typeof d.total === "number" && d.total > 0) {
+                setInlineProgress("discover", ev.message || "Working...", d.current || 0, d.total, true, false);
+              } else if (d.phase === "start") {
+                setInlineProgress("discover", ev.message || "Starting...", 0, 0, true, true);
+              }
+              if (d.phase === "done" || d.phase === "error") {
+                if (d.phase === "done") toast(ev.message || `${ev.stage} finished`);
+                else toast(ev.message || `${ev.stage} failed`, true);
+                if (state.view === "discover") loadDiscoverView().catch(() => {});
+              }
+            }
+            if (ev.stage === "mining") {
+              if (typeof d.total === "number" && d.total > 0) {
+                setInlineProgress("mine", ev.message || "Mining...", d.current || 0, d.total, true, false);
+              } else if (d.phase !== "done" && d.phase !== "error") {
+                setInlineProgress("mine", ev.message || "Mining...", 0, 0, true, true);
+              }
+              if (d.phase === "done" || d.phase === "error") {
+                setInlineProgress("mine", "", 0, 0, false, false);
+                toast(ev.message || "Mining finished", d.phase === "error");
+                if (state.view === "workspace") loadWorkspaceView().catch(() => {});
+              }
+            }
+            if (ev.stage === "kb" || ev.stage === "kb_finalize") {
+              if (typeof d.total === "number" && d.total > 0) {
+                setInlineProgress("kb", ev.message || "Processing KB...", d.current || 0, d.total, true, false);
+              }
+              if (d.phase === "done") {
+                setInlineProgress("kb", "", 0, 0, false, false);
+              }
+            }
+            if (ev.stage === "run") {
+              if (typeof d.total === "number" && d.total > 0) {
+                setInlineProgress("run", ev.message || "Running batch...", d.current || 0, d.total, true, false);
+              }
+              if (d.phase === "done") {
+                setInlineProgress("run", ev.message || "Batch complete", d.total || 1, d.total || 1, true, false);
+              }
+            }
             appendSSELog(ev);
             if (ev.kind === "run_summary" || ev.kind === "job_completed") scheduleSSERefresh();
           } catch {}
@@ -421,6 +759,14 @@
   function appendSSELog(ev) {
     state.sseEvents.push(ev);
     if (state.sseEvents.length > 300) state.sseEvents.shift();
+    if (state.sseCollapsed) {
+      state.sseUnread += 1;
+      const b = $("sse-unread-badge");
+      if (b) {
+        b.textContent = String(state.sseUnread);
+        b.classList.remove("hidden");
+      }
+    }
     renderSSELog();
   }
 
@@ -709,6 +1055,16 @@
     $("ws-redact-pii").checked = s.redact_pii_for_cloud ?? true;
     $("ws-allow-training").checked = !!s.allow_training_providers;
     $("ws-respect-robots").checked = s.respect_robots ?? true;
+    if ($("ws-force-cheap-trivial")) $("ws-force-cheap-trivial").checked = s.force_cheap_for_trivial ?? true;
+    if ($("agent-mode-select")) $("agent-mode-select").value = s.ai_mode ?? "auto";
+    if ($("agent-keep-cheap")) $("agent-keep-cheap").checked = s.force_cheap_for_trivial ?? true;
+    if ($("agent-active-model-pill")) {
+      $("agent-active-model-pill").textContent = (s.ai_mode === "pinned" && s.pinned_model) ? s.pinned_model : (s.ai_mode || "auto");
+    }
+    if ($("run-apply-mode") && s.apply_mode) {
+      $("run-apply-mode").value = s.apply_mode;
+      syncRunApplyModeHint();
+    }
     syncPinnedModelField();
   }
 
@@ -792,6 +1148,7 @@
       redact_pii_for_cloud: $("ws-redact-pii").checked,
       allow_training_providers: $("ws-allow-training").checked,
       respect_robots: $("ws-respect-robots").checked,
+      force_cheap_for_trivial: $("ws-force-cheap-trivial").checked,
     };
     const out = $("ws-settings-output");
     const res = await apiFetch("/api/v1/workspace/settings", { method: "PUT", json: patch });
@@ -974,16 +1331,33 @@
     const tbody = $("providers-tbody");
     clear(tbody);
     if (!list.length) {
-      tbody.appendChild(el("tr", {}, [el("td", { colspan: "4", class: "muted", text: "No providers configured." })]));
+      tbody.appendChild(el("tr", {}, [el("td", { colspan: "5", class: "muted", text: "No providers configured." })]));
     } else {
       for (const p of list) {
         const tier = [p.cost_tier || (p.local ? "local" : "cloud"), p.local ? "local" : ""].filter((v, i, arr) => v && arr.indexOf(v) === i).join(" • ");
         const notes = [p.skipped_reason || "", p.trains_on_free_tier ? "trains on free tier" : ""].filter(Boolean).join(" • ");
+        const isDisabled = String(p.skipped_reason || "").toLowerCase().includes("disabled");
+        const nextEnabled = isDisabled || !p.active;
         tbody.appendChild(el("tr", {}, [
           el("td", { text: p.name || "" }),
           el("td", { text: tier }),
           el("td", {}, [el("span", { class: badgeClass(p.active ? "active" : "off"), text: p.active ? "active" : "inactive" })]),
           el("td", { class: "muted", text: notes }),
+          el("td", {}, [
+            el("button", {
+              class: "btn btn-sm",
+              text: isDisabled ? "Enable" : "Disable",
+              onclick: uiAction(async () => {
+                await apiFetch("/api/v1/providers/toggle", {
+                  method: "POST",
+                  json: { provider: p.name, enabled: nextEnabled },
+                });
+                toast(`${p.name} ${nextEnabled ? "enabled" : "disabled"}`);
+                await loadWorkspaceView();
+                loadAgentModels();
+              }),
+            }),
+          ]),
         ]));
       }
     }
@@ -1020,23 +1394,35 @@
     const stbody = $("sources-tbody");
     clear(stbody);
     for (const s of slist.slice(0, 60)) {
+      const actions = [
+        el("button", {
+          class: "btn btn-sm",
+          text: "Test",
+          onclick: uiAction(async () => {
+            const res = await apiFetch("/api/v1/sources/test", { method: "POST", json: { id_or_url: s.id || s.endpoint_url } });
+            const out = $("discover-output");
+            out.classList.remove("hidden");
+            out.textContent = JSON.stringify(res, null, 2);
+          }),
+        }),
+      ];
+      if (s.status === "paused" || s.status === "pruned") {
+        actions.push(el("button", {
+          class: "btn btn-sm btn-primary",
+          text: "Resume",
+          onclick: uiAction(async () => {
+            await apiFetch("/api/v1/sources/resume", { method: "POST", json: { source_id: s.id } });
+            toast(`Resumed ${s.id}`);
+            await loadDiscoverView();
+          }),
+        }));
+      }
       stbody.appendChild(el("tr", {}, [
         el("td", { text: s.id || s.endpoint_url }),
         el("td", { text: s.adapter || "" }),
         el("td", {}, [el("span", { class: badgeClass(s.status), text: s.status || "active" })]),
         el("td", { text: typeof s.health_score === "number" ? s.health_score.toFixed(2) : "-" }),
-        el("td", {}, [
-          el("button", {
-            class: "btn btn-sm",
-            text: "Test",
-            onclick: uiAction(async () => {
-              const res = await apiFetch("/api/v1/sources/test", { method: "POST", json: { id_or_url: s.id || s.endpoint_url } });
-              const out = $("discover-output");
-              out.classList.remove("hidden");
-              out.textContent = JSON.stringify(res, null, 2);
-            }),
-          }),
-        ]),
+        el("td", {}, [el("div", { class: "btn-group" }, actions)]),
       ]));
     }
 
@@ -1160,8 +1546,8 @@
 
     panel.appendChild(el("div", { class: "stack-list" }, [
       renderMeterRow("Total Score", ev.score_total || 0, 100, (ev.score_total || 0) >= 70 ? "ok" : ((ev.score_total || 0) >= 50 ? "warn" : "err")),
-      renderMeterRow("BM25F Text", br.bm25f_text || 0, 40),
-      renderMeterRow("Skill DAG", br.skill_dag_coverage || 0, 35),
+      renderMeterRow("BM25F Text", br.bm25f_text || 0, 1),
+      renderMeterRow("Skill DAG", br.skill_dag_coverage || 0, 1),
       renderMeterRow("Seniority", br.seniority_fit || 0, 1),
       renderMeterRow("Timezone", br.timezone_fit || 0, 1),
       renderMeterRow("Compensation", br.compensation_fit || 0, 1),
@@ -1665,7 +2051,164 @@
     }
   }
 
-  // --- VIEW 4: HELP & CLI CATALOG ---
+  // --- VIEW 4: PROCESS LOGS EXPLORER ---
+  function clearLogsPollTimer() {
+    if (state.logsPollTimer) {
+      clearTimeout(state.logsPollTimer);
+      state.logsPollTimer = null;
+    }
+  }
+
+  async function loadLogsView() {
+    clearLogsPollTimer();
+    const badge = $("logs-level-badge");
+    if (badge) badge.textContent = `JOBMATE_LOG_LEVEL: ${state.health.log_level || "info"}`;
+    const res = await apiFetch("/api/v1/logs/categories");
+    if (res.log_level && badge) badge.textContent = `JOBMATE_LOG_LEVEL: ${res.log_level}`;
+    const cats = res.categories || [];
+    const box = $("logs-categories-list");
+    clear(box);
+    if (!cats.length) {
+      box.appendChild(el("div", { class: "muted small", text: "No process logs recorded yet." }));
+      clear($("logs-runs-list"));
+      clear($("logs-entries-list"));
+      $("logs-run-meta").textContent = "Run a KB collect, mining, discovery, evaluate, or batch operation to generate logs.";
+      return;
+    }
+    if (!state.logsCategory || !cats.some((c) => c.category === state.logsCategory)) {
+      state.logsCategory = cats[0].category;
+      state.logsRunID = "";
+    }
+    for (const c of cats) {
+      const badges = [el("span", { class: "badge info", text: `${c.run_count || 0} run(s)` })];
+      if (c.recent_errors > 0) badges.push(el("span", { class: "badge err", text: `${c.recent_errors} err` }));
+      else if (c.recent_warnings > 0) badges.push(el("span", { class: "badge warn", text: `${c.recent_warnings} warn` }));
+      box.appendChild(el("div", {
+        class: "list-card clickable" + (state.logsCategory === c.category ? " selected" : ""),
+        onclick: () => {
+          state.logsCategory = c.category;
+          state.logsRunID = "";
+          loadLogsView().catch(() => {});
+        },
+      }, [
+        el("strong", { text: c.label || c.category }),
+        el("div", { class: "chip-wrap" }, badges),
+      ]));
+    }
+    await loadLogRuns(state.logsCategory);
+  }
+
+  async function loadLogRuns(category) {
+    $("logs-runs-heading").textContent = `Runs (${category})`;
+    const res = await apiFetch("/api/v1/logs/runs", { params: { category, limit: 50 } });
+    const runs = res.runs || [];
+    const box = $("logs-runs-list");
+    clear(box);
+    if (!runs.length) {
+      box.appendChild(el("div", { class: "muted small", text: "No runs found for this operation." }));
+      clear($("logs-entries-list"));
+      return;
+    }
+    if (!state.logsRunID || !runs.some((r) => r.run_id === state.logsRunID)) {
+      state.logsRunID = runs[0].run_id;
+    }
+    for (const r of runs) {
+      const when = r.started_at ? new Date(r.started_at).toLocaleString() : "";
+      const stCls = (r.status === "ok" || r.status === "completed") ? "ok" : ((r.status === "error" || r.status === "failed") ? "err" : (r.status === "completed_with_warnings" ? "warn" : "info"));
+      const totalEntries = (r.debug_count || 0) + (r.info_count || 0) + (r.warn_count || 0) + (r.error_count || 0);
+      const card = el("div", {
+        class: "list-card clickable" + (state.logsRunID === r.run_id ? " selected" : ""),
+        onclick: () => {
+          state.logsRunID = r.run_id;
+          document.querySelectorAll("#logs-runs-list .list-card").forEach((x) => x.classList.remove("selected"));
+          card.classList.add("selected");
+          loadLogRunDetail(r.run_id).catch(() => {});
+        },
+      }, [
+        el("div", { class: "inline-row space-between" }, [
+          el("span", { class: "small", text: when || r.run_id }),
+          el("span", { class: badgeClass(stCls), text: r.status || "completed" }),
+        ]),
+        el("div", { class: "muted small", text: `${totalEntries} entries • ${r.warn_count || 0}w / ${r.error_count || 0}e${r.duration_ms ? ` • ${r.duration_ms}ms` : ""}` }),
+        r.summary ? el("div", { class: "small muted", text: r.summary }) : null,
+      ]);
+      box.appendChild(card);
+    }
+    await loadLogRunDetail(state.logsRunID);
+  }
+
+  async function loadLogRunDetail(runID) {
+    clearLogsPollTimer();
+    const res = await apiFetch(`/api/v1/logs/runs/${encodeURIComponent(runID)}`, {
+      params: {
+        level: state.logsLevel,
+        stage: state.logsStage,
+        q: state.logsQuery,
+        limit: 500,
+      },
+    });
+    const meta = res.meta || {};
+    const entries = res.entries || [];
+    state.logsLastEntries = entries;
+
+    const stageSel = $("logs-stage-select");
+    if (stageSel) {
+      const stageSet = new Set(res.stages || []);
+      for (const e of entries) {
+        if (e.stage) stageSet.add(e.stage);
+      }
+      if (state.logsStage) stageSet.add(state.logsStage);
+      const stages = [...stageSet].sort();
+      const cur = state.logsStage;
+      clear(stageSel);
+      stageSel.appendChild(el("option", { value: "", text: "All stages" }));
+      for (const st of stages) {
+        stageSel.appendChild(el("option", { value: st, text: st, selected: st === cur }));
+      }
+    }
+
+    $("logs-run-meta").textContent = [
+      meta.title || meta.category || runID,
+      meta.status ? `status=${meta.status}` : "",
+      meta.duration_ms ? `${meta.duration_ms}ms` : "",
+      `${entries.length} shown`,
+      meta.summary || "",
+    ].filter(Boolean).join(" • ");
+
+    const list = $("logs-entries-list");
+    clear(list);
+    if (!entries.length) {
+      list.appendChild(el("div", { class: "muted small", text: "No log entries match the active filters." }));
+    } else {
+      for (const e of entries) {
+        const lvl = String(e.level || "info").toLowerCase();
+        const tsRaw = e.timestamp || e.ts;
+        const ts = tsRaw ? new Date(tsRaw).toLocaleTimeString() : "";
+        const children = [
+          el("div", { class: "log-entry-head" }, [
+            el("span", { class: "muted", text: ts }),
+            el("span", { class: badgeClass(lvl === "error" ? "err" : (lvl === "warn" ? "warn" : (lvl === "debug" ? "" : "info"))), text: lvl.toUpperCase() }),
+            e.stage ? el("span", { class: "chip", text: e.stage }) : null,
+          ]),
+          el("div", { class: "log-entry-msg", text: e.message || "" }),
+        ];
+        if (e.fields && Object.keys(e.fields).length) {
+          children.push(el("details", { class: "log-entry-fields" }, [
+            el("summary", { class: "muted small", text: "fields" }),
+            el("pre", { text: JSON.stringify(e.fields, null, 2) }),
+          ]));
+        }
+        list.appendChild(el("div", { class: `log-entry level-${lvl}` }, children));
+      }
+    }
+    if (meta.status === "running" && state.view === "logs" && state.logsRunID === runID) {
+      state.logsPollTimer = setTimeout(() => {
+        if (state.view === "logs" && state.logsRunID === runID) loadLogRunDetail(runID).catch(() => {});
+      }, 2000);
+    }
+  }
+
+  // --- VIEW 5: HELP & CLI CATALOG ---
   async function loadHelpView() {
     if (!state.catalog.commands.length) {
       state.catalog = await apiFetch("/api/v1/catalog");
@@ -1900,12 +2443,12 @@
       await loadWorkspaceView();
     }));
     $("btn-mine-now").addEventListener("click", uiAction(async () => {
-      const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: true, problems: true } });
+      setInlineProgress("mine", "Starting repository mining...", 0, 0, true, true);
+      const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: true, problems: true, async: true } });
       const out = $("mine-result");
       out.classList.remove("hidden");
       out.textContent = JSON.stringify(res, null, 2);
-      toast("Portfolio mining finished");
-      await loadWorkspaceView();
+      toast("Portfolio mining started");
     }));
     $("project-form").addEventListener("submit", uiAction(async (e) => {
       e.preventDefault();
@@ -1994,8 +2537,23 @@
       toast(msg);
       await loadDiscoverView();
     };
-    $("btn-run-discover").addEventListener("click", uiAction(() => runDiscoverAction("/api/v1/discover", {}, "Discover finished")));
-    $("btn-run-discover-web").addEventListener("click", uiAction(() => runDiscoverAction("/api/v1/sources/discover-web", { force: true }, "Web source refresh finished")));
+    $("btn-run-discover").addEventListener("click", uiAction(async () => {
+      setInlineProgress("discover", "Starting discovery...", 0, 0, true, true);
+      const force = $("discover-force-poll")?.checked || false;
+      const res = await apiFetch("/api/v1/discover", { method: "POST", json: { force, async: true } });
+      const out = $("discover-output");
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(res, null, 2);
+      toast(force ? "Force discovery started" : "Discovery started");
+    }));
+    $("btn-run-discover-web").addEventListener("click", uiAction(async () => {
+      setInlineProgress("discover", "Starting web source discovery...", 0, 0, true, true);
+      const res = await apiFetch("/api/v1/sources/discover-web", { method: "POST", json: { force: true, async: true } });
+      const out = $("discover-output");
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(res, null, 2);
+      toast("Web source discovery started");
+    }));
     $("btn-pull-packs").addEventListener("click", uiAction(() => {
       const payload = {};
       const url = $("pull-packs-url").value.trim();
@@ -2004,7 +2562,29 @@
       if (filePath) payload.file_path = filePath;
       return runDiscoverAction("/api/v1/sources/pull-packs", payload, "Registry packs pulled");
     }));
-    $("btn-run-evaluate").addEventListener("click", uiAction(() => runDiscoverAction("/api/v1/evaluate", {}, "Evaluation complete")));
+    $("btn-run-evaluate").addEventListener("click", uiAction(async () => {
+      setInlineProgress("discover", "Starting evaluation...", 0, 0, true, true);
+      const res = await apiFetch("/api/v1/evaluate", { method: "POST", json: { async: true } });
+      const out = $("discover-output");
+      out.classList.remove("hidden");
+      out.textContent = JSON.stringify(res, null, 2);
+      toast("Evaluation started");
+    }));
+    $("btn-discover-log-toggle").addEventListener("click", () => {
+      state.discoverLogCollapsed = !state.discoverLogCollapsed;
+      $("discover-log-box").classList.toggle("hidden", state.discoverLogCollapsed);
+      $("btn-discover-log-toggle").setAttribute("aria-expanded", String(!state.discoverLogCollapsed));
+      if (!state.discoverLogCollapsed) {
+        state.discoverLogUnread = 0;
+        $("discover-log-badge").classList.add("hidden");
+      }
+    });
+    $("btn-discover-log-clear").addEventListener("click", () => {
+      state.discoverLogEvents = [];
+      state.discoverLogUnread = 0;
+      $("discover-log-badge").classList.add("hidden");
+      renderDiscoverLog();
+    });
     $("btn-view-digest").addEventListener("click", uiAction(async () => {
       const dig = await apiFetch("/api/v1/digest", { params: { top: 10 } });
       renderDigest(dig);
@@ -2058,7 +2638,18 @@
     $("btn-filter-jobs").addEventListener("click", uiAction(loadDiscoverView));
 
     // Run & deliverables actions
+    $("btn-sse-collapse").addEventListener("click", () => {
+      state.sseCollapsed = !state.sseCollapsed;
+      $("sse-log").classList.toggle("hidden", state.sseCollapsed);
+      $("btn-sse-collapse").setAttribute("aria-expanded", String(!state.sseCollapsed));
+      if (!state.sseCollapsed) {
+        state.sseUnread = 0;
+        $("sse-unread-badge").classList.add("hidden");
+      }
+    });
+    $("run-apply-mode").addEventListener("change", syncRunApplyModeHint);
     $("btn-start-run").addEventListener("click", uiAction(async () => {
+      setInlineProgress("run", "Starting batch run...", 0, 0, true, true);
       const res = await apiFetch("/api/v1/run", {
         method: "POST",
         json: { apply_mode: $("run-apply-mode").value, unattended: true, async: true },
@@ -2143,6 +2734,81 @@
       toast(audit.passed ? "Audit passed" : "Audit found issues", !audit.passed);
     }));
 
+    // Workspace sub-tabs
+    document.querySelectorAll("#workspace-subtabs .subtab").forEach((b) => {
+      b.addEventListener("click", () => switchWorkspaceTab(b.dataset.wsTab));
+    });
+    switchWorkspaceTab(state.wsTab);
+
+    // Agent sidebar & pop-out modal
+    const toggleAgentRail = () => {
+      const cur = document.documentElement.getAttribute("data-agent-rail") === "collapsed";
+      setAgentRailCollapsed(!cur);
+    };
+    $("btn-agent-collapse").addEventListener("click", toggleAgentRail);
+    $("topbar-agent-pill").addEventListener("click", () => {
+      if (state.agentPoppedOut) {
+        closeAgentModal(true);
+      } else {
+        toggleAgentRail();
+      }
+    });
+    $("btn-agent-popout").addEventListener("click", openAgentModal);
+    $("agent-modal-close-btn").addEventListener("click", () => closeAgentModal(true));
+    $("agent-modal-dock-btn").addEventListener("click", () => closeAgentModal(true));
+    $("agent-modal").addEventListener("click", (e) => {
+      if (e.target === $("agent-modal")) closeAgentModal(true);
+    });
+    $("btn-agent-clear").addEventListener("click", () => {
+      state.agentCards.clear();
+      state.agentCardOrder = [];
+      const list = $("agent-stream-list");
+      clear(list);
+      list.appendChild(el("div", { class: "muted small", text: "Agent thoughts, streaming output, token stats, and errors appear here in real time." }));
+    });
+    $("btn-agent-apply-model").addEventListener("click", uiAction(async () => {
+      const mode = $("agent-mode-select").value;
+      const pinned = $("agent-model-select").value.trim();
+      const keepCheap = $("agent-keep-cheap").checked;
+      if (mode === "pinned" && !pinned) {
+        throw new Error("Pick a model before applying pinned mode");
+      }
+      const res = await apiFetch("/api/v1/providers/select", {
+        method: "POST",
+        json: { mode, pinned_model: mode === "pinned" ? pinned : "", force_cheap_for_trivial: keepCheap },
+      });
+      renderWorkspaceSettings(res);
+      toast(`AI mode updated: ${mode}${mode === "pinned" ? " (" + pinned + ")" : ""}`);
+    }));
+
+    // Process Logs Explorer bindings
+    $("btn-logs-refresh").addEventListener("click", uiAction(loadLogsView));
+    document.querySelectorAll("#logs-level-chips button").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.logsLevel = b.dataset.logLevel || "";
+        document.querySelectorAll("#logs-level-chips button").forEach((x) => x.classList.toggle("active", x === b));
+        if (state.logsRunID) loadLogRunDetail(state.logsRunID).catch(() => {});
+      });
+    });
+    $("logs-stage-select").addEventListener("change", (e) => {
+      state.logsStage = e.target.value;
+      if (state.logsRunID) loadLogRunDetail(state.logsRunID).catch(() => {});
+    });
+    $("logs-search-input").addEventListener("input", (e) => {
+      state.logsQuery = e.target.value.trim();
+      if (state.logsRunID) loadLogRunDetail(state.logsRunID).catch(() => {});
+    });
+    $("btn-logs-copy-jsonl").addEventListener("click", async () => {
+      const text = (state.logsLastEntries || []).map((e) => JSON.stringify(e)).join("\n");
+      if (!text) return toast("No log entries to copy", true);
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("Copied JSONL entries");
+      } catch {
+        toast("Clipboard unavailable", true);
+      }
+    });
+
     // Help search
     $("catalog-search").addEventListener("input", renderCatalog);
 
@@ -2177,6 +2843,7 @@
     document.addEventListener("keydown", (e) => {
       if (e.key === "Escape") {
         $("customize-modal").classList.add("hidden");
+        if (state.agentPoppedOut) closeAgentModal(true);
         return;
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2186,10 +2853,17 @@
       if (e.key === "1") switchView("workspace");
       else if (e.key === "2") switchView("discover");
       else if (e.key === "3") switchView("deliverables");
-      else if (e.key === "4") switchView("help");
+      else if (e.key === "4") switchView("logs");
+      else if (e.key === "5") switchView("help");
+      else if (e.key === "a") {
+        if (state.agentPoppedOut) closeAgentModal(true);
+        else setAgentRailCollapsed(document.documentElement.getAttribute("data-agent-rail") !== "collapsed");
+      }
       else if (e.key === "t") applyTheme(currentTheme() === "dark" ? "light" : "dark");
       else if (e.key === "/") {
-        const searchId = state.view === "discover" ? "job-filter-query" : (state.view === "help" ? "catalog-search" : "");
+        const searchId = state.view === "discover"
+          ? "job-filter-query"
+          : (state.view === "logs" ? "logs-search-input" : (state.view === "help" ? "catalog-search" : ""));
         if (searchId && $(searchId)) {
           e.preventDefault();
           $(searchId).focus();
@@ -2203,6 +2877,12 @@
     bindEvents();
     try {
       const h = await fetch("/api/v1/health").then((r) => r.json());
+      state.health = {
+        allow_full_auto: Boolean(h.allow_full_auto),
+        is_loopback: h.is_loopback !== false,
+        log_level: h.log_level || "info",
+      };
+      if ($("logs-level-badge")) $("logs-level-badge").textContent = `JOBMATE_LOG_LEVEL: ${state.health.log_level}`;
       if (h.default_user) {
         state.user = h.default_user;
         $("user-slug-input").value = h.default_user;
@@ -2215,6 +2895,7 @@
       $("logout-token-btn").classList.toggle("hidden", !state.token);
       connectSSE();
       refreshCurrentView();
+      loadAgentModels();
     } catch (err) {
       toast("Failed to connect to server: " + err.message, true);
     }

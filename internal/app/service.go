@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"sync"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/config"
@@ -75,6 +76,7 @@ type Options struct {
 }
 
 type Service struct {
+	mu                 sync.RWMutex
 	workspacesRoot     string
 	store              ports.Store
 	storeFactory       func(ctx context.Context, databaseURL string, maxConns int32) (ports.Store, error)
@@ -84,6 +86,7 @@ type Service struct {
 	seams              ComputeSeams
 	catalog            CommandCatalog
 	disableAIProviders bool
+	searchCache        *cachedSearchRouter
 }
 
 func NewService(opts Options) *Service {
@@ -118,32 +121,57 @@ func NewService(opts Options) *Service {
 
 func (s *Service) SetWorkspacesRoot(root string) {
 	if root != "" {
+		s.mu.Lock()
 		s.workspacesRoot = root
+		s.mu.Unlock()
 	}
+}
+
+func (s *Service) getWorkspacesRoot() string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.workspacesRoot
 }
 
 func (s *Service) SetEventSink(sink EventSink) {
 	if sink != nil {
+		s.mu.Lock()
 		s.events = sink
+		s.mu.Unlock()
+	}
+}
+
+func (s *Service) emitEvent(ev Event) {
+	s.mu.RLock()
+	sink := s.events
+	s.mu.RUnlock()
+	if sink != nil {
+		sink.Emit(ev)
 	}
 }
 
 func (s *Service) SetInteractor(interactor Interactor) {
 	if interactor != nil {
+		s.mu.Lock()
 		s.interactor = interactor
+		s.mu.Unlock()
 	}
 }
 
 func (s *Service) SetCommandCatalog(catalog CommandCatalog) {
+	s.mu.Lock()
 	s.catalog = catalog
+	s.mu.Unlock()
 }
 
 func (s *Service) GetCommandCatalog() CommandCatalog {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
 	return s.catalog
 }
 
 func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResult, error) {
-	ws, err := workspace.Resolve(s.workspacesRoot, userSlug)
+	ws, err := workspace.Resolve(s.getWorkspacesRoot(), userSlug)
 	if err != nil {
 		return InitResult{}, fmt.Errorf("init resolve workspace: %w", err)
 	}
@@ -206,7 +234,7 @@ func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResul
 		res.DBState = string(DBHealthOK)
 	}
 
-	s.events.Emit(Event{
+	s.emitEvent(Event{
 		Kind:      EventProgress,
 		Stage:     "init",
 		Message:   fmt.Sprintf("workspace ready for user %s", ws.UserSlug),
@@ -218,7 +246,7 @@ func (s *Service) InitWorkspace(ctx context.Context, userSlug string) (InitResul
 
 // GetStatus reports empty/missing workspaces separately from DB connectivity failures.
 func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult, error) {
-	ws, err := workspace.Resolve(s.workspacesRoot, userSlug)
+	ws, err := workspace.Resolve(s.getWorkspacesRoot(), userSlug)
 	if err != nil {
 		return StatusResult{}, fmt.Errorf("status resolve workspace: %w", err)
 	}

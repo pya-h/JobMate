@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -92,6 +93,7 @@ type DigestResult struct {
 // tri-state geopolitical triage, language detection, Skill-DAG coverage, and
 // section-weighted BM25F ranking with 0 LLM calls.
 func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts EvaluateOptions) (EvaluateResult, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "evaluate", "Job Evaluation & Ranking")
 	start := time.Now()
 	nowFn := opts.Now
 	if nowFn == nil {
@@ -101,18 +103,22 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return EvaluateResult{}, err
 	}
 	if err := ws.EnsureDirs(); err != nil {
+		logRun.Finish(err, "")
 		return EvaluateResult{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
 	compiled, kbErr := s.loadOrCompileKB(ctx, ws)
 	if kbErr != nil {
+		logRun.Warn("kb", fmt.Sprintf("continuing without compiled kb: %v", kbErr), nil)
 		s.emitWarning("evaluate", ws.UserSlug, fmt.Sprintf("continuing without compiled kb: %v", kbErr))
 	}
 
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
+		logRun.Warn("store", fmt.Sprintf("postgres unavailable, using local json: %v", dbErr), nil)
 		st = nil
 		owned = false
 	}
@@ -130,16 +136,28 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 	if len(jobs) == 0 {
 		jobs, err = s.loadStoredJobs(ctx, ws, st, userID, opts.Limit)
 		if err != nil {
+			logRun.Finish(err, "")
 			return EvaluateResult{}, err
 		}
 	}
 	if len(jobs) == 0 {
+		logRun.Info("empty", "no stored jobs to evaluate", nil)
+		logRun.Finish(nil, "0 jobs")
 		return EvaluateResult{
 			UserSlug:         ws.UserSlug,
 			RunID:            fmt.Sprintf("eval-%d", now.Unix()),
 			RejectedByReason: map[string]int{},
 		}, nil
 	}
+	logRun.Info("start", fmt.Sprintf("evaluating %d jobs", len(jobs)), map[string]any{"count": len(jobs)})
+	s.emitEvent(Event{
+		Kind:      EventProgress,
+		Stage:     "evaluate",
+		Message:   fmt.Sprintf("evaluating %d stored jobs", len(jobs)),
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"phase": "start", "current": 0, "total": len(jobs)},
+	})
 
 	packExt := loadLocalPackExtensions(ws)
 	opts.ExtraSkills = append(opts.ExtraSkills, packExt.Skills...)
@@ -198,6 +216,7 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 		return s.persistEvaluations(ctx, ws, st, userID, evals)
 	}
 	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, run); err != nil {
+		logRun.Finish(err, "")
 		return res, err
 	}
 
@@ -208,6 +227,19 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 		}
 	}
 	res.DurationMs = time.Since(start).Milliseconds()
+	logRun.Info("summary", fmt.Sprintf("evaluated=%d eligible=%d needs_research=%d ineligible=%d", res.JobsEvaluated, res.EligibleCount, res.NeedsResearchCnt, res.IneligibleCount), map[string]any{
+		"rejected_by_reason": res.RejectedByReason,
+		"duration_ms":        res.DurationMs,
+	})
+	s.emitEvent(Event{
+		Kind:      EventProgress,
+		Stage:     "evaluate",
+		Message:   fmt.Sprintf("evaluated %d jobs (%d eligible, %d needs research)", res.JobsEvaluated, res.EligibleCount, res.NeedsResearchCnt),
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"phase": "done", "current": res.JobsEvaluated, "total": res.JobsEvaluated},
+	})
+	logRun.Finish(nil, fmt.Sprintf("evaluated=%d eligible=%d needs_research=%d ineligible=%d", res.JobsEvaluated, res.EligibleCount, res.NeedsResearchCnt, res.IneligibleCount))
 	return res, nil
 }
 
@@ -249,6 +281,7 @@ func EvaluateBatch(
 	triageCfg := filter.TriageConfig{
 		ResidenceCountry:            firstNonEmptyStr(cfg.Filters.Location.ResidenceCountry, kb.Identity.ResidenceCountry),
 		CitizenshipCountries:        kb.Identity.CitizenshipCountries,
+		AllowedRegions:              cfg.Filters.Location.AllowedRegions,
 		RequiresEOROrContractor:     cfg.Filters.Location.RequiresEOROrContractor,
 		PrimaryTitles:               cfg.Filters.PrimaryTitles,
 		PlanBTitles:                 cfg.Filters.PlanBTitles,
@@ -446,11 +479,8 @@ func EvaluateBatch(
 			SponsorRegistryHits: tr.SponsorRegistryHits,
 			EvaluatedAt:         now,
 		}
-		reqCov := mustSkillLists[i]
-		optCov := optSkillLists[i]
-		if len(reqCov) == 0 && len(optCov) == 0 {
-			reqCov = tr.ExtractedSkills
-		}
+		reqCov := candidates[i].Skills
+		optCov := candidates[i].OptionalSkills
 		cov := dag.ScoreCoverage(userSkills, reqCov, optCov)
 		matched := make([]string, 0, len(cov.Matched))
 		for k := range cov.Matched {
@@ -687,6 +717,18 @@ func (s *Service) loadStoredJobs(ctx context.Context, ws workspace.Paths, st por
 	if err := json.Unmarshal(raw, &jobs); err != nil {
 		return nil, fmt.Errorf("decode jobs.json: %w", err)
 	}
+	// Sort newest-first so applying limit returns recent postings instead of oldest ones.
+	sort.SliceStable(jobs, func(i, j int) bool {
+		ti := jobs[i].FirstSeenAt
+		if jobs[i].PostedAt != nil && !jobs[i].PostedAt.IsZero() {
+			ti = *jobs[i].PostedAt
+		}
+		tj := jobs[j].FirstSeenAt
+		if jobs[j].PostedAt != nil && !jobs[j].PostedAt.IsZero() {
+			tj = *jobs[j].PostedAt
+		}
+		return ti.After(tj)
+	})
 	if limit > 0 && len(jobs) > limit {
 		jobs = jobs[:limit]
 	}
@@ -806,10 +848,12 @@ func loadCachedCanaryOK(stateDir string, job domain.NormalizedJob, now time.Time
 	return nil
 }
 
+var reInternWord = regexp.MustCompile(`\b(?:intern|internship|trainee)\b`)
+
 func seniorityRank(title string) int {
 	t := strings.ToLower(title)
 	switch {
-	case strings.Contains(t, "intern") || strings.Contains(t, "trainee"):
+	case reInternWord.MatchString(t):
 		return 1
 	case strings.Contains(t, "junior") || strings.Contains(t, "entry") || strings.Contains(t, "associate"):
 		return 2

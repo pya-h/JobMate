@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/bench"
@@ -20,12 +21,23 @@ import (
 )
 
 type ProviderInfo struct {
-	Name             string `json:"name"`
-	Local            bool   `json:"local"`
-	CostTier         string `json:"cost_tier"`
-	TrainsOnFreeTier bool   `json:"trains_on_free_tier"`
-	SkippedReason    string `json:"skipped_reason,omitempty"`
-	Active           bool   `json:"active"`
+	Name             string   `json:"name"`
+	Local            bool     `json:"local"`
+	CostTier         string   `json:"cost_tier"`
+	TrainsOnFreeTier bool     `json:"trains_on_free_tier"`
+	SkippedReason    string   `json:"skipped_reason,omitempty"`
+	Active           bool     `json:"active"`
+	ConfiguredModels []string `json:"configured_models,omitempty"`
+}
+
+// ProviderModelsView holds discovered and configured models for a single provider.
+type ProviderModelsView struct {
+	Provider string               `json:"provider"`
+	Local    bool                 `json:"local"`
+	CostTier string               `json:"cost_tier"`
+	Active   bool                 `json:"active"`
+	Models   []provider.ModelInfo `json:"models"`
+	Error    string               `json:"error,omitempty"`
 }
 
 func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []ProviderInfo, []string) {
@@ -67,11 +79,15 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 		if name == "openai" && costTier == "" {
 			costTier = "paid"
 		}
+		configuredModels := make([]string, 0, len(pc.Models)+len(pc.ExtraModels))
+		configuredModels = append(configuredModels, pc.Models...)
+		configuredModels = append(configuredModels, pc.ExtraModels...)
 		pi := ProviderInfo{
 			Name:             name,
 			Local:            local,
 			CostTier:         costTier,
 			TrainsOnFreeTier: pc.TrainsOnFreeTier,
+			ConfiguredModels: configuredModels,
 		}
 		if !enabled {
 			pi.SkippedReason = "disabled or API key env unset"
@@ -266,6 +282,51 @@ func (s *Service) newAIRouterWithMode(userSlug string, cfg config.Config, mode d
 		OnStoreError: func(err error) {
 			s.emitWarning("ai", userSlug, fmt.Sprintf("ai store error: %v", err))
 		},
+		OnAgentEvent: func(ae router.AgentEvent) {
+			kind := EventAgentDelta
+			msg := ""
+			switch ae.Kind {
+			case "start":
+				kind = EventAgentStart
+				msg = fmt.Sprintf("%s:%s (%s)", ae.Provider, ae.Model, ae.Task)
+			case "thinking":
+				kind = EventAgentThinking
+				msg = ae.Text
+			case "delta":
+				kind = EventAgentDelta
+				msg = ae.Text
+			case "done":
+				kind = EventAgentDone
+				msg = fmt.Sprintf("%s:%s done (%dms, %d/%d tok)", ae.Provider, ae.Model, ae.LatencyMs, ae.TokensIn, ae.TokensOut)
+			case "error":
+				kind = EventAgentError
+				msg = ae.Error
+			}
+			s.emitEvent(Event{
+				Kind:      kind,
+				Stage:     ae.Task,
+				Message:   msg,
+				UserSlug:  userSlug,
+				Timestamp: time.Now().UTC(),
+				Data: map[string]any{
+					"call_id":       ae.CallID,
+					"kind":          ae.Kind,
+					"task":          ae.Task,
+					"tier":          ae.Tier,
+					"mode":          ae.Mode,
+					"provider":      ae.Provider,
+					"model":         ae.Model,
+					"text":          ae.Text,
+					"tokens_in":     ae.TokensIn,
+					"tokens_out":    ae.TokensOut,
+					"latency_ms":    ae.LatencyMs,
+					"cached":        ae.Cached,
+					"error_kind":    ae.ErrorKind,
+					"error":         ae.Error,
+					"will_fallback": ae.WillFallback,
+				},
+			})
+		},
 		UserID: userID,
 		RunID:  runID,
 	}
@@ -332,18 +393,19 @@ func (s *Service) BenchProviders(ctx context.Context, userSlug string) ([]bench.
 
 // AIStatsSummary aggregates provider readiness, today's token ledger, and humanizer learning counts.
 type AIStatsSummary struct {
-	UserSlug         string `json:"user_slug"`
-	AIMode           string `json:"ai_mode"`
-	PinnedModel      string `json:"pinned_model,omitempty"`
-	CouncilEnabled   bool   `json:"council_enabled"`
-	CouncilTrigger   string `json:"council_trigger"`
-	ActiveProviders  int    `json:"active_providers"`
-	TotalProviders   int    `json:"total_providers"`
-	CallsToday       int    `json:"calls_today"`
-	CloudTokensToday int64  `json:"cloud_tokens_today"`
-	LocalTokensToday int64  `json:"local_tokens_today"`
-	LearnedTells     int    `json:"learned_tells"`
-	DBConnected      bool   `json:"db_connected"`
+	UserSlug             string `json:"user_slug"`
+	AIMode               string `json:"ai_mode"`
+	PinnedModel          string `json:"pinned_model,omitempty"`
+	ForceCheapForTrivial bool   `json:"force_cheap_for_trivial"`
+	CouncilEnabled       bool   `json:"council_enabled"`
+	CouncilTrigger       string `json:"council_trigger"`
+	ActiveProviders      int    `json:"active_providers"`
+	TotalProviders       int    `json:"total_providers"`
+	CallsToday           int    `json:"calls_today"`
+	CloudTokensToday     int64  `json:"cloud_tokens_today"`
+	LocalTokensToday     int64  `json:"local_tokens_today"`
+	LearnedTells         int    `json:"learned_tells"`
+	DBConnected          bool   `json:"db_connected"`
 }
 
 func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSummary, error) {
@@ -359,13 +421,14 @@ func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSumma
 		}
 	}
 	out := AIStatsSummary{
-		UserSlug:        ws.UserSlug,
-		AIMode:          string(cfg.AI.Mode),
-		PinnedModel:     cfg.AI.PinnedModel,
-		CouncilEnabled:  cfg.AI.Council.Enabled,
-		CouncilTrigger:  string(cfg.AI.Council.Trigger),
-		ActiveProviders: activeCnt,
-		TotalProviders:  len(infos),
+		UserSlug:             ws.UserSlug,
+		AIMode:               string(cfg.AI.Mode),
+		PinnedModel:          cfg.AI.PinnedModel,
+		ForceCheapForTrivial: cfg.AI.ForceCheapForTrivial,
+		CouncilEnabled:       cfg.AI.Council.Enabled,
+		CouncilTrigger:       string(cfg.AI.Council.Trigger),
+		ActiveProviders:      activeCnt,
+		TotalProviders:       len(infos),
 	}
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil || st == nil {
@@ -393,4 +456,164 @@ func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSumma
 		}
 	}
 	return out, nil
+}
+
+// ListProviderModels queries active providers concurrently for live models,
+// falling back to configured models on error while surfacing error details.
+func (s *Service) ListProviderModels(ctx context.Context, userSlug, providerFilter string) ([]ProviderModelsView, error) {
+	_, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return nil, err
+	}
+	provs, infos, _ := s.BuildProviders(cfg)
+	filter := strings.ToLower(strings.TrimSpace(providerFilter))
+
+	infoByName := make(map[string]ProviderInfo, len(infos))
+	for _, info := range infos {
+		infoByName[info.Name] = info
+	}
+
+	selected := make([]provider.Provider, 0, len(provs))
+	for _, p := range provs {
+		if filter != "" && !strings.EqualFold(p.Name(), filter) {
+			continue
+		}
+		selected = append(selected, p)
+	}
+
+	results := make([]ProviderModelsView, len(selected))
+	var wg sync.WaitGroup
+	for i, p := range selected {
+		wg.Add(1)
+		go func(idx int, prov provider.Provider) {
+			defer wg.Done()
+			pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			models, lErr := prov.ListModels(pCtx)
+			view := ProviderModelsView{
+				Provider: prov.Name(),
+				Local:    prov.IsLocal(),
+				CostTier: prov.CostTier(),
+				Active:   true,
+				Models:   models,
+			}
+			if lErr != nil {
+				view.Error = lErr.Error()
+				if info, ok := infoByName[prov.Name()]; ok {
+					for _, cm := range info.ConfiguredModels {
+						view.Models = append(view.Models, provider.ModelInfo{ID: cm, Provider: prov.Name(), IsFree: prov.IsLocal()})
+					}
+				}
+			}
+			if view.Models == nil {
+				view.Models = []provider.ModelInfo{}
+			}
+			results[idx] = view
+		}(i, p)
+	}
+	wg.Wait()
+	return results, nil
+}
+
+// SelectAIModel persists AI routing mode, pinned model, and force_cheap_for_trivial
+// and broadcasts an EventAgentConfig update to connected UI clients.
+func (s *Service) SelectAIModel(ctx context.Context, userSlug, mode, pinnedModel string, forceCheap *bool) (WorkspaceSettingsView, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	switch m {
+	case "offline":
+		m = string(domain.AIModeOfflineLocalOnly)
+	case "":
+		if strings.TrimSpace(pinnedModel) != "" {
+			m = string(domain.AIModePinned)
+		} else {
+			m = string(domain.AIModeAuto)
+		}
+	}
+	pm := strings.TrimSpace(pinnedModel)
+	patch := WorkspaceSettingsPatch{
+		AIMode:               &m,
+		PinnedModel:          &pm,
+		ForceCheapForTrivial: forceCheap,
+	}
+	view, err := s.UpdateWorkspaceSettings(ctx, userSlug, patch)
+	if err != nil {
+		return WorkspaceSettingsView{}, err
+	}
+	s.emitEvent(Event{
+		Kind:      EventAgentConfig,
+		Stage:     "ai",
+		Message:   fmt.Sprintf("AI mode=%s model=%s", view.AIMode, view.PinnedModel),
+		UserSlug:  userSlug,
+		Timestamp: time.Now().UTC(),
+		Data: map[string]any{
+			"ai_mode":                 view.AIMode,
+			"pinned_model":            view.PinnedModel,
+			"force_cheap_for_trivial": view.ForceCheapForTrivial,
+		},
+	})
+	return view, nil
+}
+
+// SetProviderEnabled toggles a built-in provider's enabled flag in config.toml.
+func (s *Service) SetProviderEnabled(ctx context.Context, userSlug, providerName string, enabled bool) ([]ProviderInfo, error) {
+	name := strings.ToLower(strings.TrimSpace(providerName))
+	if name == "" {
+		return nil, domain.NewError(domain.ErrKindValidationFailed, "app.SetProviderEnabled", "provider name required", domain.ErrValidationFailed)
+	}
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return nil, err
+	}
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil {
+		st = nil
+		owned = false
+	}
+	if owned && st != nil {
+		defer st.Close()
+	}
+	var userID int64
+	if st != nil {
+		if u, uErr := st.EnsureUser(ctx, ws.UserSlug); uErr == nil {
+			userID = u.ID
+		} else {
+			st = nil
+		}
+	}
+	var infos []ProviderInfo
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		wsL, cfgL, rErr := s.resolveUserAndConfig(userSlug)
+		if rErr != nil {
+			return rErr
+		}
+		pc, exists := cfgL.AI.Providers[name]
+		if !exists {
+			return domain.NewError(domain.ErrKindNotFound, "app.SetProviderEnabled", fmt.Sprintf("unknown provider %q", name), domain.ErrNotFound)
+		}
+		pc.Enabled = enabled
+		cfgL.AI.Providers[name] = pc
+		if err := cfgL.Validate(); err != nil {
+			return fmt.Errorf("invalid config after toggling provider: %w", err)
+		}
+		if err := wsL.EnsureDirs(); err != nil {
+			return fmt.Errorf("ensure workspace dirs: %w", err)
+		}
+		if err := atomicWriteFile(wsL.ConfigFile, []byte(cfgL.RenderStarterTOML()), 0o600); err != nil {
+			return fmt.Errorf("write config: %w", err)
+		}
+		_, infos, _ = s.BuildProviders(cfgL)
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	s.emitEvent(Event{
+		Kind:      EventAgentConfig,
+		Stage:     "ai",
+		Message:   fmt.Sprintf("provider %s enabled=%t", name, enabled),
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"provider": name, "enabled": enabled},
+	})
+	return infos, nil
 }

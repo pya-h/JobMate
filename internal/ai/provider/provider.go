@@ -17,14 +17,22 @@ type ModelInfo struct {
 	ContextWindow int    `json:"context_window,omitempty"`
 }
 
+// StreamChunk delivers incremental reasoning or assistant output during streaming generation.
+type StreamChunk struct {
+	Kind string `json:"kind"` // "thinking" or "delta"
+	Text string `json:"text"`
+}
+
 type GenerateRequest struct {
-	Tier        domain.TaskTier `json:"tier"`
-	Model       string          `json:"model,omitempty"`
-	System      string          `json:"system,omitempty"`
-	Prompt      string          `json:"prompt"`
-	JSONSchema  []byte          `json:"json_schema,omitempty"`
-	MaxTokens   int             `json:"max_tokens,omitempty"`
-	Temperature float64         `json:"temperature,omitempty"`
+	Tier        domain.TaskTier   `json:"tier"`
+	Task        string            `json:"-"`
+	Model       string            `json:"model,omitempty"`
+	System      string            `json:"system,omitempty"`
+	Prompt      string            `json:"prompt"`
+	JSONSchema  []byte            `json:"json_schema,omitempty"`
+	MaxTokens   int               `json:"max_tokens,omitempty"`
+	Temperature float64           `json:"temperature,omitempty"`
+	OnStream    func(StreamChunk) `json:"-"`
 }
 
 type RateLimitSnapshot struct {
@@ -35,6 +43,7 @@ type RateLimitSnapshot struct {
 
 type GenerateResponse struct {
 	Text       string            `json:"text"`
+	Thinking   string            `json:"thinking,omitempty"`
 	Provider   string            `json:"provider"`
 	Model      string            `json:"model"`
 	TokensIn   int               `json:"tokens_in"`

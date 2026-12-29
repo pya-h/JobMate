@@ -73,6 +73,12 @@ func runServe(parentCtx context.Context, r *Runner, host string, port int, openB
 			}
 		}
 	}
+	if !allowFullAuto {
+		switch strings.ToLower(strings.TrimSpace(os.Getenv("JOBMATE_ALLOW_FULL_AUTO"))) {
+		case "1", "true", "yes":
+			allowFullAuto = true
+		}
+	}
 	srvCfg := api.ServerConfig{
 		Host:            host,
 		Port:            port,

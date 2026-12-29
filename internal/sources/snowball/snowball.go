@@ -36,7 +36,7 @@ func ExtractURLsFromText(text string) []string {
 }
 
 var ignoredSlugs = map[string]struct{}{
-	"v1": {}, "v2": {}, "v3": {}, "api": {}, "embed": {}, "jobs": {}, "careers": {},
+	"v1": {}, "v2": {}, "v3": {}, "api": {}, "embed": {}, "jobs": {}, "careers": {}, "j": {},
 	"search": {}, "widget": {}, "static": {}, "assets": {}, "favicon.ico": {},
 	"robots.txt": {}, "sitemap.xml": {}, "login": {}, "signup": {}, "privacy": {},
 	"terms": {}, "pricing": {}, "about": {}, "blog": {}, "docs": {}, "help": {},
@@ -84,17 +84,28 @@ func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
 	case host == "boards.greenhouse.io" || host == "job-boards.greenhouse.io":
 		if len(segs) >= 1 {
 			slug := segs[0]
-			if slug == "embed" && len(segs) >= 2 && segs[1] == "job_board" {
+			if slug == "embed" && len(segs) >= 2 && (segs[1] == "job_board" || segs[1] == "job_app") {
 				slug = u.Query().Get("for")
 			}
+			return makeSrc("greenhouse", slug, "https://boards-api.greenhouse.io/v1/boards/"+url.PathEscape(slug)+"/jobs?content=true")
+		}
+	case host == "boards-api.greenhouse.io":
+		// /v1/boards/{slug}/jobs
+		if len(segs) >= 3 && segs[0] == "v1" && segs[1] == "boards" {
+			slug := segs[2]
 			return makeSrc("greenhouse", slug, "https://boards-api.greenhouse.io/v1/boards/"+url.PathEscape(slug)+"/jobs?content=true")
 		}
 	case host == "boards.eu.greenhouse.io" || host == "job-boards.eu.greenhouse.io":
 		if len(segs) >= 1 {
 			slug := segs[0]
-			if slug == "embed" && len(segs) >= 2 && segs[1] == "job_board" {
+			if slug == "embed" && len(segs) >= 2 && (segs[1] == "job_board" || segs[1] == "job_app") {
 				slug = u.Query().Get("for")
 			}
+			return makeSrc("greenhouse", slug, "https://boards-api.eu.greenhouse.io/v1/boards/"+url.PathEscape(slug)+"/jobs?content=true")
+		}
+	case host == "boards-api.eu.greenhouse.io":
+		if len(segs) >= 3 && segs[0] == "v1" && segs[1] == "boards" {
+			slug := segs[2]
 			return makeSrc("greenhouse", slug, "https://boards-api.eu.greenhouse.io/v1/boards/"+url.PathEscape(slug)+"/jobs?content=true")
 		}
 	case host == "jobs.lever.co":
@@ -102,9 +113,20 @@ func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
 			slug := segs[0]
 			return makeSrc("lever", slug, "https://api.lever.co/v0/postings/"+url.PathEscape(slug)+"?mode=json")
 		}
+	case host == "api.lever.co":
+		// /v0/postings/{slug}
+		if len(segs) >= 3 && segs[0] == "v0" && segs[1] == "postings" {
+			slug := segs[2]
+			return makeSrc("lever", slug, "https://api.lever.co/v0/postings/"+url.PathEscape(slug)+"?mode=json")
+		}
 	case host == "jobs.eu.lever.co":
 		if len(segs) >= 1 {
 			slug := segs[0]
+			return makeSrc("lever", slug, "https://api.eu.lever.co/v0/postings/"+url.PathEscape(slug)+"?mode=json")
+		}
+	case host == "api.eu.lever.co":
+		if len(segs) >= 3 && segs[0] == "v0" && segs[1] == "postings" {
+			slug := segs[2]
 			return makeSrc("lever", slug, "https://api.eu.lever.co/v0/postings/"+url.PathEscape(slug)+"?mode=json")
 		}
 	case host == "jobs.ashbyhq.com":
@@ -112,14 +134,29 @@ func ExtractSource(rawURL, discoveredVia string) (registry.Source, bool) {
 			slug := segs[0]
 			return makeSrc("ashby", slug, "https://api.ashbyhq.com/posting-api/job-board/"+url.PathEscape(slug)+"?includeCompensation=true")
 		}
+	case host == "api.ashbyhq.com":
+		// /posting-api/job-board/{slug}
+		if len(segs) >= 3 && segs[0] == "posting-api" && segs[1] == "job-board" {
+			slug := segs[2]
+			return makeSrc("ashby", slug, "https://api.ashbyhq.com/posting-api/job-board/"+url.PathEscape(slug)+"?includeCompensation=true")
+		}
 	case host == "apply.workable.com":
 		if len(segs) >= 1 {
 			slug := segs[0]
+			if slug == "api" && len(segs) >= 4 && segs[2] == "accounts" {
+				slug = segs[3]
+			}
 			return makeSrc("workable", slug, "https://apply.workable.com/api/v3/accounts/"+url.PathEscape(slug)+"/jobs")
 		}
 	case host == "jobs.smartrecruiters.com":
 		if len(segs) >= 1 {
 			slug := segs[0]
+			return makeSrc("smartrecruiters", slug, "https://api.smartrecruiters.com/v1/companies/"+url.PathEscape(slug)+"/postings")
+		}
+	case host == "api.smartrecruiters.com":
+		// /v1/companies/{slug}/postings
+		if len(segs) >= 3 && segs[0] == "v1" && segs[1] == "companies" {
+			slug := segs[2]
 			return makeSrc("smartrecruiters", slug, "https://api.smartrecruiters.com/v1/companies/"+url.PathEscape(slug)+"/postings")
 		}
 	case strings.HasSuffix(host, ".recruitee.com"):

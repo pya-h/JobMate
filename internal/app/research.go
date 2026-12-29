@@ -55,9 +55,17 @@ type FormInspectResult struct {
 	FormSchemaHash string             `json:"form_schema_hash,omitempty"`
 }
 
+// cachedSearchRouter persists the active search.Router across requests with
+// matching config so daily quotas, cooldowns, and disabled flags stick.
+type cachedSearchRouter struct {
+	key    string
+	router *search.Router
+}
+
 // ResearchCompany builds and caches a per-fact-TTL CompanyIntelBrief via the
 // local-first Search Router, go-trafilatura extraction, and BM25 pre-selection.
 func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string, opts ResearchOptions) (osint.ResearchResult, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "research", "Company OSINT: "+company)
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -66,9 +74,11 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return osint.ResearchResult{}, err
 	}
 	if err := ws.EnsureDirs(); err != nil {
+		logRun.Finish(err, "")
 		return osint.ResearchResult{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
 	slug := strings.TrimSpace(opts.CompanySlug)
@@ -78,6 +88,7 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
+		logRun.Warn("store", fmt.Sprintf("postgres unavailable: %v", dbErr), nil)
 		st = nil
 		owned = false
 	}
@@ -93,6 +104,8 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 
 	if !opts.ForceRefresh {
 		if cached, ok := s.loadCachedBrief(ctx, st, userID, ws.StateDir, slug); ok && osint.IsBriefFresh(cached, now) {
+			logRun.Info("cache", "using fresh cached company brief", map[string]any{"slug": slug})
+			logRun.Finish(nil, "cache hit")
 			return osint.ResearchResult{
 				Brief:    cached,
 				FactTTLs: osint.ComputeFactTTLs(cached.ResearchedAt),
@@ -144,18 +157,22 @@ func (s *Service) ResearchCompany(ctx context.Context, userSlug, company string,
 	}
 	res, err := osint.Research(ctx, sr, req)
 	if err != nil {
+		logRun.Finish(err, "")
 		return osint.ResearchResult{}, fmt.Errorf("research company: %w", err)
 	}
 
 	if err := s.saveCachedBrief(ctx, st, userID, ws.StateDir, res.Brief); err != nil {
+		logRun.Warn("persist", fmt.Sprintf("persist company brief failed: %v", err), nil)
 		s.emitWarning("research", ws.UserSlug, fmt.Sprintf("persist company brief failed: %v", err))
 	}
+	logRun.Finish(nil, fmt.Sprintf("backend=%s passages=%d ai_calls=%d council=%t", res.SearchBackend, len(res.Passages), res.AICalls, res.UsedCouncil))
 	return res, nil
 }
 
 // InspectForm executes progressive form capture, gate detection, pre-apply
 // country dropdown canary, and smart-answer matching with persistent caching.
 func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, opts FormInspectOptions) (FormInspectResult, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "form_inspect", "Form Inspect")
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -163,9 +180,11 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return FormInspectResult{}, err
 	}
 	if err := ws.EnsureDirs(); err != nil {
+		logRun.Finish(err, "")
 		return FormInspectResult{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
 	compiled, kbErr := s.loadOrCompileKB(ctx, ws)
@@ -198,7 +217,8 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 			if uErr := json.Unmarshal(raw, &cached); uErr == nil && len(cached.Schema.Fields) > 0 {
 				fresh := cached.Schema.CapturedAt.IsZero() || now.Sub(cached.Schema.CapturedAt) < osint.TTLCanaryDefault
 				if fresh {
-					matches := s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &cached, opts.CanaryOnly, "", "")
+					matches := s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &cached, opts.CanaryOnly, "", "", nil)
+					logRun.Finish(nil, fmt.Sprintf("cache hit fields=%d", len(cached.Schema.Fields)))
 					return FormInspectResult{
 						UserSlug:       ws.UserSlug,
 						CacheHit:       true,
@@ -219,6 +239,7 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 		Now:        nowFn,
 	})
 	if err != nil {
+		logRun.Finish(err, "")
 		return FormInspectResult{}, fmt.Errorf("inspect form: %w", err)
 	}
 
@@ -247,7 +268,7 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 		}
 	}
 
-	matches := s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, opts.CanaryOnly, "", "")
+	matches := s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, opts.CanaryOnly, "", "", nil)
 
 	// Persist capture cache for reuse across apply and triage.
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err == nil {
@@ -274,6 +295,7 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 		}
 	}
 
+	logRun.Finish(nil, fmt.Sprintf("layer=%s fields=%d capturability=%s", capRes.Schema.CaptureLayer, len(capRes.Schema.Fields), capRes.Schema.Capturability))
 	return FormInspectResult{
 		UserSlug:       ws.UserSlug,
 		CacheHit:       false,
@@ -286,28 +308,42 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 
 func (s *Service) buildSearchRouter(cfg config.Config) *search.Router {
 	offlineLocal := cfg.AI.Mode == domain.AIModeOfflineLocalOnly
+	searx := strings.TrimSpace(cfg.Search.SearXNGURL)
+	serper := strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv))
+	tavily := strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv))
+	brave := strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv))
+	cacheKey := fmt.Sprintf("off=%t|sx=%s|sp=%t|tv=%t|br=%t", offlineLocal, searx, serper != "", tavily != "", brave != "")
+
+	s.mu.RLock()
+	if s.searchCache != nil && s.searchCache.key == cacheKey && s.searchCache.router != nil {
+		rt := s.searchCache.router
+		s.mu.RUnlock()
+		return rt
+	}
+	s.mu.RUnlock()
+
 	var entries []search.ProviderEntry
-	if u := strings.TrimSpace(cfg.Search.SearXNGURL); u != "" && (!offlineLocal || isLoopbackURL(u)) {
+	if searx != "" && (!offlineLocal || isLoopbackURL(searx)) {
 		entries = append(entries, search.ProviderEntry{
-			Provider: discoverweb.SearXNGClient{BaseURL: u},
+			Provider: discoverweb.SearXNGClient{BaseURL: searx},
 		})
 	}
 	if !offlineLocal {
-		if key := strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv)); key != "" {
+		if serper != "" {
 			entries = append(entries, search.ProviderEntry{
-				Provider:   discoverweb.SerperClient{APIKey: key},
+				Provider:   discoverweb.SerperClient{APIKey: serper},
 				DailyLimit: 80,
 			})
 		}
-		if key := strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv)); key != "" {
+		if tavily != "" {
 			entries = append(entries, search.ProviderEntry{
-				Provider:   discoverweb.TavilyClient{APIKey: key},
+				Provider:   discoverweb.TavilyClient{APIKey: tavily},
 				DailyLimit: 30,
 			})
 		}
-		if key := strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv)); key != "" {
+		if brave != "" {
 			entries = append(entries, search.ProviderEntry{
-				Provider:   discoverweb.BraveClient{APIKey: key},
+				Provider:   discoverweb.BraveClient{APIKey: brave},
 				DailyLimit: 60,
 			})
 		}
@@ -316,7 +352,11 @@ func (s *Service) buildSearchRouter(cfg config.Config) *search.Router {
 			search.ProviderEntry{Provider: search.HNAlgoliaClient{}, DailyLimit: 100},
 		)
 	}
-	return search.NewRouter(search.Options{AllowJinaReader: !offlineLocal}, entries...)
+	rt := search.NewRouter(search.Options{AllowJinaReader: !offlineLocal}, entries...)
+	s.mu.Lock()
+	s.searchCache = &cachedSearchRouter{key: cacheKey, router: rt}
+	s.mu.Unlock()
+	return rt
 }
 
 func (s *Service) loadCachedBrief(ctx context.Context, st ports.Store, userID int64, stateDir, slug string) (domain.CompanyIntelBrief, bool) {
@@ -411,6 +451,7 @@ func (s *Service) classifyCapturedForm(
 	canaryOnly bool,
 	resumePDF string,
 	coverPDF string,
+	jobComp *domain.CompensationRange,
 ) []form.AnswerMatch {
 	if canaryOnly {
 		form.ClassifyAndSuggest(ctx, capRes, form.ClassifyOptions{
@@ -435,7 +476,7 @@ func (s *Service) classifyCapturedForm(
 		SolvedProblems:    solved,
 		MemoryStore:       st,
 		UserID:            userID,
-		SalarySuggestion:  plan.RecommendCompensation(cfg.Compensation, cfg.Answers, nil, ""),
+		SalarySuggestion:  plan.RecommendCompensation(cfg.Compensation, cfg.Answers, jobComp, ""),
 		HowDidYouHear:     plan.FormatHowDidYouHear(cfg.Answers.HowDidYouHear),
 		EEOPolicy:         cfg.Answers.EEOPolicy,
 		ResumePDFPath:     resumePDF,

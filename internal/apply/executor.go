@@ -251,8 +251,9 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 		}, nil
 	}
 
+	submitURL := firstNonEmpty(req.Capture.Schema.ApplyURL, req.ApplyURL)
 	submitFields := buildSubmitFields(req.Capture.Schema.Fields, req.ResumePDFPath, req.CoverPDFPath)
-	subRes, subErr := req.Submitter.SubmitForm(ctx, req.ApplyURL, submitFields)
+	subRes, subErr := req.Submitter.SubmitForm(ctx, submitURL, submitFields)
 	if subErr != nil {
 		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "MANUAL_HANDOFF", domain.BlockerSPA, subErr.Error(), prefill))
 		if hErr != nil {
@@ -292,6 +293,27 @@ func Execute(ctx context.Context, req Request) (Outcome, error) {
 			State:         domain.StateManualHandoff,
 			Blocker:       domain.BlockerEmailVerification,
 			BlockerDetail: subRes.ConfirmationMessage,
+			BundleDir:     pendingDir,
+			ReceiptPath:   receiptPath,
+			HandoffPath:   handoffPath,
+			Channel:       domain.ChannelManual,
+		}, nil
+	}
+
+	if subRes.AntiBotTriggered {
+		detail := firstNonEmpty(subRes.AssertionError, subRes.ConfirmationMessage)
+		if detail == "" {
+			detail = "anti-bot or CAPTCHA challenge triggered during submission"
+		}
+		handoffPath, hErr := WriteHandoff(pendingDir, makeHandoff(pendingDir, req, "MANUAL_HANDOFF", domain.BlockerAntiBot, detail, prefill))
+		if hErr != nil {
+			return Outcome{}, hErr
+		}
+		return Outcome{
+			Slug:          req.Slug,
+			State:         domain.StateManualHandoff,
+			Blocker:       domain.BlockerAntiBot,
+			BlockerDetail: detail,
 			BundleDir:     pendingDir,
 			ReceiptPath:   receiptPath,
 			HandoffPath:   handoffPath,

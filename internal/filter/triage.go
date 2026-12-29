@@ -14,6 +14,7 @@ import (
 type TriageConfig struct {
 	ResidenceCountry            string
 	CitizenshipCountries        []string
+	AllowedRegions              []string
 	RequiresEOROrContractor     bool
 	PrimaryTitles               []string
 	PlanBTitles                 []string
@@ -175,7 +176,7 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 		res.EligibilityNotes = append(res.EligibilityNotes, "cached company brief confirmed EOR/B2B contractor model")
 
 	case hasStrongWorldwideSignal(remHits) && !hasGeoCaution:
-		if cfg.DeepCountryRestrictionCheck && isAmbiguousLocation(job.LocationRaw, lowerFull) {
+		if cfg.DeepCountryRestrictionCheck && isAmbiguousLocation(job.LocationRaw, lowerFull, cfg.AllowedRegions) {
 			res.EligibilityStatus = domain.EligibilityNeedsDeepResearch
 			res.EligibilityNotes = append(res.EligibilityNotes, "worldwide cue present alongside regional ambiguity; verify jurisdiction")
 		} else {
@@ -183,7 +184,7 @@ func EvaluateTriage(ctx context.Context, in TriageInput, cfg TriageConfig, rdap 
 			res.EligibilityNotes = append(res.EligibilityNotes, "explicit worldwide/EOR/B2B signal without conflict")
 		}
 
-	case hasGeoCaution || isAmbiguousLocation(job.LocationRaw, lowerFull) || cfg.DeepCountryRestrictionCheck:
+	case hasGeoCaution || isAmbiguousLocation(job.LocationRaw, lowerFull, cfg.AllowedRegions) || cfg.DeepCountryRestrictionCheck:
 		res.EligibilityStatus = domain.EligibilityNeedsDeepResearch
 		if hasGeoCaution {
 			res.EligibilityNotes = append(res.EligibilityNotes, "sanctions/export-control cue requires deep OSINT research")
@@ -229,9 +230,20 @@ func hasStrongWorldwideSignal(hits []ports.LexiconMatch) bool {
 
 // isAmbiguousLocation checks cues such as "EMEA", "global", "remote (anywhere)",
 // or Web3/OSS companies that commonly differ on sanctions/contractor handling.
-func isAmbiguousLocation(locRaw, lowerFull string) bool {
-	loc := strings.ToLower(locRaw)
-	for _, cue := range []string{"emea", "global", "worldwide", "international", "anywhere", "apac", "latam", "europe", "distributed"} {
+// Explicit "Worldwide" / "Remote - Worldwide" locations (and user-allowed regions)
+// are not treated as ambiguous here when there is no geo-caution flag.
+func isAmbiguousLocation(locRaw, lowerFull string, allowedRegions []string) bool {
+	loc := strings.ToLower(strings.TrimSpace(locRaw))
+	for _, allowed := range allowedRegions {
+		a := strings.ToLower(strings.TrimSpace(allowed))
+		if a != "" && strings.Contains(loc, a) {
+			return false
+		}
+	}
+	if strings.Contains(loc, "worldwide") || strings.Contains(loc, "anywhere") {
+		return false
+	}
+	for _, cue := range []string{"emea", "global", "international", "apac", "latam", "europe", "distributed"} {
 		if strings.Contains(loc, cue) {
 			return true
 		}

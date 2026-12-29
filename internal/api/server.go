@@ -94,9 +94,17 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/catalog", s.handleCatalog)
 	apiMux.HandleFunc("GET /api/v1/events", s.handleEvents)
 	apiMux.HandleFunc("GET /api/v1/providers", s.handleListProviders)
+	apiMux.HandleFunc("GET /api/v1/providers/models", s.handleListProviderModels)
+	apiMux.HandleFunc("POST /api/v1/providers/select", s.handleSelectAIModel)
+	apiMux.HandleFunc("POST /api/v1/providers/toggle", s.handleToggleProvider)
 	apiMux.HandleFunc("GET /api/v1/ai/stats", s.handleAIStats)
 	apiMux.HandleFunc("POST /api/v1/providers/test", s.handleTestProviders)
 	apiMux.HandleFunc("POST /api/v1/providers/bench", s.handleBenchProviders)
+
+	// Process logs explorer.
+	apiMux.HandleFunc("GET /api/v1/logs/categories", s.handleListLogCategories)
+	apiMux.HandleFunc("GET /api/v1/logs/runs", s.handleListLogRuns)
+	apiMux.HandleFunc("GET /api/v1/logs/runs/{run_id}", s.handleGetLogRun)
 
 	// Workspace, KB & memory.
 	apiMux.HandleFunc("POST /api/v1/init", s.handleInit)
@@ -136,6 +144,7 @@ func (s *Server) buildHandler() http.Handler {
 	// Discovery, sources, evaluation & single-job pipeline.
 	apiMux.HandleFunc("GET /api/v1/sources", s.handleListSources)
 	apiMux.HandleFunc("POST /api/v1/sources", s.handleAddSource)
+	apiMux.HandleFunc("POST /api/v1/sources/resume", s.handleResumeSource)
 	apiMux.HandleFunc("POST /api/v1/sources/test", s.handleTestSource)
 	apiMux.HandleFunc("POST /api/v1/sources/discover-web", s.handleDiscoverWeb)
 	apiMux.HandleFunc("POST /api/v1/sources/pull-packs", s.handlePullPacks)

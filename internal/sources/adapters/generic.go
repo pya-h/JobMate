@@ -63,11 +63,12 @@ func (a genericAdapter) Fetch(ctx context.Context, src registry.Source, httpc *r
 			res.DriftDetected = true
 			canRepair := a.repairFn != nil && (src.Selectors.LastRepairAt == nil || now.Sub(*src.Selectors.LastRepairAt) >= repairCooldown)
 			if canRepair {
+				ts := now.UTC()
 				skeleton := CompactHTMLSkeleton(resp.Body, maxSkeletonRunes)
-				if proposed, ok, repErr := a.repairFn(ctx, src, skeleton); repErr == nil && ok && proposed.CardSelector != "" {
+				proposed, ok, repErr := a.repairFn(ctx, src, skeleton)
+				if repErr == nil && ok && proposed.CardSelector != "" {
 					repairedJobs, rFill := extractWithSelectors(src, resp.Body, proposed, now)
 					if len(repairedJobs) > 0 && rFill > fillRate {
-						ts := now.UTC()
 						proposed.LastRepairAt = &ts
 						proposed.AvgFillRate = rFill
 						proposed.ZeroYieldStreak = 0
@@ -78,7 +79,13 @@ func (a genericAdapter) Fetch(ctx context.Context, src registry.Source, httpc *r
 						for _, j := range repairedJobs {
 							res.DiscoveredURLs = append(res.DiscoveredURLs, j.ApplyURL)
 						}
+					} else {
+						sel.LastRepairAt = &ts
+						res.SelectorCache = &sel
 					}
+				} else {
+					sel.LastRepairAt = &ts
+					res.SelectorCache = &sel
 				}
 			}
 		}
@@ -90,11 +97,12 @@ func (a genericAdapter) Fetch(ctx context.Context, src registry.Source, httpc *r
 		res.DriftDetected = true
 		canRepair := a.repairFn != nil && (src.Selectors.LastRepairAt == nil || now.Sub(*src.Selectors.LastRepairAt) >= repairCooldown)
 		if canRepair {
+			ts := now.UTC()
 			skeleton := CompactHTMLSkeleton(resp.Body, maxSkeletonRunes)
-			if proposed, ok, repErr := a.repairFn(ctx, src, skeleton); repErr == nil && ok && proposed.CardSelector != "" {
+			proposed, ok, repErr := a.repairFn(ctx, src, skeleton)
+			if repErr == nil && ok && proposed.CardSelector != "" {
 				repairedJobs, rFill := extractWithSelectors(src, resp.Body, proposed, now)
 				if len(repairedJobs) > 0 && rFill >= driftMinFillRate {
-					ts := now.UTC()
 					proposed.LastRepairAt = &ts
 					proposed.AvgFillRate = rFill
 					proposed.ZeroYieldStreak = 0
@@ -107,6 +115,9 @@ func (a genericAdapter) Fetch(ctx context.Context, src registry.Source, httpc *r
 					return res, nil
 				}
 			}
+			sel := src.Selectors
+			sel.LastRepairAt = &ts
+			res.SelectorCache = &sel
 		}
 	}
 
@@ -116,17 +127,17 @@ func (a genericAdapter) Fetch(ctx context.Context, src registry.Source, httpc *r
 }
 
 func extractGenericHTML(src registry.Source, body []byte, now time.Time) ([]domain.NormalizedJob, float64) {
-	// 1. Single/multi JobPosting via JSON-LD / __NEXT_DATA__ via fetch package.
+	// 1. Multi-job JSON-LD ItemList / array first so board pages return all jobs instead of just the first.
+	if jobs := extractMultiJSONLDJobs(src, body, now); len(jobs) > 0 {
+		return jobs, 1.0
+	}
+
+	// 2. Single JobPosting via JSON-LD / __NEXT_DATA__ via fetch package.
 	if job, ok, err := fetch.ExtractJobFromHTMLWithURL(body, src.EndpointURL); err == nil && ok {
 		if job.ATSType == "jsonld" || job.ATSType == "next_data" {
 			job.SourceRefs = []domain.SourceRef{{SourceID: src.ID, URL: job.ApplyURL, SeenAt: now.UTC()}}
 			return []domain.NormalizedJob{job}, 1.0
 		}
-	}
-
-	// 2. Multi-job JSON-LD ItemList / array.
-	if jobs := extractMultiJSONLDJobs(src, body, now); len(jobs) > 0 {
-		return jobs, 1.0
 	}
 
 	// 3. Cached CSS selectors.

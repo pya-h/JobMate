@@ -467,10 +467,22 @@ func (a hnAlgoliaAdapter) Fetch(ctx context.Context, src registry.Source, httpc 
 	if err := json.Unmarshal(resp.Body, &search); err != nil {
 		return res, domain.NewError(domain.ErrKindValidationFailed, "hn_algolia", "invalid search json", err)
 	}
-	if len(search.Hits) == 0 || search.Hits[0].ObjectID == "" {
+	if len(search.Hits) == 0 {
 		return res, nil
 	}
-	storyID := search.Hits[0].ObjectID
+	storyID := ""
+	for _, h := range search.Hits {
+		if h.ObjectID != "" && strings.Contains(strings.ToLower(h.Title), "who is hiring") {
+			storyID = h.ObjectID
+			break
+		}
+	}
+	if storyID == "" {
+		storyID = search.Hits[0].ObjectID
+	}
+	if storyID == "" {
+		return res, nil
+	}
 	itemOrigin := "https://hn.algolia.com"
 	if su, err := url.Parse(src.EndpointURL); err == nil && su.Scheme != "" && su.Host != "" {
 		itemOrigin = su.Scheme + "://" + su.Host
@@ -500,7 +512,9 @@ func (a hnAlgoliaAdapter) Fetch(ctx context.Context, src registry.Source, httpc 
 		res.DiscoveredURLs = append(res.DiscoveredURLs, urls...)
 		company, title, loc := parseHNHeader(clean)
 		applyURL := fmt.Sprintf("https://news.ycombinator.com/item?id=%s", asStr(c.ID))
-		if len(urls) > 0 {
+		if preferred := pickPreferredATSURL(urls); preferred != "" {
+			applyURL = preferred
+		} else if len(urls) > 0 {
 			applyURL = urls[0]
 		}
 		job, ok := buildNormalizedJob(src, "hn_algolia", asStr(c.ID), title, company, applyURL, loc, clean, parseDateValue(c.CreatedAt), nil, nil, now)
@@ -511,6 +525,18 @@ func (a hnAlgoliaAdapter) Fetch(ctx context.Context, src registry.Source, httpc 
 	}
 	res.DiscoveredURLs = uniqueStrings(res.DiscoveredURLs)
 	return res, nil
+}
+
+func pickPreferredATSURL(urls []string) string {
+	for _, raw := range urls {
+		lower := strings.ToLower(raw)
+		for _, host := range []string{"greenhouse.io", "ashbyhq.com", "lever.co", "workable.com", "smartrecruiters.com", "recruitee.com", "personio.", "myworkdayjobs.com", "bamboohr.com", "breezy.hr", "pinpointhq.com"} {
+			if strings.Contains(lower, host) {
+				return raw
+			}
+		}
+	}
+	return ""
 }
 
 func cleanHTMLTextWithLinks(raw string) string {

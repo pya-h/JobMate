@@ -19,6 +19,7 @@ type WorkspaceSettingsView struct {
 	CoverLetterPolicy          string   `json:"cover_letter_policy"`
 	AIMode                     string   `json:"ai_mode"`
 	PinnedModel                string   `json:"pinned_model"`
+	ForceCheapForTrivial       bool     `json:"force_cheap_for_trivial"`
 	CouncilEnabled             bool     `json:"council_enabled"`
 	CouncilTrigger             string   `json:"council_trigger"`
 	MaxCandidatesPerRun        int      `json:"max_candidates_per_run"`
@@ -50,6 +51,7 @@ type WorkspaceSettingsPatch struct {
 	CoverLetterPolicy          *string  `json:"cover_letter_policy"`
 	AIMode                     *string  `json:"ai_mode"`
 	PinnedModel                *string  `json:"pinned_model"`
+	ForceCheapForTrivial       *bool    `json:"force_cheap_for_trivial"`
 	CouncilEnabled             *bool    `json:"council_enabled"`
 	CouncilTrigger             *string  `json:"council_trigger"`
 	MaxCandidatesPerRun        *int     `json:"max_candidates_per_run"`
@@ -146,6 +148,9 @@ func (s *Service) UpdateWorkspaceSettings(ctx context.Context, userSlug string, 
 		}
 		if patch.PinnedModel != nil {
 			cfg.AI.PinnedModel = strings.TrimSpace(*patch.PinnedModel)
+		}
+		if patch.ForceCheapForTrivial != nil {
+			cfg.AI.ForceCheapForTrivial = *patch.ForceCheapForTrivial
 		}
 		if patch.CouncilEnabled != nil {
 			cfg.AI.Council.Enabled = *patch.CouncilEnabled
@@ -276,6 +281,7 @@ func workspaceSettingsView(ws workspace.Paths, cfg config.Config) WorkspaceSetti
 		CoverLetterPolicy:          string(cfg.Automation.CoverLetterPolicy),
 		AIMode:                     string(cfg.AI.Mode),
 		PinnedModel:                cfg.AI.PinnedModel,
+		ForceCheapForTrivial:       cfg.AI.ForceCheapForTrivial,
 		CouncilEnabled:             cfg.AI.Council.Enabled,
 		CouncilTrigger:             string(cfg.AI.Council.Trigger),
 		MaxCandidatesPerRun:        cfg.Workspace.MaxCandidatesPerRun,

@@ -10,9 +10,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
+	"github.com/pya-h/JobMate/internal/applog"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -79,6 +81,7 @@ type DiscoverOptions struct {
 	MaxSources int
 	NoSnowball bool
 	NoRefresh  bool
+	Force      bool
 	HTTPClient *registry.Client
 	Runner     *adapters.Runner
 	Now        func() time.Time
@@ -145,10 +148,13 @@ func (s *Service) AddSource(ctx context.Context, userSlug, rawURL string, opts S
 		return ports.SourceRecord{}, domain.NewError(domain.ErrKindValidationFailed, "app.AddSource", "empty source url", nil)
 	}
 	var src registry.Source
-	if sb, ok := snowball.ExtractSource(rawURL, "user"); ok && opts.Adapter == "" {
+	if sb, ok := snowball.ExtractSource(rawURL, "user"); ok {
 		src = sb
 		src.Origin = registry.OriginUser
 		src.ID = "user:" + sb.Adapter + ":" + strings.TrimPrefix(sb.ID, "snowball:"+sb.Adapter+":")
+		if opts.Adapter != "" {
+			src.Adapter = strings.ToLower(strings.TrimSpace(opts.Adapter))
+		}
 		if opts.Name != "" {
 			src.Name = opts.Name
 		}
@@ -204,6 +210,55 @@ func (s *Service) AddSource(ctx context.Context, userSlug, rawURL string, opts S
 		return ports.SourceRecord{}, err
 	}
 	return rec, nil
+}
+
+// ResumeSource reactivates a paused or pruned source, resetting failure_count and
+// last_polled_at so the next discovery pass polls it again.
+func (s *Service) ResumeSource(ctx context.Context, userSlug, sourceID string) (ports.SourceRecord, error) {
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return ports.SourceRecord{}, err
+	}
+	sourceID = strings.TrimSpace(sourceID)
+	if sourceID == "" {
+		return ports.SourceRecord{}, domain.NewError(domain.ErrKindValidationFailed, "app.ResumeSource", "source_id required", nil)
+	}
+	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
+	if err != nil {
+		return ports.SourceRecord{}, err
+	}
+	if owned && st != nil {
+		defer st.Close()
+	}
+	var updated ports.SourceRecord
+	err = s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, func() error {
+		sources, lErr := s.loadSourcesWithStore(ctx, ws, cfg, st, userID)
+		if lErr != nil {
+			return lErr
+		}
+		found := false
+		for i := range sources {
+			if sources[i].ID == sourceID {
+				sources[i].Status = registry.StatusActive
+				sources[i].FailureCount = 0
+				sources[i].LastPolledAt = nil
+				if sources[i].HealthScore < 0.7 {
+					sources[i].HealthScore = 0.85
+				}
+				updated = sources[i]
+				found = true
+				break
+			}
+		}
+		if !found {
+			return domain.NewError(domain.ErrKindNotFound, "app.ResumeSource", "source not found: "+sourceID, domain.ErrNotFound)
+		}
+		return s.persistSources(ctx, ws, st, userID, sources)
+	})
+	if err != nil {
+		return ports.SourceRecord{}, err
+	}
+	return updated, nil
 }
 
 // TestSource probes a single source ID or URL live without mutating health history.
@@ -400,16 +455,19 @@ func (s *Service) PullRegistryPacks(ctx context.Context, userSlug string, opts P
 
 // DiscoverWebSources runs periodic search-driven discovery + dead-source pruning.
 func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts DiscoverWebOptions) (discoverweb.Report, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "discover_web", "Web Source Discovery")
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
 	}
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return discoverweb.Report{}, err
 	}
 	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
 	if err != nil {
+		logRun.Finish(err, "")
 		return discoverweb.Report{}, err
 	}
 	if owned && st != nil {
@@ -422,10 +480,20 @@ func (s *Service) DiscoverWebSources(ctx context.Context, userSlug string, opts 
 		if lErr != nil {
 			return lErr
 		}
+		logRun.Info("start", fmt.Sprintf("loaded %d existing sources", len(sourcesRecs)), map[string]any{"prune_only": opts.PruneOnly, "force": opts.Force})
 		var wErr error
 		report, _, wErr = s.discoverWebSourcesUnlocked(ctx, ws, cfg, st, userID, sourcesRecs, opts, nowFn)
 		return wErr
 	})
+	for _, e := range report.Errors {
+		logRun.Warn("search", e, nil)
+	}
+	logRun.Info("summary", fmt.Sprintf("candidates=%d promoted=%d rejected=%d pruned=%d", report.CandidatesFound, len(report.Promoted), len(report.Rejected), len(report.Pruned)), map[string]any{
+		"search_provider": report.SearchProvider,
+		"promoted":        report.Promoted,
+		"pruned":          report.Pruned,
+	})
+	logRun.Finish(err, fmt.Sprintf("promoted=%d rejected=%d pruned=%d", len(report.Promoted), len(report.Rejected), len(report.Pruned)))
 	return report, err
 }
 
@@ -537,6 +605,7 @@ func (s *Service) discoverWebSourcesUnlocked(
 // snowballs Type-B ATS slugs, deduplicates via 64-bit SimHash + 4-band LSH, and
 // persists updates.
 func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts DiscoverOptions) (DiscoverResult, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "discover", "Job Discovery")
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -545,9 +614,11 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return DiscoverResult{}, err
 	}
 	if err := ws.EnsureDirs(); err != nil {
+		logRun.Finish(err, "")
 		return DiscoverResult{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
 
@@ -555,12 +626,14 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 
 	st, owned, userID, err := s.openSourcesStore(ctx, ws, cfg)
 	if err != nil {
+		logRun.Finish(err, "")
 		return res, err
 	}
 	if owned && st != nil {
 		defer st.Close()
 	}
 
+	var aiCalls atomic.Int64
 	run := func() error {
 		sourcesRecs, lErr := s.loadSourcesWithStore(ctx, ws, cfg, st, userID)
 		if lErr != nil {
@@ -569,9 +642,13 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		// Optional periodic AI/search web refresh before polling when interval elapsed.
 		if !opts.NoRefresh && cfg.Discovery.WebSourceRefreshIntervalHours > 0 && s.resolveSearchProvider(cfg) != nil {
 			if s.webRefreshDue(ws, now, time.Duration(cfg.Discovery.WebSourceRefreshIntervalHours)*time.Hour) {
+				logRun.Info("web_refresh", "running periodic web source refresh", nil)
 				if wr, refreshed, wErr := s.discoverWebSourcesUnlocked(ctx, ws, cfg, st, userID, sourcesRecs, DiscoverWebOptions{Now: nowFn}, nowFn); wErr == nil {
 					res.WebRefresh = &wr
 					sourcesRecs = refreshed
+					logRun.Info("web_refresh", fmt.Sprintf("promoted=%d rejected=%d pruned=%d", len(wr.Promoted), len(wr.Rejected), len(wr.Pruned)), nil)
+				} else {
+					logRun.Warn("web_refresh", "periodic web source refresh failed", map[string]any{"error": wErr.Error()})
 				}
 			}
 		}
@@ -596,6 +673,7 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		if rt := s.buildRouter(ctx, ws, cfg, st, userID); rt != nil {
 			repairFn = func(rctx context.Context, src registry.Source, skeleton string) (registry.SelectorCache, bool, error) {
 				resp, gErr := rt.Generate(rctx, provider.GenerateRequest{
+					Task:      "selector_repair",
 					Tier:      domain.TierStandard,
 					System:    `Return ONLY compact JSON matching {"card_selector":"...","title_selector":"...","link_selector":"...","company_selector":"...","location_selector":"..."} for the job listing cards in this HTML skeleton.`,
 					Prompt:    fmt.Sprintf("URL: %s\n\n%s", src.EndpointURL, skeleton),
@@ -604,7 +682,7 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 				if gErr != nil {
 					return registry.SelectorCache{}, false, fmt.Errorf("selector repair generate: %w", gErr)
 				}
-				res.AICalls++
+				aiCalls.Add(1)
 				parsed, dErr := provider.DecodeStructuredJSON[registry.SelectorCache](resp.Text)
 				if dErr != nil {
 					return registry.SelectorCache{}, false, fmt.Errorf("decode selector repair json: %w", dErr)
@@ -656,12 +734,34 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 			if opts.MaxSources > 0 && len(dueSources) >= opts.MaxSources {
 				break
 			}
-			if len(filterSet) == 0 && !src.IsDue(now) {
+			if len(filterSet) == 0 && !opts.Force && !src.IsDue(now) {
+				res.SourcesSkipped++
+				continue
+			}
+			if opts.Force && src.Status != registry.StatusActive {
 				res.SourcesSkipped++
 				continue
 			}
 			dueSources = append(dueSources, src)
 		}
+
+		logRun.Info("plan", fmt.Sprintf("polling %d due sources (%d skipped, force=%t)", len(dueSources), res.SourcesSkipped, opts.Force), map[string]any{
+			"due":     len(dueSources),
+			"skipped": res.SourcesSkipped,
+			"force":   opts.Force,
+		})
+		s.emitEvent(Event{
+			Kind:      EventProgress,
+			Stage:     "discover",
+			Message:   fmt.Sprintf("starting discovery across %d sources (%d skipped)", len(dueSources), res.SourcesSkipped),
+			UserSlug:  ws.UserSlug,
+			Timestamp: time.Now().UTC(),
+			Data: map[string]any{
+				"phase":   "start",
+				"current": 0,
+				"total":   len(dueSources),
+			},
+		})
 
 		type pollJobResult struct {
 			src registry.Source
@@ -669,11 +769,50 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 			err error
 		}
 		pollResults := make([]pollJobResult, len(dueSources))
+		var completed atomic.Int64
+		var errCount atomic.Int64
+		var fetchedSoFar atomic.Int64
+		totalDue := len(dueSources)
+		reportPoll := func(sSrc registry.Source, fr adapters.FetchResult, fErr error) {
+			done := int(completed.Add(1))
+			if fErr != nil {
+				errCount.Add(1)
+				logRun.Warn("poll", fmt.Sprintf("%s failed: %v", sSrc.ID, fErr), map[string]any{"source_id": sSrc.ID, "adapter": sSrc.Adapter, "current": done, "total": totalDue})
+			} else if fr.NotModified {
+				logRun.Info("poll", fmt.Sprintf("%s not modified (304)", sSrc.ID), map[string]any{"source_id": sSrc.ID, "current": done, "total": totalDue})
+			} else {
+				fetchedSoFar.Add(int64(len(fr.Jobs)))
+				logRun.Info("poll", fmt.Sprintf("%s fetched %d jobs", sSrc.ID, len(fr.Jobs)), map[string]any{"source_id": sSrc.ID, "adapter": sSrc.Adapter, "jobs": len(fr.Jobs), "current": done, "total": totalDue})
+			}
+			msg := fmt.Sprintf("[%d/%d] %s: %d jobs", done, totalDue, sSrc.ID, len(fr.Jobs))
+			if fErr != nil {
+				msg = fmt.Sprintf("[%d/%d] %s: error (%v)", done, totalDue, sSrc.ID, fErr)
+			} else if fr.NotModified {
+				msg = fmt.Sprintf("[%d/%d] %s: not modified", done, totalDue, sSrc.ID)
+			}
+			s.emitEvent(Event{
+				Kind:      EventProgress,
+				Stage:     "discover",
+				Message:   msg,
+				UserSlug:  ws.UserSlug,
+				Timestamp: time.Now().UTC(),
+				Data: map[string]any{
+					"phase":        "poll",
+					"current":      done,
+					"total":        totalDue,
+					"source_id":    sSrc.ID,
+					"jobs_fetched": int(fetchedSoFar.Load()),
+					"errors":       int(errCount.Load()),
+				},
+			})
+		}
+
 		const maxConcurrentSourcePolls = 6
 		if opts.Limit > 0 || len(dueSources) <= 1 {
 			for i, src := range dueSources {
 				fr, fErr := runner.Fetch(ctx, src, httpc)
 				pollResults[i] = pollJobResult{src: src, fr: fr, err: fErr}
+				reportPoll(src, fr, fErr)
 				if opts.Limit > 0 && fErr == nil && len(fr.Jobs) >= opts.Limit {
 					pollResults = pollResults[:i+1]
 					break
@@ -684,17 +823,19 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 			var wg sync.WaitGroup
 			for i, src := range dueSources {
 				wg.Add(1)
-				go func(idx int, s registry.Source) {
+				go func(idx int, sSrc registry.Source) {
 					defer wg.Done()
 					select {
 					case sem <- struct{}{}:
 						defer func() { <-sem }()
 					case <-ctx.Done():
-						pollResults[idx] = pollJobResult{src: s, err: ctx.Err()}
+						pollResults[idx] = pollJobResult{src: sSrc, err: ctx.Err()}
+						reportPoll(sSrc, adapters.FetchResult{}, ctx.Err())
 						return
 					}
-					fr, fErr := runner.Fetch(ctx, s, httpc)
-					pollResults[idx] = pollJobResult{src: s, fr: fr, err: fErr}
+					fr, fErr := runner.Fetch(ctx, sSrc, httpc)
+					pollResults[idx] = pollJobResult{src: sSrc, fr: fr, err: fErr}
+					reportPoll(sSrc, fr, fErr)
 				}(i, src)
 			}
 			wg.Wait()
@@ -759,11 +900,22 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 			}
 		}
 		res.SnowballAdded = len(snowballed)
+		res.AICalls = int(aiCalls.Load())
 
 		saved, dups, _, samples := s.dedupAndPersistJobs(ctx, ws, st, userID, fetched, now)
 		res.UniqueJobsSaved = saved
 		res.DuplicatesMerged = dups
 		res.SampleJobs = samples
+
+		logRun.Info("persist", fmt.Sprintf("saved=%d duplicates=%d snowball=%d pruned=%d", saved, dups, res.SnowballAdded, res.SourcesPruned), map[string]any{
+			"fetched":   res.RawJobsFetched,
+			"saved":     saved,
+			"dups":      dups,
+			"snowball":  res.SnowballAdded,
+			"pruned":    res.SourcesPruned,
+			"ai_calls":  res.AICalls,
+			"err_count": len(res.Errors),
+		})
 
 		updatedRecs := make([]ports.SourceRecord, 0, len(byID))
 		for _, src := range byID {
@@ -773,16 +925,27 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 	}
 
 	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, run); err != nil {
+		logRun.Finish(err, "")
 		return res, err
 	}
 
-	s.events.Emit(Event{
+	applog.FromContext(ctx).Info("discover_done", fmt.Sprintf("polled=%d fetched=%d unique=%d dedup=%d snowball=%d pruned=%d", res.SourcesPolled, res.RawJobsFetched, res.UniqueJobsSaved, res.DuplicatesMerged, res.SnowballAdded, res.SourcesPruned), nil)
+	s.emitEvent(Event{
 		Kind:      EventProgress,
 		Stage:     "discover",
 		Message:   fmt.Sprintf("polled=%d fetched=%d unique=%d dedup=%d snowball=%d pruned=%d", res.SourcesPolled, res.RawJobsFetched, res.UniqueJobsSaved, res.DuplicatesMerged, res.SnowballAdded, res.SourcesPruned),
 		UserSlug:  ws.UserSlug,
 		Timestamp: now,
+		Data: map[string]any{
+			"phase":        "done",
+			"current":      res.SourcesPolled,
+			"total":        res.SourcesPolled,
+			"jobs_fetched": res.RawJobsFetched,
+			"unique_saved": res.UniqueJobsSaved,
+			"errors":       len(res.Errors),
+		},
 	})
+	logRun.Finish(nil, fmt.Sprintf("polled=%d fetched=%d saved=%d dups=%d errors=%d", res.SourcesPolled, res.RawJobsFetched, res.UniqueJobsSaved, res.DuplicatesMerged, len(res.Errors)))
 	return res, nil
 }
 
@@ -984,13 +1147,20 @@ func mergeConfigCustomSources(recs []ports.SourceRecord, cfg config.Config) []po
 			continue
 		}
 		ad := strings.ToLower(strings.TrimSpace(c.Adapter))
-		if ad == "" {
-			ad = adapters.InferAdapter(rawURL)
+		endpoint := rawURL
+		if sb, ok := snowball.ExtractSource(rawURL, "config"); ok {
+			endpoint = sb.EndpointURL
+			if ad == "" {
+				ad = sb.Adapter
+			}
 		}
-		id := "config:" + ad + ":" + slugToken(rawURL)
+		if ad == "" {
+			ad = adapters.InferAdapter(endpoint)
+		}
+		id := "config:" + ad + ":" + slugToken(endpoint)
 		name := strings.TrimSpace(c.Name)
 		if name == "" {
-			name = registry.HostOf(rawURL)
+			name = registry.HostOf(endpoint)
 		}
 		rec := registry.Source{
 			ID:               id,
@@ -998,7 +1168,7 @@ func mergeConfigCustomSources(recs []ports.SourceRecord, cfg config.Config) []po
 			Origin:           registry.OriginUser,
 			DiscoveredVia:    "config",
 			Adapter:          ad,
-			EndpointURL:      rawURL,
+			EndpointURL:      endpoint,
 			RefreshIntervalS: registry.DefaultBaseIntervalS,
 			HealthScore:      1.0,
 			Status:           registry.StatusActive,

@@ -206,6 +206,11 @@ func (r *Router) SearchWithMeta(ctx context.Context, query string, maxResults in
 			errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 			continue
 		}
+		if len(hits) == 0 {
+			// Zero-hit success fails over to the next provider so empty results don't mask real matches.
+			errs = append(errs, fmt.Sprintf("%s: 0 hits", name))
+			continue
+		}
 		r.mu.Lock()
 		r.lastProvider = name
 		r.mu.Unlock()

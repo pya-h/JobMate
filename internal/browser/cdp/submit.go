@@ -28,6 +28,7 @@ type SubmitResult struct {
 	ConfirmationURL     string `json:"confirmation_url,omitempty"`
 	ConfirmationMessage string `json:"confirmation_message,omitempty"`
 	EmailCodeRequired   bool   `json:"email_code_required"`
+	AntiBotTriggered    bool   `json:"anti_bot_triggered,omitempty"`
 	ReceiptPNG          []byte `json:"-"`
 	AssertionError      string `json:"assertion_error,omitempty"`
 }
@@ -248,6 +249,12 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		}
 	}
 
+	// Snapshot body text before click so confirmation checks match newly-appeared cues only.
+	preClickLower := ""
+	if preRes, pErr := page.Eval(`() => (document.body && document.body.innerText) ? document.body.innerText : ''`); pErr == nil {
+		preClickLower = strings.ToLower(preRes.Value.Str())
+	}
+
 	// Scope submit click to the form containing the first filled control to avoid
 	// triggering header/navigation search forms.
 	selJSON, mErr := json.Marshal(firstFormSelector)
@@ -259,8 +266,15 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		const firstEl = findControl(firstSel);
 		const targetForm = firstEl ? firstEl.closest('form') : null;
 		const scope = targetForm || document;
-		const btn = scope.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"]):not([type="reset"])') ||
-			document.querySelector('button[type="submit"], input[type="submit"], form button:not([type="button"]):not([type="reset"])');
+		const explicit = scope.querySelector('button[type="submit"], input[type="submit"]');
+		let btn = explicit;
+		if (!btn) {
+			const cands = Array.from(scope.querySelectorAll('button:not([type="button"]):not([type="reset"])'));
+			btn = cands.find(b => /submit|apply|send/i.test((b.textContent || '').trim())) || null;
+		}
+		if (!btn && !targetForm) {
+			btn = document.querySelector('button[type="submit"], input[type="submit"]');
+		}
 		if (!btn) return false;
 		btn.click();
 		return true;
@@ -269,19 +283,21 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		return SubmitResult{AssertionError: "submit button not found"}, nil
 	}
 
-	// Poll briefly (context-aware) for SPA or navigation confirmation states.
+	// Poll up to 8s (context-aware) for SPA or navigation confirmation states.
 	var (
 		finalURL = applyURL
 		bodyText string
 		lower    string
 		lowerURL string
+		invalid  string
 	)
-	deadline := time.Now().Add(2400 * time.Millisecond)
+	preLowerURL := strings.ToLower(applyURL)
+	deadline := time.Now().Add(8 * time.Second)
 	for {
 		select {
 		case <-opCtx.Done():
 			return SubmitResult{}, fmt.Errorf("wait after submit: %w", opCtx.Err())
-		case <-time.After(200 * time.Millisecond):
+		case <-time.After(250 * time.Millisecond):
 		}
 		if wErr := page.WaitLoad(); wErr != nil {
 			_ = wErr
@@ -296,7 +312,10 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		}
 		lower = strings.ToLower(bodyText)
 		lowerURL = strings.ToLower(finalURL)
-		if isEmailCodeState(lower) || isNegativeSubmitState(lowerURL, lower) || isConfirmedSubmitState(lowerURL, lower) {
+		if invRes, iErr := page.Eval(`() => { const el = document.querySelector('[aria-invalid="true"]'); return el ? (el.getAttribute('aria-label') || el.name || el.id || 'invalid field') : ''; }`); iErr == nil {
+			invalid = strings.TrimSpace(invRes.Value.Str())
+		}
+		if isEmailCodeState(lower) || isAntiBotSubmitState(lower) || isNegativeSubmitState(lowerURL, lower) || isNewConfirmedSubmitState(preLowerURL, lowerURL, preClickLower, lower) {
 			break
 		}
 		if !time.Now().Before(deadline) {
@@ -319,19 +338,34 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		}, nil
 	}
 
-	confirmed := !isNegativeSubmitState(lowerURL, lower) && isConfirmedSubmitState(lowerURL, lower)
+	if isAntiBotSubmitState(lower) {
+		return SubmitResult{
+			Submitted:           false,
+			ConfirmationURL:     finalURL,
+			AntiBotTriggered:    true,
+			ConfirmationMessage: "anti-bot verification required after submit",
+			AssertionError:      "captcha or human verification challenge appeared after submit",
+			ReceiptPNG:          pngBytes,
+		}, nil
+	}
+
+	confirmed := !isNegativeSubmitState(lowerURL, lower) && isNewConfirmedSubmitState(preLowerURL, lowerURL, preClickLower, lower)
 
 	msg := strings.TrimSpace(bodyText)
 	if len([]rune(msg)) > 200 {
 		msg = string([]rune(msg)[:200]) + "..."
 	}
 	if !confirmed {
+		errMsg := "no confirmation state observed after submit click"
+		if invalid != "" {
+			errMsg = fmt.Sprintf("validation error after submit click: %s", invalid)
+		}
 		return SubmitResult{
 			Submitted:           false,
 			ConfirmationURL:     finalURL,
 			ConfirmationMessage: msg,
 			ReceiptPNG:          pngBytes,
-			AssertionError:      "no confirmation state observed after submit click",
+			AssertionError:      errMsg,
 		}, nil
 	}
 	return SubmitResult{
@@ -340,6 +374,34 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		ConfirmationMessage: msg,
 		ReceiptPNG:          pngBytes,
 	}, nil
+}
+
+func isAntiBotSubmitState(lowerBody string) bool {
+	return strings.Contains(lowerBody, "please complete the captcha") ||
+		strings.Contains(lowerBody, "verify you are human") ||
+		strings.Contains(lowerBody, "i am not a robot")
+}
+
+func isNewConfirmedSubmitState(preLowerURL, lowerURL, preLowerBody, lowerBody string) bool {
+	if lowerURL != preLowerURL && isConfirmedSubmitState(lowerURL, "") {
+		return true
+	}
+	for _, cue := range []string{
+		"thank you for applying",
+		"thank you for your application",
+		"application received",
+		"application submitted",
+		"successfully submitted",
+		"thanks for applying",
+	} {
+		if strings.Contains(lowerBody, cue) && !strings.Contains(preLowerBody, cue) {
+			return true
+		}
+	}
+	if strings.Contains(lowerBody, "thank you") && !strings.Contains(preLowerBody, "thank you") {
+		return true
+	}
+	return false
 }
 
 func isEmailCodeState(lowerBody string) bool {

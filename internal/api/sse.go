@@ -11,9 +11,9 @@ import (
 )
 
 const (
-	sseBufferSize       = 64
+	sseBufferSize       = 256
 	sseHeartbeatSeconds = 15
-	sseHistorySize      = 50
+	sseHistorySize      = 120
 )
 
 type subscriber struct {
@@ -46,11 +46,14 @@ func (h *EventHub) Emit(ev app.Event) {
 		h.mu.Unlock()
 		return
 	}
-	if len(h.history) >= sseHistorySize {
-		copy(h.history, h.history[1:])
-		h.history[len(h.history)-1] = ev
-	} else {
-		h.history = append(h.history, ev)
+	// Keep replay buffer focused on lifecycle/config events rather than raw token chunks.
+	if ev.Kind != app.EventAgentDelta && ev.Kind != app.EventAgentThinking {
+		if len(h.history) >= sseHistorySize {
+			copy(h.history, h.history[1:])
+			h.history[len(h.history)-1] = ev
+		} else {
+			h.history = append(h.history, ev)
+		}
 	}
 	for sub := range h.subs {
 		if sub.userSlug != "" && sub.userSlug != ev.UserSlug {

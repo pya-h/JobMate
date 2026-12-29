@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
+	"github.com/pya-h/JobMate/internal/applog"
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -121,11 +122,13 @@ type kbAILanguage struct {
 }
 
 type kbAILinks struct {
-	GitHub    string `json:"github,omitempty"`
-	LinkedIn  string `json:"linkedin,omitempty"`
-	Portfolio string `json:"portfolio,omitempty"`
-	Website   string `json:"website,omitempty"`
-	X         string `json:"x,omitempty"`
+	GitHub           string   `json:"github,omitempty"`
+	AdditionalGitHub []string `json:"additional_github,omitempty"`
+	LinkedIn         string   `json:"linkedin,omitempty"`
+	Portfolio        string   `json:"portfolio,omitempty"`
+	Website          string   `json:"website,omitempty"`
+	X                string   `json:"x,omitempty"`
+	Custom           []string `json:"custom,omitempty"`
 }
 
 type kbAIProject struct {
@@ -177,12 +180,15 @@ type kbFileRef struct {
 // see the finalized data. Collection never fails because of AI problems:
 // errors are returned alongside partial results for the caller to warn about.
 func (s *Service) finalizeKBWithAI(ctx context.Context, ws workspace.Paths, cfg config.Config, st ports.Store, userID int64, res kb.CompileResult) (bool, error) {
-	// Nothing changed since the last compile: re-running the analysis would
-	// burn tokens for an identical result.
-	if res.WarmLoad && res.ChunksReparsed == 0 {
+	fState := loadKBFinalizeState(ws.StateDir)
+	hasFinalizeState := false
+	if _, err := os.Stat(filepath.Join(ws.StateDir, kbFinalizeStateFile)); err == nil {
+		hasFinalizeState = true
+	}
+	// Only skip on warm load when a previous finalize actually completed cleanly.
+	if res.WarmLoad && res.ChunksReparsed == 0 && hasFinalizeState {
 		return false, nil
 	}
-	fState := loadKBFinalizeState(ws.StateDir)
 	compHash := compiledViewHash(res.Compiled)
 	changedCount := 0
 	for rel, h := range res.Compiled.SourceHashes {
@@ -193,11 +199,12 @@ func (s *Service) finalizeKBWithAI(ctx context.Context, ws workspace.Paths, cfg 
 			changedCount++
 		}
 	}
-	if changedCount == 0 && compHash != "" && fState.CompiledHash == compHash {
+	if hasFinalizeState && changedCount == 0 && compHash != "" && fState.CompiledHash == compHash {
 		return false, nil
 	}
 	r := s.newAIRouter(ws.UserSlug, cfg, res.Compiled.Identity, st, userID, "")
 	if r == nil {
+		applog.FromContext(ctx).Info("collect", "skipping AI KB finalize (no active AI providers)", nil)
 		return false, nil // no AI providers configured; deterministic path only
 	}
 	return s.runKBFinalizeIncremental(ctx, ws, res.Compiled, r, &fState, true)
@@ -239,18 +246,41 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 		reviewFiles = append(reviewFiles, f)
 	}
 	batches, skipped := kbReviewBatches(reviewFiles)
+	logRun := applog.FromContext(ctx)
+	logRun.Info("kb_finalize", fmt.Sprintf("reviewing %d batch(es) (%d file(s) skipped by budget)", len(batches), skipped), map[string]any{
+		"batches":       len(batches),
+		"review_files":  len(reviewFiles),
+		"skipped_files": skipped,
+	})
 	if skipped > 0 {
 		s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("kb file review truncated: %d file(s) beyond review budget skipped", skipped))
 	}
-	for _, batch := range batches {
+	totalSteps := len(batches) + 1
+	for i, batch := range batches {
+		label := kbBatchLabel(batch)
+		s.emitEvent(Event{
+			Kind:      EventProgress,
+			Stage:     "collect",
+			Message:   fmt.Sprintf("ai kb review %d/%d: %s", i+1, totalSteps, label),
+			UserSlug:  ws.UserSlug,
+			Timestamp: time.Now().UTC(),
+			Data: map[string]any{
+				"phase":   "ai_finalize",
+				"current": i + 1,
+				"total":   totalSteps,
+				"label":   label,
+			},
+		})
 		payload, mErr := json.Marshal(kbFileReviewInput{CompiledIdentity: mergedIdentity, Files: batch})
 		if mErr != nil {
 			errs = append(errs, fmt.Errorf("encode kb file batch: %w", mErr))
+			logRun.Error("kb_finalize", "encode batch failed", mErr, map[string]any{"batch": label})
 			continue
 		}
 		review, gErr := runKBFinalizeCall(ctx, r, kbFileReviewSystemPrompt, payload, 2500)
 		if gErr != nil {
-			errs = append(errs, fmt.Errorf("review %s: %w", kbBatchLabel(batch), gErr))
+			errs = append(errs, fmt.Errorf("review %s: %w", label, gErr))
+			logRun.Warn("kb_finalize", "batch review failed", map[string]any{"batch": label, "error": gErr.Error()})
 			continue
 		}
 		if review != nil {
@@ -263,6 +293,19 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 
 	// Pass 2: analyze and finalize the parsed data itself, now carrying the
 	// identity recovered from the raw files.
+	s.emitEvent(Event{
+		Kind:      EventProgress,
+		Stage:     "collect",
+		Message:   fmt.Sprintf("ai kb review %d/%d: finalizing parsed data", totalSteps, totalSteps),
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+		Data: map[string]any{
+			"phase":   "ai_finalize",
+			"current": totalSteps,
+			"total":   totalSteps,
+			"label":   "compiled_kb",
+		},
+	})
 	view := kbFinalizeInput{Compiled: kbCompiledView{
 		Identity:       mergedIdentity,
 		Skills:         compiled.Skills,
@@ -275,6 +318,7 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 		errs = append(errs, fmt.Errorf("encode compiled kb: %w", mErr))
 	} else if review, gErr := runKBFinalizeCall(ctx, r, kbFinalizeSystemPrompt, payload, 2500); gErr != nil {
 		errs = append(errs, fmt.Errorf("finalize parsed data: %w", gErr))
+		logRun.Warn("kb_finalize", "compiled kb finalize failed", map[string]any{"error": gErr.Error()})
 	} else if review != nil {
 		reviews = append(reviews, *review)
 	}
@@ -282,6 +326,7 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 	applied, aErr := s.applyKBFinalize(ctx, ws, compiled.Identity, reviews)
 	if aErr != nil {
 		errs = append(errs, aErr)
+		logRun.Warn("kb_finalize", "apply finalize warnings", map[string]any{"error": aErr.Error()})
 	}
 	if len(errs) == 0 && prevState != nil {
 		nextHashes := make(map[string]string, len(fileHashes))
@@ -291,17 +336,27 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 			}
 		}
 		prevState.FileHashes = nextHashes
-		prevState.CompiledHash = compiledViewHash(compiled)
+		if applied {
+			if recompiled, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr == nil {
+				prevState.CompiledHash = compiledViewHash(recompiled.Compiled)
+			} else {
+				prevState.CompiledHash = compiledViewHash(compiled)
+			}
+		} else {
+			prevState.CompiledHash = compiledViewHash(compiled)
+		}
 		if sErr := saveKBFinalizeState(ws.StateDir, *prevState); sErr != nil {
 			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("save kb finalize state: %v", sErr))
 		}
 	}
-	s.events.Emit(Event{
+	logRun.Info("kb_finalize", fmt.Sprintf("completed: %d review(s), applied=%t", len(reviews), applied), map[string]any{"reviews": len(reviews), "applied": applied, "errors": len(errs)})
+	s.emitEvent(Event{
 		Kind:      EventProgress,
 		Stage:     "collect",
 		Message:   fmt.Sprintf("ai kb finalize: %d review(s), applied=%t", len(reviews), applied),
 		UserSlug:  ws.UserSlug,
 		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"phase": "ai_finalize", "current": totalSteps, "total": totalSteps, "applied": applied},
 	})
 	return applied, errors.Join(errs...)
 }
@@ -311,6 +366,7 @@ func runKBFinalizeCall(ctx context.Context, r portfolioGenerator, system string,
 	defer cancel()
 	resp, err := r.Generate(callCtx, provider.GenerateRequest{
 		Tier:        domain.TierStandard,
+		Task:        "kb_finalize",
 		System:      system,
 		Prompt:      string(payload),
 		MaxTokens:   maxTokens,
@@ -575,7 +631,7 @@ func mergeKBAIIdentity(base domain.Identity, add *kbAIIdentity) domain.Identity 
 		found := false
 		for i := range out.Languages {
 			if strings.EqualFold(out.Languages[i].Name, name) {
-				if out.Languages[i].Level == "" {
+				if out.Languages[i].Level == "" || strings.EqualFold(out.Languages[i].Level, "unspecified") {
 					out.Languages[i].Level = kbSingleLine(l.Level)
 				}
 				found = true
@@ -587,10 +643,26 @@ func mergeKBAIIdentity(base domain.Identity, add *kbAIIdentity) domain.Identity 
 		}
 	}
 	fill(&out.Links.GitHub, "github", kbURLField(add.Links.GitHub))
+	for _, gh := range add.Links.AdditionalGitHub {
+		if u := kbURLField(gh); u != "" {
+			if out.Links.GitHub == "" {
+				out.Links.GitHub = u
+			}
+			out.Links.GitHubs = appendMissingStrings(out.Links.GitHubs, []string{u})
+		}
+	}
+	if out.Links.GitHub != "" {
+		out.Links.GitHubs = appendMissingStrings(out.Links.GitHubs, []string{out.Links.GitHub})
+	}
 	fill(&out.Links.LinkedIn, "linkedin", kbURLField(add.Links.LinkedIn))
 	fill(&out.Links.Portfolio, "portfolio", kbURLField(add.Links.Portfolio))
 	fill(&out.Links.Website, "website", kbURLField(add.Links.Website))
 	fill(&out.Links.X, "x", kbURLField(add.Links.X))
+	for _, cu := range add.Links.Custom {
+		if u := kbURLField(cu); u != "" {
+			out.Links.Custom = appendMissingStrings(out.Links.Custom, []string{u})
+		}
+	}
 	return out
 }
 
@@ -615,12 +687,22 @@ func appendMissingStrings(base, add []string) []string {
 	return out
 }
 
-// kbReviewBatches packs raw KB files into char-budgeted batches. Files larger
-// than the budget get a truncated batch of their own; once the batch cap is
-// reached the remaining files are reported as skipped.
+// kbReviewBatches prioritizes root and high-signal identity/facts/CV documents
+// ahead of bulk tailored resume variants so alphabetical order cannot starve
+// core candidate metadata.
 func kbReviewBatches(files []ports.RawKBFile) (batches [][]kbFileRef, skipped int) {
+	ranked := make([]ports.RawKBFile, len(files))
+	copy(ranked, files)
+	slices.SortStableFunc(ranked, func(a, b ports.RawKBFile) int {
+		pa, pb := kbFileReviewPriority(a.RelPath), kbFileReviewPriority(b.RelPath)
+		if pa != pb {
+			return pa - pb
+		}
+		return strings.Compare(a.RelPath, b.RelPath)
+	})
 	var batch []kbFileRef
 	used := 0
+	variantHTMLCount := 0
 	flush := func() {
 		if len(batch) > 0 {
 			batches = append(batches, batch)
@@ -628,7 +710,15 @@ func kbReviewBatches(files []ports.RawKBFile) (batches [][]kbFileRef, skipped in
 			used = 0
 		}
 	}
-	for _, f := range files {
+	for _, f := range ranked {
+		lower := strings.ToLower(f.RelPath)
+		if strings.Contains(lower, "positions-based-resumes/") && (strings.HasSuffix(lower, ".html") || strings.HasSuffix(lower, ".htm")) {
+			variantHTMLCount++
+			if variantHTMLCount > 2 {
+				skipped++
+				continue
+			}
+		}
 		runes := []rune(string(f.Content))
 		if len(runes) > kbFinalizeFileBatchChars {
 			flush()
@@ -651,6 +741,31 @@ func kbReviewBatches(files []ports.RawKBFile) (batches [][]kbFileRef, skipped in
 	}
 	flush()
 	return batches, skipped
+}
+
+func kbFileReviewPriority(relPath string) int {
+	lower := strings.ToLower(relPath)
+	base := lower
+	if idx := strings.LastIndexByte(lower, '/'); idx >= 0 {
+		base = lower[idx+1:]
+	}
+	for _, kw := range []string{"profile.md", "identity", "master-facts", "facts", "about", "bio"} {
+		if strings.Contains(base, kw) {
+			return 0
+		}
+	}
+	for _, kw := range []string{"experience", "resume", "cv", "projects", "skills"} {
+		if strings.Contains(base, kw) && !strings.Contains(lower, "positions-based-resumes/") {
+			return 1
+		}
+	}
+	if !strings.Contains(lower, "/") {
+		return 2
+	}
+	if strings.Contains(lower, "positions-based-resumes/") {
+		return 5
+	}
+	return 3
 }
 
 func kbBatchLabel(batch []kbFileRef) string {

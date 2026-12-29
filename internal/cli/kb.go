@@ -24,7 +24,7 @@ func newCollectCmd(r *Runner) *cobra.Command {
 }
 
 func runCollect(ctx context.Context, r *Runner) error {
-	cctx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	cctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 
 	sum, err := r.serviceForFlags().CollectKB(cctx, r.Flags.UserSlug)
@@ -142,7 +142,7 @@ func newKBCmd(r *Runner) *cobra.Command {
 		Short: "Safely unpack a .zip archive into kb/ and re-compile",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
+			cctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 			defer cancel()
 
 			written, sum, err := r.serviceForFlags().UploadKBZip(cctx, r.Flags.UserSlug, args[0])
@@ -164,7 +164,7 @@ func newKBCmd(r *Runner) *cobra.Command {
 		Use:   "stage <file>",
 		Short: "Stage a single KB file into state/staging/",
 		Args:  cobra.ExactArgs(1),
-		RunE: func(_ *cobra.Command, args []string) (retErr error) {
+		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
 			f, err := os.Open(args[0])
 			if err != nil {
 				return fmt.Errorf("open stage file: %w", err)
@@ -236,7 +236,7 @@ func newKBCmd(r *Runner) *cobra.Command {
 		Use:   "commit",
 		Short: "Move staged files into kb/ and run collect",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cctx, cancel := context.WithTimeout(cmd.Context(), 60*time.Second)
+			cctx, cancel := context.WithTimeout(cmd.Context(), 5*time.Minute)
 			defer cancel()
 
 			moved, sum, err := r.serviceForFlags().CommitStagedKB(cctx, r.Flags.UserSlug)

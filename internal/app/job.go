@@ -122,6 +122,8 @@ type bundlePrepOutput struct {
 // OSINT brief -> form capture & canary -> plan -> humanize -> render ->
 // CDP PDF balance -> deterministic QA -> pending bundle & ledger update.
 func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, opts JobOptions) (JobResult, error) {
+	ctx, logRun := s.startProcessLog(ctx, userSlug, "job", "Single Job Pipeline")
+	logRun.Info("start", "processing job URL", map[string]any{"url": rawURL, "deterministic": opts.DeterministicOnly, "offline_links": opts.OfflineLinks})
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -130,19 +132,23 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 
 	ws, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
+		logRun.Finish(err, "")
 		return JobResult{}, err
 	}
 	if err := ws.EnsureDirs(); err != nil {
+		logRun.Finish(err, "")
 		return JobResult{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
 
 	compiled, err := s.loadOrCompileKB(ctx, ws)
 	if err != nil {
+		logRun.Finish(err, "")
 		return JobResult{}, err
 	}
 
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
+		logRun.Warn("store", fmt.Sprintf("continuing without postgres persistence: %v", dbErr), nil)
 		s.emitWarning("job", ws.UserSlug, fmt.Sprintf("continuing without postgres persistence: %v", dbErr))
 		st = nil
 	}
@@ -153,6 +159,7 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 	if st != nil {
 		user, uErr := st.EnsureUser(ctx, ws.UserSlug)
 		if uErr != nil {
+			logRun.Finish(uErr, "")
 			return JobResult{}, fmt.Errorf("ensure user: %w", uErr)
 		}
 		userID = user.ID
@@ -321,9 +328,17 @@ func (s *Service) ProcessJobURL(ctx context.Context, userSlug, rawURL string, op
 	}
 
 	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, run); err != nil {
+		logRun.Finish(err, "")
 		return JobResult{}, err
 	}
-	s.events.Emit(Event{
+	logRun.Info("summary", fmt.Sprintf("bundle=%s ats=%d qa_passed=%t model=%s blocker=%s", result.Slug, result.ATSScore.Total, result.QAPassed, result.ModelUsed, result.Blocker), map[string]any{
+		"pdf_rendered":   result.PDFRendered,
+		"humanizer_fix":  result.HumanizerFixes,
+		"form_fields":    result.FormFieldsCount,
+		"snowball_added": result.SnowballAdded,
+	})
+	logRun.Finish(nil, fmt.Sprintf("slug=%s ats=%d qa_passed=%t", result.Slug, result.ATSScore.Total, result.QAPassed))
+	s.emitEvent(Event{
 		Kind:      EventJobCompleted,
 		Stage:     "job",
 		Message:   fmt.Sprintf("prepared bundle %s (ATS %d/100, qa_passed=%t)", result.Slug, result.ATSScore.Total, result.QAPassed),
@@ -725,7 +740,7 @@ func (s *Service) captureAndClassifyFormForJob(
 		var cached form.CaptureResult
 		if json.Unmarshal(raw, &cached) == nil && len(cached.Schema.Fields) > 0 {
 			if cached.Schema.CapturedAt.IsZero() || now.Sub(cached.Schema.CapturedAt) < osint.TTLCanaryDefault {
-				s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &cached, false, "", "")
+				s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &cached, false, "", "", job.CompensationParsed)
 				return cached, true
 			}
 		}
@@ -742,7 +757,7 @@ func (s *Service) captureAndClassifyFormForJob(
 	if err != nil {
 		return form.CaptureResult{}, false
 	}
-	s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, "", "")
+	s.classifyCapturedForm(ctx, st, userID, compiled, cfg, &capRes, false, "", "", job.CompensationParsed)
 	if err := os.MkdirAll(filepath.Dir(cachePath), 0o700); err == nil {
 		if raw, mErr := json.MarshalIndent(capRes, "", "  "); mErr == nil {
 			if wErr := atomicWriteFile(cachePath, raw, 0o600); wErr != nil {
