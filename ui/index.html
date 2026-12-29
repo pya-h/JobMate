@@ -82,6 +82,10 @@
           <p id="view-subtitle" class="muted">Knowledge base ingestion, portfolio mining, facts, providers, and backups.</p>
         </div>
         <div class="topbar-actions">
+          <button id="cmd-palette-btn" class="btn btn-sm" type="button" title="Command palette (Ctrl+K / Cmd+K)">
+            <span>Commands</span>
+            <span class="kbd">Ctrl+K</span>
+          </button>
           <button id="topbar-agent-pill" class="agent-pill" type="button" title="Toggle Agent sidebar (a)">
             <span class="status-dot off" id="topbar-agent-dot"></span>
             <span id="topbar-agent-label">Agent: idle</span>
@@ -102,18 +106,26 @@
 
       <!-- VIEW 1: WORKSPACE, KB & MEMORY -->
       <section class="view active" id="view-workspace">
+        <div id="status-warning-banner" class="warning-banner hidden" role="alert"></div>
+        <div id="onboarding-card" class="card onboarding-card hidden">
+          <div class="card-head">
+            <h2>Quick Setup Checklist</h2>
+            <span class="badge warn">Getting Started</span>
+          </div>
+          <div id="onboarding-steps" class="onboarding-steps"></div>
+        </div>
         <div class="kpi-grid" id="status-kpis"></div>
 
         <div class="subtab-bar" id="workspace-subtabs" role="tablist" aria-label="Workspace sections">
-          <button class="subtab active" data-ws-tab="kb" type="button" role="tab">KB &amp; Uploads</button>
-          <button class="subtab" data-ws-tab="identity" type="button" role="tab">Identity &amp; Memory</button>
-          <button class="subtab" data-ws-tab="portfolio" type="button" role="tab">Projects &amp; Problems</button>
-          <button class="subtab" data-ws-tab="ai" type="button" role="tab">AI &amp; Settings</button>
-          <button class="subtab" data-ws-tab="backup" type="button" role="tab">DB Backup</button>
+          <button class="subtab active" id="ws-tab-kb" data-ws-tab="kb" type="button" role="tab" aria-selected="true" aria-controls="ws-panel-kb">KB &amp; Uploads</button>
+          <button class="subtab" id="ws-tab-identity" data-ws-tab="identity" type="button" role="tab" aria-selected="false" aria-controls="ws-panel-identity">Identity &amp; Memory</button>
+          <button class="subtab" id="ws-tab-portfolio" data-ws-tab="portfolio" type="button" role="tab" aria-selected="false" aria-controls="ws-panel-portfolio">Projects &amp; Problems</button>
+          <button class="subtab" id="ws-tab-ai" data-ws-tab="ai" type="button" role="tab" aria-selected="false" aria-controls="ws-panel-ai">AI &amp; Settings</button>
+          <button class="subtab" id="ws-tab-backup" data-ws-tab="backup" type="button" role="tab" aria-selected="false" aria-controls="ws-panel-backup">DB Backup</button>
         </div>
 
         <!-- Sub-tab: KB & Uploads -->
-        <div class="ws-panel active" data-ws-panel="kb">
+        <div class="ws-panel active" id="ws-panel-kb" role="tabpanel" aria-labelledby="ws-tab-kb" data-ws-panel="kb">
           <div class="card">
             <div class="card-head">
               <h2>Knowledge Base &amp; Sync</h2>
@@ -136,9 +148,12 @@
             <div id="kb-lint-output" class="output-box muted">Run Collect or Lint to check KB readiness.</div>
 
             <div class="divider"></div>
-            <div class="inline-row space-between">
+            <div class="inline-row space-between wrap">
               <h3>KB Documents</h3>
-              <span class="muted small" id="kb-files-count">0 files</span>
+              <div class="inline-row">
+                <input id="kb-files-search" class="input input-sm" type="search" placeholder="Filter KB files...">
+                <span class="muted small" id="kb-files-count">0 files</span>
+              </div>
             </div>
             <div id="kb-files-list" class="chip-wrap"></div>
           </div>
@@ -171,7 +186,7 @@
         </div>
 
         <!-- Sub-tab: Identity & Memory -->
-        <div class="ws-panel" data-ws-panel="identity">
+        <div class="ws-panel" id="ws-panel-identity" role="tabpanel" aria-labelledby="ws-tab-identity" data-ws-panel="identity">
           <div class="card-grid two-col">
             <div class="card">
               <div class="card-head">
@@ -203,7 +218,7 @@
         </div>
 
         <!-- Sub-tab: Projects & Problems -->
-        <div class="ws-panel" data-ws-panel="portfolio">
+        <div class="ws-panel" id="ws-panel-portfolio" role="tabpanel" aria-labelledby="ws-tab-portfolio" data-ws-panel="portfolio">
           <div class="card">
             <div class="card-head">
               <h2>Proud Projects &amp; Complex Problems</h2>
@@ -248,13 +263,14 @@
         </div>
 
         <!-- Sub-tab: AI & Settings -->
-        <div class="ws-panel" data-ws-panel="ai">
+        <div class="ws-panel" id="ws-panel-ai" role="tabpanel" aria-labelledby="ws-tab-ai" data-ws-panel="ai">
           <div class="card">
             <div class="card-head">
               <h2>AI Providers &amp; Quota Status</h2>
               <div class="btn-group">
                 <button class="btn btn-sm" id="btn-test-providers" type="button">Test</button>
                 <button class="btn btn-sm" id="btn-bench-providers" type="button">Bench</button>
+                <button class="btn btn-sm" id="btn-reset-quotas" type="button" title="Clear cooldowns and disabled flags">Reset Quotas</button>
               </div>
             </div>
             <div id="ai-stats-strip" class="stat-pill-grid"></div>
@@ -271,7 +287,10 @@
 
           <div class="card">
             <div class="card-head">
-              <h2>Workspace Settings</h2>
+              <div class="inline-row">
+                <h2>Workspace Settings</h2>
+                <span id="ws-settings-dirty" class="badge warn hidden">Unsaved</span>
+              </div>
               <button class="btn btn-sm btn-primary" id="btn-save-ws-settings" type="button">Save Settings</button>
             </div>
             <form id="ws-settings-form" class="mini-form">
@@ -379,7 +398,7 @@
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="ws-pinned-model">Pinned Model</label>
-                  <input id="ws-pinned-model" class="input input-sm" placeholder="provider/model (used when AI mode is pinned)">
+                  <input id="ws-pinned-model" class="input input-sm" placeholder="provider:model (used when AI mode is pinned)">
                 </div>
                 <div class="field-group">
                   <label class="field-label" for="ws-council-trigger">Council Trigger</label>
@@ -405,6 +424,49 @@
                 <label class="checkbox-label"><input type="checkbox" id="ws-allow-training"> Allow training providers</label>
                 <label class="checkbox-label"><input type="checkbox" id="ws-respect-robots"> Respect robots.txt</label>
               </div>
+
+              <details class="adv-settings-details">
+                <summary class="settings-section-title">Advanced Filters, Limits &amp; Resume</summary>
+                <div class="settings-grid">
+                  <div class="field-group span-2">
+                    <label class="field-label" for="ws-plan-b-titles">Plan B Titles (comma-separated)</label>
+                    <input id="ws-plan-b-titles" class="input input-sm" placeholder="Platform Engineer, SRE">
+                  </div>
+                  <div class="field-group span-2">
+                    <label class="field-label" for="ws-excluded-terms">Excluded Terms (comma-separated)</label>
+                    <input id="ws-excluded-terms" class="input input-sm" placeholder="unpaid, internship">
+                  </div>
+                  <div class="field-group span-2">
+                    <label class="field-label" for="ws-allowed-regions">Allowed Regions (comma-separated)</label>
+                    <input id="ws-allowed-regions" class="input input-sm" placeholder="Worldwide, EMEA, Async">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="ws-company-cooldown">Company Cooldown (days)</label>
+                    <input id="ws-company-cooldown" class="input input-sm" type="number" min="0" step="1">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="ws-cloud-token-budget">Daily Cloud Token Budget</label>
+                    <input id="ws-cloud-token-budget" class="input input-sm" type="number" min="0" step="1000">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="ws-tz-overlap">Min TZ Overlap (h)</label>
+                    <input id="ws-tz-overlap" class="input input-sm" type="number" min="0" max="12" step="1">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="ws-comp-floor">Comp Min Floor</label>
+                    <input id="ws-comp-floor" class="input input-sm" type="number" min="0" step="500">
+                  </div>
+                  <div class="field-group">
+                    <label class="field-label" for="ws-resume-max-pages">Resume Max Pages</label>
+                    <input id="ws-resume-max-pages" class="input input-sm" type="number" min="1" max="4" step="1">
+                  </div>
+                </div>
+                <div class="inline-row wrap" style="margin-top:8px;">
+                  <label class="checkbox-label"><input type="checkbox" id="ws-requires-eor"> Require EOR or Contractor</label>
+                  <label class="checkbox-label"><input type="checkbox" id="ws-deep-country"> Deep Country Restriction Check</label>
+                  <label class="checkbox-label"><input type="checkbox" id="ws-snowball"> URL Snowballing Enabled</label>
+                </div>
+              </details>
             </form>
             <div id="ws-config-path" class="muted small"></div>
             <div id="ws-settings-output" class="output-box muted hidden"></div>
@@ -412,7 +474,7 @@
         </div>
 
         <!-- Sub-tab: DB Backup -->
-        <div class="ws-panel" data-ws-panel="backup">
+        <div class="ws-panel" id="ws-panel-backup" role="tabpanel" aria-labelledby="ws-tab-backup" data-ws-panel="backup">
           <div class="card">
             <div class="card-head">
               <h2>Database Export &amp; Import</h2>
@@ -493,14 +555,28 @@
                 <button class="btn btn-sm btn-primary" id="btn-add-source" type="button">Add Source</button>
               </div>
             </div>
-            <div id="sources-summary" class="muted small">Loading sources...</div>
+            <div class="inline-row wrap space-between">
+              <div id="sources-summary" class="muted small">Loading sources...</div>
+              <div class="inline-row">
+                <input id="sources-search" class="input input-sm" type="search" placeholder="Filter sources...">
+                <select id="sources-status-filter" class="select select-sm">
+                  <option value="">All statuses</option>
+                  <option value="active">active</option>
+                  <option value="paused">paused</option>
+                  <option value="pruned">pruned</option>
+                </select>
+              </div>
+            </div>
             <div class="table-wrap compact">
               <table class="data-table">
                 <thead>
-                  <tr><th>ID</th><th>Adapter</th><th>Status</th><th>Health</th><th>Action</th></tr>
+                  <tr><th>Source</th><th>Adapter</th><th>Status</th><th>Health / Fails</th><th>Last Polled</th><th>Action</th></tr>
                 </thead>
                 <tbody id="sources-tbody"></tbody>
               </table>
+            </div>
+            <div class="inline-row right">
+              <button class="btn btn-sm hidden" id="btn-sources-more" type="button">Load more</button>
             </div>
           </div>
 
@@ -537,6 +613,12 @@
                   <option value="INELIGIBLE">INELIGIBLE</option>
                 </select>
                 <input id="job-filter-minscore" class="input input-sm narrow" type="number" step="1" min="0" max="100" placeholder="Min score">
+                <select id="job-sort-select" class="select select-sm" aria-label="Sort jobs">
+                  <option value="score">Sort: Score</option>
+                  <option value="freshness">Sort: Freshness</option>
+                  <option value="reposts">Sort: Reposts</option>
+                  <option value="company">Sort: Company</option>
+                </select>
                 <label class="checkbox-label small"><input type="checkbox" id="job-filter-scam"> Scam only</label>
                 <label class="checkbox-label small"><input type="checkbox" id="job-filter-agency"> Agency only</label>
                 <button class="btn btn-sm" id="btn-filter-jobs" type="button">Filter</button>
@@ -549,6 +631,10 @@
                 </thead>
                 <tbody id="jobs-tbody"></tbody>
               </table>
+            </div>
+            <div class="inline-row space-between">
+              <span id="jobs-count-label" class="muted small"></span>
+              <button class="btn btn-sm hidden" id="btn-jobs-more" type="button">Load more</button>
             </div>
           </div>
 
@@ -584,9 +670,11 @@
                 <option value="confirm_each">confirm_each</option>
                 <option value="full_auto">full_auto</option>
               </select>
+              <button class="btn btn-sm btn-danger hidden" id="btn-cancel-run" type="button">Cancel Run</button>
               <button class="btn btn-primary" id="btn-start-run" type="button">Start Run</button>
             </div>
           </div>
+          <div id="preflight-strip" class="preflight-strip"></div>
           <div id="run-apply-mode-hint" class="muted small hidden"></div>
           <div id="run-progress" class="inline-progress hidden" aria-live="polite">
             <div class="inline-progress-meta">
@@ -609,6 +697,7 @@
                 <button class="btn btn-sm" data-bucket="reports" type="button">reports</button>
               </div>
             </div>
+            <input id="bundles-search" class="input input-sm" type="search" placeholder="Filter bundles by role, company, blocker...">
             <div id="bundles-list" class="stack-list"></div>
           </div>
 
@@ -732,15 +821,20 @@
               <div class="shortcut-row"><span class="kbd">3</span><span class="small">Run &amp; Deliverables</span></div>
               <div class="shortcut-row"><span class="kbd">4</span><span class="small">Process Logs</span></div>
               <div class="shortcut-row"><span class="kbd">5</span><span class="small">Help &amp; CLI Catalog</span></div>
+              <div class="shortcut-row"><span class="kbd">Ctrl+K</span><span class="small">Open command palette</span></div>
               <div class="shortcut-row"><span class="kbd">a</span><span class="small">Toggle Agent sidebar</span></div>
               <div class="shortcut-row"><span class="kbd">/</span><span class="small">Focus active search input</span></div>
               <div class="shortcut-row"><span class="kbd">t</span><span class="small">Toggle light / dark theme</span></div>
+              <div class="shortcut-row"><span class="kbd">Ctrl+S</span><span class="small">Save active settings / answers</span></div>
               <div class="shortcut-row"><span class="kbd">Esc</span><span class="small">Close open dialog</span></div>
             </div>
           </div>
         </div>
       </section>
     </main>
+
+    <!-- Mobile/floating Agent rail backdrop -->
+    <div id="agent-backdrop" class="agent-backdrop" aria-hidden="true"></div>
 
     <!-- RIGHT-SIDE COLLAPSIBLE AGENT SIDEBAR -->
     <aside class="agent-rail" id="agent-rail" aria-label="Agent Activity &amp; Model Control">
@@ -753,7 +847,7 @@
           <button id="btn-agent-popout" class="btn btn-sm btn-icon" type="button" title="Pop out Agent monitor" aria-label="Pop out Agent monitor">
             <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 3 21 3 21 9"></polyline><polyline points="9 21 3 21 3 15"></polyline><line x1="21" y1="3" x2="14" y2="10"></line><line x1="3" y1="21" x2="10" y2="14"></line></svg>
           </button>
-          <button id="btn-agent-collapse" class="btn btn-sm btn-icon" type="button" title="Collapse/expand Agent sidebar (a)" aria-label="Collapse or expand Agent sidebar">
+          <button id="btn-agent-collapse" class="btn btn-sm btn-icon" type="button" title="Collapse/expand Agent sidebar (a)" aria-label="Collapse or expand Agent sidebar" aria-expanded="true">
             <svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="13 17 18 12 13 7"></polyline><polyline points="6 17 11 12 6 7"></polyline></svg>
           </button>
         </div>
@@ -784,6 +878,7 @@
               <span class="badge info" id="agent-active-model-pill">auto</span>
               <span class="muted small" id="agent-active-task">Idle</span>
             </div>
+            <div id="agent-telemetry-bar" class="agent-telemetry-bar muted small"></div>
           </div>
 
           <div class="inline-row space-between">
@@ -865,6 +960,18 @@
       <div class="inline-row right">
         <button id="customize-reset-btn" class="btn btn-sm" type="button">Reset Defaults</button>
       </div>
+    </div>
+  </div>
+
+  <!-- Command palette modal (Ctrl+K / Cmd+K) -->
+  <div id="cmd-palette-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="cmd-palette-title">
+    <div class="modal-card cmd-palette-card">
+      <div class="inline-row space-between">
+        <strong id="cmd-palette-title">Command Palette</strong>
+        <button id="cmd-palette-close" class="btn btn-sm" type="button">Esc</button>
+      </div>
+      <input id="cmd-palette-input" class="input" type="search" placeholder="Jump to a view, sub-tab, or action..." autocomplete="off">
+      <div id="cmd-palette-list" class="cmd-palette-list"></div>
     </div>
   </div>
 

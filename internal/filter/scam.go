@@ -187,9 +187,28 @@ func DetectScamFlags(ctx context.Context, job domain.NormalizedJob, rdap *RDAPCh
 	}
 
 	for _, rule := range scamRules {
-		if rule.re.MatchString(text) {
-			add(rule.flag)
+		if !rule.re.MatchString(text) {
+			continue
 		}
+		if rule.flag == "freemail_contact" {
+			locs := rule.re.FindAllStringIndex(text, -1)
+			allNegated := len(locs) > 0
+			for _, loc := range locs {
+				winStart := loc[0] - 64
+				if winStart < 0 {
+					winStart = 0
+				}
+				prefix := strings.ToLower(text[winStart:loc[0]])
+				if !strings.Contains(prefix, "never ") && !strings.Contains(prefix, "not ") && !strings.Contains(prefix, "do not ") && !strings.Contains(prefix, "scam") && !strings.Contains(prefix, "beware") {
+					allNegated = false
+					break
+				}
+			}
+			if allNegated {
+				continue
+			}
+		}
+		add(rule.flag)
 	}
 	dom := strings.ToLower(strings.TrimSpace(job.CompanyDomain))
 	if _, isFree := freeMailDomains[dom]; isFree {

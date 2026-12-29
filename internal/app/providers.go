@@ -279,6 +279,7 @@ func (s *Service) newAIRouterWithMode(userSlug string, cfg config.Config, mode d
 		MaxRequestsPerRun:      cfg.Limits.MaxAIRequestsPerRun,
 		DailyCloudTokenBudget:  cfg.Limits.DailyCloudTokenBudget,
 		Redactor:               redact.New(identity),
+		Shared:                 s.getAISharedState(userSlug),
 		OnStoreError: func(err error) {
 			s.emitWarning("ai", userSlug, fmt.Sprintf("ai store error: %v", err))
 		},
@@ -371,10 +372,18 @@ func (s *Service) TestProviders(ctx context.Context, userSlug string) ([]provide
 		return nil, err
 	}
 	provs, _, _ := s.BuildProviders(cfg)
-	out := make([]provider.HealthStatus, 0, len(provs))
-	for _, p := range provs {
-		out = append(out, p.HealthCheck(ctx))
+	out := make([]provider.HealthStatus, len(provs))
+	var wg sync.WaitGroup
+	for i, p := range provs {
+		wg.Add(1)
+		go func(idx int, prov provider.Provider) {
+			defer wg.Done()
+			pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			out[idx] = prov.HealthCheck(pCtx)
+		}(i, p)
 	}
+	wg.Wait()
 	return out, nil
 }
 
@@ -391,21 +400,36 @@ func (s *Service) BenchProviders(ctx context.Context, userSlug string) ([]bench.
 	return out, nil
 }
 
+// QuotaStatusView surfaces persisted cooldown/disable state for the UI.
+type QuotaStatusView struct {
+	Provider       string     `json:"provider"`
+	Model          string     `json:"model"`
+	RPDUsedToday   int        `json:"rpd_used_today"`
+	RPDLimit       int        `json:"rpd_limit,omitempty"`
+	TokensUsedDay  int64      `json:"tokens_used_day"`
+	CooldownUntil  *time.Time `json:"cooldown_until,omitempty"`
+	DisabledReason string     `json:"disabled_reason,omitempty"`
+}
+
 // AIStatsSummary aggregates provider readiness, today's token ledger, and humanizer learning counts.
 type AIStatsSummary struct {
-	UserSlug             string `json:"user_slug"`
-	AIMode               string `json:"ai_mode"`
-	PinnedModel          string `json:"pinned_model,omitempty"`
-	ForceCheapForTrivial bool   `json:"force_cheap_for_trivial"`
-	CouncilEnabled       bool   `json:"council_enabled"`
-	CouncilTrigger       string `json:"council_trigger"`
-	ActiveProviders      int    `json:"active_providers"`
-	TotalProviders       int    `json:"total_providers"`
-	CallsToday           int    `json:"calls_today"`
-	CloudTokensToday     int64  `json:"cloud_tokens_today"`
-	LocalTokensToday     int64  `json:"local_tokens_today"`
-	LearnedTells         int    `json:"learned_tells"`
-	DBConnected          bool   `json:"db_connected"`
+	UserSlug              string            `json:"user_slug"`
+	AIMode                string            `json:"ai_mode"`
+	PinnedModel           string            `json:"pinned_model,omitempty"`
+	ForceCheapForTrivial  bool              `json:"force_cheap_for_trivial"`
+	CouncilEnabled        bool              `json:"council_enabled"`
+	CouncilTrigger        string            `json:"council_trigger"`
+	ActiveProviders       int               `json:"active_providers"`
+	TotalProviders        int               `json:"total_providers"`
+	CallsToday            int               `json:"calls_today"`
+	CloudTokensToday      int64             `json:"cloud_tokens_today"`
+	LocalTokensToday      int64             `json:"local_tokens_today"`
+	DailyCloudTokenBudget int64             `json:"daily_cloud_token_budget"`
+	MaxAIRequestsPerRun   int               `json:"max_ai_requests_per_run"`
+	CacheHits             int64             `json:"cache_hits"`
+	QuotaEntries          []QuotaStatusView `json:"quota_entries,omitempty"`
+	LearnedTells          int               `json:"learned_tells"`
+	DBConnected           bool              `json:"db_connected"`
 }
 
 func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSummary, error) {
@@ -421,14 +445,17 @@ func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSumma
 		}
 	}
 	out := AIStatsSummary{
-		UserSlug:             ws.UserSlug,
-		AIMode:               string(cfg.AI.Mode),
-		PinnedModel:          cfg.AI.PinnedModel,
-		ForceCheapForTrivial: cfg.AI.ForceCheapForTrivial,
-		CouncilEnabled:       cfg.AI.Council.Enabled,
-		CouncilTrigger:       string(cfg.AI.Council.Trigger),
-		ActiveProviders:      activeCnt,
-		TotalProviders:       len(infos),
+		UserSlug:              ws.UserSlug,
+		AIMode:                string(cfg.AI.Mode),
+		PinnedModel:           cfg.AI.PinnedModel,
+		ForceCheapForTrivial:  cfg.AI.ForceCheapForTrivial,
+		CouncilEnabled:        cfg.AI.Council.Enabled,
+		CouncilTrigger:        string(cfg.AI.Council.Trigger),
+		ActiveProviders:       activeCnt,
+		TotalProviders:        len(infos),
+		DailyCloudTokenBudget: cfg.Limits.DailyCloudTokenBudget,
+		MaxAIRequestsPerRun:   cfg.Limits.MaxAIRequestsPerRun,
+		CacheHits:             s.getAISharedState(ws.UserSlug).CacheHits(),
 	}
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil || st == nil {
@@ -443,11 +470,28 @@ func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSumma
 	}
 	out.DBConnected = true
 	dayStart := time.Now().UTC().Truncate(24 * time.Hour)
+	now := time.Now().UTC()
 	if ais, ok := st.(ports.AIStore); ok {
 		if sum, sErr := ais.SummarizeAICallsSince(ctx, user.ID, dayStart); sErr == nil {
 			out.CallsToday = sum.Calls
 			out.CloudTokensToday = sum.CloudTokens
 			out.LocalTokensToday = sum.LocalTokens
+		}
+		if entries, qErr := ais.ListQuotaLedger(ctx, user.ID); qErr == nil {
+			for _, e := range entries {
+				if e.DisabledReason == "" && (e.CooldownUntil == nil || !now.Before(*e.CooldownUntil)) && e.RPDUsedToday == 0 {
+					continue
+				}
+				out.QuotaEntries = append(out.QuotaEntries, QuotaStatusView{
+					Provider:       e.Provider,
+					Model:          e.Model,
+					RPDUsedToday:   e.RPDUsedToday,
+					RPDLimit:       e.RPDLimit,
+					TokensUsedDay:  e.TokensUsedDay,
+					CooldownUntil:  e.CooldownUntil,
+					DisabledReason: e.DisabledReason,
+				})
+			}
 		}
 	}
 	if hs, ok := st.(ports.HumanizerStore); ok {
@@ -456,6 +500,38 @@ func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSumma
 		}
 	}
 	return out, nil
+}
+
+// ResetProviderQuota clears in-memory and persisted quota disables/cooldowns
+// for one provider (or all providers when providerName is empty).
+func (s *Service) ResetProviderQuota(ctx context.Context, userSlug, providerName string) error {
+	ws, cfg, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return err
+	}
+	target := strings.ToLower(strings.TrimSpace(providerName))
+	s.getAISharedState(ws.UserSlug).ResetProvider(target)
+	s.resetSearchRouterDisabled()
+
+	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
+	if dbErr != nil || st == nil {
+		return nil
+	}
+	if owned {
+		defer st.Close()
+	}
+	user, found, fErr := st.FindUser(ctx, ws.UserSlug)
+	if fErr != nil || !found {
+		return nil
+	}
+	if cleaner, ok := st.(interface {
+		ClearQuotaLedger(context.Context, int64, string) error
+	}); ok {
+		if err := cleaner.ClearQuotaLedger(ctx, user.ID, target); err != nil {
+			return fmt.Errorf("clear quota ledger: %w", err)
+		}
+	}
+	return nil
 }
 
 // ListProviderModels queries active providers concurrently for live models,

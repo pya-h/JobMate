@@ -73,6 +73,9 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	s.runMu.Lock()
+	activeRun := s.activeRun
+	s.runMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":              true,
 		"auth_required":   s.cfg.AuthToken != "",
@@ -80,6 +83,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		"allow_full_auto": s.cfg.AllowFullAuto,
 		"is_loopback":     IsLoopbackHost(s.cfg.Host),
 		"log_level":       s.svc.LogLevel(),
+		"active_run":      activeRun,
 		"time":            time.Now().UTC(),
 	})
 }
@@ -175,6 +179,49 @@ func (s *Server) handleToggleProvider(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"providers": updated})
+}
+
+func (s *Server) handleResetProviderQuota(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		Provider string `json:"provider"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	if err := s.svc.ResetProviderQuota(r.Context(), s.userSlug(r), body.Provider); err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"reset":    true,
+		"provider": strings.TrimSpace(body.Provider),
+	})
+}
+
+func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
+	s.runMu.Lock()
+	active := s.activeRun
+	cancel := s.runCancel
+	s.runMu.Unlock()
+	if !active || cancel == nil {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"cancelled": false,
+			"active":    false,
+		})
+		return
+	}
+	cancel()
+	s.hub.Emit(app.Event{
+		Kind:      app.EventWarning,
+		Stage:     "run",
+		Message:   "batch run cancelled by user",
+		UserSlug:  s.userSlug(r),
+		Timestamp: time.Now().UTC(),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cancelled": true,
+		"active":    true,
+	})
 }
 
 func (s *Server) handleListLogCategories(w http.ResponseWriter, r *http.Request) {

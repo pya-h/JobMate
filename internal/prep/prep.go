@@ -8,17 +8,37 @@ import (
 	"html"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 	"time"
 )
 
+func isTopicWordChar(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '#'
+}
+
 func hasTopicWord(lower, word string) bool {
-	re, err := regexp.Compile(`(?:^|[^a-z0-9+#])` + regexp.QuoteMeta(word) + `(?:$|[^a-z0-9+#])`)
-	if err != nil {
+	if word == "" || len(word) > len(lower) {
 		return false
 	}
-	return re.MatchString(lower)
+	w := strings.ToLower(word)
+	offset := 0
+	for {
+		idx := strings.Index(lower[offset:], w)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(w)
+		leftOK := start == 0 || !isTopicWordChar(lower[start-1])
+		rightOK := end == len(lower) || !isTopicWordChar(lower[end])
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+		if offset >= len(lower) {
+			return false
+		}
+	}
 }
 
 // Question represents a single offline multiple-choice practice question.

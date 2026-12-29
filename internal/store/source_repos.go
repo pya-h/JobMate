@@ -153,6 +153,14 @@ func (s *PostgresStore) ListJobsBySimHashBands(ctx context.Context, userID int64
 	return scanJobs(rows)
 }
 
+func (s *PostgresStore) CountJobs(ctx context.Context, userID int64) (int, error) {
+	var n int
+	if err := s.pool.QueryRow(ctx, `SELECT COUNT(*)::int FROM jobs WHERE user_id = $1`, userID).Scan(&n); err != nil {
+		return 0, domain.NewError(domain.ErrKindTransport, "store.CountJobs", "count jobs", err)
+	}
+	return n, nil
+}
+
 func (s *PostgresStore) ListJobs(ctx context.Context, userID int64, limit int) ([]domain.NormalizedJob, error) {
 	if limit <= 0 {
 		limit = 200

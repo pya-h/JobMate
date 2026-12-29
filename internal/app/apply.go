@@ -18,6 +18,7 @@ import (
 	"github.com/pya-h/JobMate/internal/domain"
 	"github.com/pya-h/JobMate/internal/fetch"
 	"github.com/pya-h/JobMate/internal/form"
+	"github.com/pya-h/JobMate/internal/osint"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/prep"
 	"github.com/pya-h/JobMate/internal/workspace"
@@ -576,6 +577,9 @@ func (s *Service) ApproveApplication(ctx context.Context, userSlug, slug string,
 	if err := ws.EnsureDirs(); err != nil {
 		return apply.Outcome{}, fmt.Errorf("ensure workspace dirs: %w", err)
 	}
+	if slug != "" {
+		s.invalidateCachedAudit(ws.UserSlug, slug)
+	}
 
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
@@ -789,6 +793,7 @@ func (s *Service) MarkApplicationState(ctx context.Context, userSlug, slug strin
 	if err != nil {
 		return domain.ApplicationRecord{}, err
 	}
+	s.invalidateCachedAudit(ws.UserSlug, slug)
 	st, owned, _, dbErr := s.openStoreIfAvailable(ctx, cfg)
 	if dbErr != nil {
 		s.emitWarning("mark", ws.UserSlug, fmt.Sprintf("postgres unavailable: %v", dbErr))
@@ -1155,6 +1160,9 @@ func loadCachedForm(stateDir string, keys ...string) form.CaptureResult {
 		}
 		var capRes form.CaptureResult
 		if err := json.Unmarshal(raw, &capRes); err == nil && len(capRes.Schema.Fields) > 0 {
+			if !capRes.Schema.CapturedAt.IsZero() && time.Since(capRes.Schema.CapturedAt) > osint.TTLCanaryDefault {
+				continue
+			}
 			return capRes
 		}
 	}
@@ -1269,7 +1277,7 @@ func (s *Service) selectStoredBatchTargets(
 			switch rec.Blocker {
 			case domain.BlockerUserDeclined, domain.BlockerOwnWordsRequired, domain.BlockerAIInstructionReview, domain.BlockerAntiBot, domain.BlockerAuthRequired, domain.BlockerEmailVerification, domain.BlockerCountryExcluded:
 				continue
-			case domain.BlockerNone, domain.BlockerSPA, domain.BlockerMissingRequiredFact, domain.BlockerDailyCapReached, domain.BlockerPrepareOnly:
+			case domain.BlockerNone, domain.BlockerSPA, domain.BlockerMissingRequiredFact, domain.BlockerDailyCapReached, domain.BlockerDuplicateJob, domain.BlockerCompanyCooldown, domain.BlockerPrepareOnly:
 				// These blockers may be resolved on a later batch run.
 			}
 		}

@@ -4,6 +4,7 @@ import (
 	"math"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/pya-h/JobMate/internal/compute"
 )
@@ -63,7 +64,48 @@ var (
 	concreteCueRE   = regexp.MustCompile(`(?i)\b(?:sql|postgres|postgresql|redis|kafka|grpc|http|api|go|rust|python|docker|ci/cd|cache|queue|index|pool|lock|mutex|timeout|retry|latency|memory|cpu|thread|goroutine)\b|\d+\s*(?:%|ms|s|x|gb|mb|kb|req/s|rps)?`)
 )
 
+var (
+	defaultAutomatonOnce sync.Once
+	defaultAutomaton     *compute.Automaton
+)
+
+func getDefaultAutomaton() *compute.Automaton {
+	defaultAutomatonOnce.Do(func() {
+		patterns := make([]compute.Pattern, 0, len(defaultBannedPatterns))
+		seen := make(map[string]struct{}, len(defaultBannedPatterns))
+		for _, p := range defaultBannedPatterns {
+			key := strings.ToLower(strings.TrimSpace(p))
+			if key == "" {
+				continue
+			}
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			patterns = append(patterns, compute.Pattern{
+				ID:           "ai_cliche:" + key,
+				Phrase:       p,
+				Kind:         "cliche",
+				Weight:       1.0,
+				WordBoundary: true,
+			})
+		}
+		defaultAutomaton = compute.NewAutomaton(patterns)
+	})
+	return defaultAutomaton
+}
+
 func buildAutomaton(opts Options) *compute.Automaton {
+	hasActiveLearned := false
+	for _, t := range opts.LearnedTells {
+		if t.Active {
+			hasActiveLearned = true
+			break
+		}
+	}
+	if len(opts.BannedPhrases) == 0 && len(opts.VoiceProfile.AvoidedWords) == 0 && !hasActiveLearned {
+		return getDefaultAutomaton()
+	}
 	patterns := make([]compute.Pattern, 0, len(defaultBannedPatterns)+len(opts.BannedPhrases)+len(opts.VoiceProfile.AvoidedWords)+len(opts.LearnedTells))
 	seen := make(map[string]struct{})
 	add := func(idPrefix, phrase, kind string) {

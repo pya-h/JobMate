@@ -110,12 +110,20 @@ func Lint(c domain.CompiledKB) LintReport {
 	r.Counts.STARStories = len(c.STARStories)
 
 	score := 100
-	if strings.TrimSpace(c.Identity.FullName) == "" {
+	fullName := strings.TrimSpace(c.Identity.FullName)
+	if fullName == "" {
 		r.Errors = append(r.Errors, "missing identity.full_name")
 		score -= 20
+	} else if IsStarterIdentityValue("full_name", fullName) {
+		r.Errors = append(r.Errors, "identity.full_name still uses starter placeholder value")
+		score -= 20
 	}
-	if strings.TrimSpace(c.Identity.Email) == "" {
+	email := strings.TrimSpace(c.Identity.Email)
+	if email == "" {
 		r.Errors = append(r.Errors, "missing identity.email")
+		score -= 20
+	} else if IsStarterIdentityValue("email", email) {
+		r.Errors = append(r.Errors, "identity.email still uses starter placeholder value")
 		score -= 20
 	}
 	if strings.TrimSpace(c.Identity.ResidenceCountry) == "" {

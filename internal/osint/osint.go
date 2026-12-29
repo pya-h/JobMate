@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/council"
@@ -77,6 +78,16 @@ type ResearchResult struct {
 	AICalls            int                      `json:"ai_calls"`
 	UsedCouncil        bool                     `json:"used_council"`
 	JudgeSkipped       bool                     `json:"judge_skipped,omitempty"`
+}
+
+var (
+	osintLexOnce   sync.Once
+	osintLexCached *compute.LexiconBundle
+)
+
+func osintDefaultLexicon() *compute.LexiconBundle {
+	osintLexOnce.Do(func() { osintLexCached = compute.DefaultLexiconBundle() })
+	return osintLexCached
 }
 
 var osintQueryTerms = []string{
@@ -314,6 +325,7 @@ func Research(ctx context.Context, router *search.Router, req ResearchRequest) (
 	if router != nil {
 		var queryErrs int
 		var lastQueryErr error
+		hitGroups := make([][]discoverweb.SearchHit, 0, len(queries))
 		for _, q := range queries {
 			hits, backend, err := router.SearchWithMeta(ctx, q, defaultMaxSearchHits)
 			if err != nil {
@@ -322,6 +334,7 @@ func Research(ctx context.Context, router *search.Router, req ResearchRequest) (
 				continue
 			}
 			lastBackend = backend
+			hitGroups = append(hitGroups, hits)
 			for _, h := range hits {
 				allHits = append(allHits, h)
 				if h.Snippet != "" {
@@ -337,23 +350,37 @@ func Research(ctx context.Context, router *search.Router, req ResearchRequest) (
 			return ResearchResult{}, fmt.Errorf("osint search failed: %w", lastQueryErr)
 		}
 
-		for _, h := range allHits {
-			if len(fetchedURLs) >= maxPages {
-				break
+		// Round-robin across query result groups so query 1 cannot starve
+		// EOR, layoff, or interview queries of fetch slots.
+		maxGroupLen := 0
+		for _, g := range hitGroups {
+			if len(g) > maxGroupLen {
+				maxGroupLen = len(g)
 			}
-			if h.URL == "" {
-				continue
+		}
+		for slot := 0; slot < maxGroupLen && len(fetchedURLs) < maxPages; slot++ {
+			for _, g := range hitGroups {
+				if len(fetchedURLs) >= maxPages {
+					break
+				}
+				if slot >= len(g) {
+					continue
+				}
+				h := g[slot]
+				if h.URL == "" {
+					continue
+				}
+				if _, seen := fetchedURLs[h.URL]; seen {
+					continue
+				}
+				fetchedURLs[h.URL] = struct{}{}
+				txt, extractor, err := router.FetchPageText(ctx, h.URL)
+				if err != nil || txt == "" {
+					continue
+				}
+				docs[h.URL] = txt
+				sourcesUsed = append(sourcesUsed, h.URL+" ("+extractor+")")
 			}
-			if _, seen := fetchedURLs[h.URL]; seen {
-				continue
-			}
-			fetchedURLs[h.URL] = struct{}{}
-			txt, extractor, err := router.FetchPageText(ctx, h.URL)
-			if err != nil || txt == "" {
-				continue
-			}
-			docs[h.URL] = txt
-			sourcesUsed = append(sourcesUsed, h.URL+" ("+extractor+")")
 		}
 	}
 
@@ -497,7 +524,7 @@ func ExtractDeterministicBrief(slug, company string, passages []Passage, hits []
 			brief.HiringModelEvidence = domain.HiringModelEntityOnly
 		}
 	}
-	brief.VerifiedTechStack = compute.DefaultLexiconBundle().ExtractSkills(full)
+	brief.VerifiedTechStack = osintDefaultLexicon().ExtractSkills(full)
 
 	for _, m := range reGitHubOrg.FindAllStringSubmatch(full, 10) {
 		if len(m) >= 2 {
@@ -600,13 +627,21 @@ func mergeSynthesisText(brief *domain.CompanyIntelBrief, raw string) {
 			AssessmentHints       []string `json:"assessment_hints"`
 		}
 		if err := json.Unmarshal([]byte(trimmed[start:end+1]), &patch); err == nil {
-			if patch.LegalJurisdiction != "" {
+			isPlaceholder := func(s string) bool {
+				switch strings.ToLower(strings.TrimSpace(s)) {
+				case "", "unknown", "n/a", "none", "null", "not stated", "not found":
+					return true
+				default:
+					return false
+				}
+			}
+			if !isPlaceholder(patch.LegalJurisdiction) {
 				brief.LegalJurisdiction = patch.LegalJurisdiction
 			}
-			if patch.ParentEntity != "" {
+			if !isPlaceholder(patch.ParentEntity) {
 				brief.ParentEntity = patch.ParentEntity
 			}
-			if patch.USEUNexusRisk != "" {
+			if !isPlaceholder(patch.USEUNexusRisk) {
 				brief.USEUNexusRisk = patch.USEUNexusRisk
 			}
 			if patch.HiringModelEvidence != "" {

@@ -90,9 +90,6 @@ func Classify(ctx context.Context, raw string, fallback FallbackClassifier) (Cat
 	if projectScore >= 1 && projectScore >= problemScore {
 		return CategoryProudProject, 0.85, false
 	}
-	if problemScore >= 1 && hasFixVerb {
-		return CategoryComplexProblem, 0.85, false
-	}
 	if prefScore >= 1 && problemScore == 0 && projectScore == 0 {
 		return CategoryPreference, 0.85, false
 	}
@@ -280,7 +277,7 @@ func deriveTitle(text string, maxLen int) string {
 
 func stripExplicitPrefix(text string) string {
 	lower := strings.ToLower(text)
-	for _, p := range []string{"problem:", "fix:", "incident:", "bug:", "project:", "proud project:", "proud:", "faq:", "answer:", "pref:", "preference:", "filter:", "fact:", "note:"} {
+	for _, p := range []string{"problem:", "fix:", "incident:", "bug:", "project:", "proud project:", "proud:", "faq:", "answer:", "q:", "pref:", "preference:", "filter:", "fact:", "note:"} {
 		if strings.HasPrefix(lower, p) {
 			return strings.TrimSpace(text[len(p):])
 		}

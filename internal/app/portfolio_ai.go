@@ -70,7 +70,25 @@ func (a portfolioAnalyzer) FinalizeProblems(ctx context.Context, candidates []mi
 	if len(candidates) != 1 {
 		return nil, fmt.Errorf("problem analysis expects one repository batch, got %d", len(candidates))
 	}
-	payload, err := json.Marshal(candidates[0])
+	c := candidates[0]
+	type compactExisting struct {
+		ID        string `json:"id"`
+		Title     string `json:"title"`
+		RootCause string `json:"root_cause,omitempty"`
+	}
+	existing := make([]compactExisting, 0, len(c.ExistingProblems))
+	for _, ep := range c.ExistingProblems {
+		existing = append(existing, compactExisting{ID: ep.ID, Title: ep.Title, RootCause: ep.RootCause})
+	}
+	compactPayload := map[string]any{
+		"project_ref":         c.ProjectRef,
+		"repo_description":    c.RepoDescription,
+		"primary_language":    c.PrimaryLanguage,
+		"repo_readme_excerpt": c.RepoReadmeExcerpt,
+		"existing_problems":   existing,
+		"commits":             c.Commits,
+	}
+	payload, err := json.Marshal(compactPayload)
 	if err != nil {
 		return nil, fmt.Errorf("encode commit evidence: %w", err)
 	}

@@ -34,8 +34,10 @@ func main() {
 	})
 
 	cmd := cli.NewRootCmd(svc, os.Stdout, os.Stderr)
-	if err := cmd.Execute(); err != nil {
-		fmt.Fprintf(os.Stderr, "error: %v\n", err)
+	execErr := cmd.Execute()
+	svc.Close()
+	if execErr != nil {
+		fmt.Fprintf(os.Stderr, "error: %v\n", execErr)
 		os.Exit(1)
 	}
 }

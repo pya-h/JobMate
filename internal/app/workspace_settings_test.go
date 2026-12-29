@@ -162,6 +162,32 @@ func TestUpdateWorkspaceSettingsInitializesPersistsAndAllowsZeroValues(t *testin
 	if !reflect.DeepEqual(reloaded, updated) {
 		t.Fatalf("persisted settings mismatch:\n got %+v\nwant %+v", reloaded, updated)
 	}
+
+	budget := int64(250000)
+	floor := 80000.0
+	adv, err := svc.UpdateWorkspaceSettings(context.Background(), "alice", app.WorkspaceSettingsPatch{
+		PerCompanyCooldownDays:      settingsIntPtr(21),
+		DailyCloudTokenBudget:       &budget,
+		PlanBTitles:                 []string{"Platform Engineer"},
+		ExcludedTerms:               []string{"unpaid", "intern"},
+		AllowedRegions:              []string{"Worldwide", "EMEA"},
+		RequiresEOROrContractor:     settingsBoolPtr(true),
+		DeepCountryRestrictionCheck: settingsBoolPtr(true),
+		MinTimezoneOverlapHours:     settingsIntPtr(4),
+		CompMinFloor:                &floor,
+		ResumeMaxPages:              settingsIntPtr(2),
+		Snowball:                    settingsBoolPtr(false),
+	})
+	if err != nil {
+		t.Fatalf("advanced UpdateWorkspaceSettings: %v", err)
+	}
+	if adv.PerCompanyCooldownDays != 21 || adv.DailyCloudTokenBudget != 250000 ||
+		len(adv.PlanBTitles) != 1 || len(adv.ExcludedTerms) != 2 || len(adv.AllowedRegions) != 2 ||
+		!adv.RequiresEOROrContractor || !adv.DeepCountryRestrictionCheck ||
+		adv.MinTimezoneOverlapHours != 4 || adv.CompMinFloor != 80000 ||
+		adv.ResumeMaxPages != 2 || adv.Snowball {
+		t.Fatalf("advanced settings mismatch: %+v", adv)
+	}
 }
 
 func TestGetKBIdentitySummaryCountsTopSkillsAndOpenQuestions(t *testing.T) {

@@ -40,7 +40,7 @@ var antiBotTextPattern = regexp.MustCompile(`(?i)verify you are human|complete t
 
 var authTextPattern = regexp.MustCompile(`(?i)log in to apply|create an account to apply|sign in to apply|sign in required to continue`)
 
-var emailCodePattern = regexp.MustCompile(`(?i)enter (?:the )?(?:verification|security|one[- ]time|6[- ]digit) code|sent a code to your email|check your email for a code|verify your email address to submit`)
+var emailCodePattern = regexp.MustCompile(`(?i)enter (?:the )?(?:verification|security|one[- ]time|6[- ]digit|sms|phone) code|sent a (?:verification )?code to your (?:email|phone)|we emailed you a (?:verification |confirmation )?link|confirm your email(?: address)? to (?:apply|submit|continue)|check your email for a code|verify your email address to submit`)
 
 // aiSubjectStrong lists subject terms that almost always denote an AI system
 // itself. Paired with the broad verb list below, these catch embedded traps

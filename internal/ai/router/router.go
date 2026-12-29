@@ -26,6 +26,7 @@ const (
 	modelDiscoveryRetryTTL = 30 * time.Second
 	promptCacheTTL         = 24 * time.Hour
 	maxMemCacheEntries     = 512
+	memCacheEvictBatch     = 128
 	streamFlushInterval    = 80 * time.Millisecond
 	streamFlushBytes       = 64
 	maxEventTextPreview    = 1200
@@ -58,6 +59,87 @@ type AgentEvent struct {
 // routers (e.g. council proposers and judge) finish within the same nanosecond.
 var globalCallSeq atomic.Uint64
 
+// SharedState carries cross-call prompt cache, cooldowns, disable flags,
+// cache hit counters, and Thompson sampling arms across router instances.
+type SharedState struct {
+	mu         sync.Mutex
+	memCache   map[string]provider.GenerateResponse
+	cacheOrder []string
+	disabled   map[string]string
+	cooldowns  map[string]time.Time
+	cacheHits  atomic.Int64
+	Tracker    *bench.ThompsonTracker
+}
+
+func NewSharedState(seed uint64) *SharedState {
+	return &SharedState{
+		memCache:  make(map[string]provider.GenerateResponse),
+		disabled:  make(map[string]string),
+		cooldowns: make(map[string]time.Time),
+		Tracker:   bench.NewThompsonTracker(seed),
+	}
+}
+
+func (ss *SharedState) CacheHits() int64 {
+	if ss == nil {
+		return 0
+	}
+	return ss.cacheHits.Load()
+}
+
+func (ss *SharedState) ResetProvider(name string) {
+	if ss == nil {
+		return
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if name == "" {
+		clear(ss.disabled)
+		clear(ss.cooldowns)
+		return
+	}
+	lower := strings.ToLower(strings.TrimSpace(name))
+	for k := range ss.disabled {
+		if strings.EqualFold(k, lower) {
+			delete(ss.disabled, k)
+		}
+	}
+	for k := range ss.cooldowns {
+		if strings.EqualFold(k, lower) {
+			delete(ss.cooldowns, k)
+		}
+	}
+}
+
+func (ss *SharedState) storeMemCache(hash string, resp provider.GenerateResponse) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if _, exists := ss.memCache[hash]; !exists {
+		if len(ss.memCache) >= maxMemCacheEntries {
+			evict := memCacheEvictBatch
+			if evict > len(ss.cacheOrder) {
+				evict = len(ss.cacheOrder)
+			}
+			for _, old := range ss.cacheOrder[:evict] {
+				delete(ss.memCache, old)
+			}
+			ss.cacheOrder = append([]string(nil), ss.cacheOrder[evict:]...)
+		}
+		ss.cacheOrder = append(ss.cacheOrder, hash)
+	}
+	ss.memCache[hash] = resp
+}
+
+func (ss *SharedState) loadMemCache(hash string) (provider.GenerateResponse, bool) {
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	resp, ok := ss.memCache[hash]
+	if ok {
+		ss.cacheHits.Add(1)
+	}
+	return resp, ok
+}
+
 type Options struct {
 	Mode                   domain.AIMode
 	PinnedProvider         string
@@ -70,6 +152,7 @@ type Options struct {
 	DailyCloudTokenBudget  int64
 	Redactor               *redact.Redactor
 	Tracker                *bench.ThompsonTracker
+	Shared                 *SharedState
 	AIStore                ports.AIStore
 	OnStoreError           func(error)
 	OnAgentEvent           func(AgentEvent)
@@ -99,6 +182,7 @@ type Router struct {
 	states      map[string]*providerState
 	order       []string
 	memCache    map[string]provider.GenerateResponse
+	cacheOrder  []string
 	hydrated    bool
 	reqCount    int
 	cloudTok    int64
@@ -128,6 +212,9 @@ func New(opts Options, providers ...provider.Provider) *Router {
 		opts.PinnedProvider = prov
 		opts.PinnedModel = model
 	}
+	if opts.Tracker == nil && opts.Shared != nil {
+		opts.Tracker = opts.Shared.Tracker
+	}
 	nowFn := opts.Now
 	if nowFn == nil {
 		nowFn = time.Now
@@ -152,11 +239,22 @@ func (r *Router) Register(p provider.Provider) {
 	if _, exists := r.states[name]; !exists {
 		r.order = append(r.order, name)
 	}
-	r.states[name] = &providerState{
+	st := &providerState{
 		prov:        p,
 		modelRPD:    make(map[string]int),
 		modelTokens: make(map[string]int64),
 	}
+	if r.opts.Shared != nil {
+		r.opts.Shared.mu.Lock()
+		if reason := r.opts.Shared.disabled[name]; reason != "" {
+			st.disabledReason = reason
+		}
+		if cd := r.opts.Shared.cooldowns[name]; !cd.IsZero() && r.now().Before(cd) {
+			st.cooldownUntil = cd
+		}
+		r.opts.Shared.mu.Unlock()
+	}
+	r.states[name] = st
 }
 
 func (r *Router) Providers() []provider.Provider {
@@ -447,6 +545,7 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 			r.refundBudget(cand.IsLocal())
 			if r.opts.Tracker != nil {
 				r.opts.Tracker.Observe(cand.Name()+":"+modelLabel, false)
+				r.opts.Tracker.Observe(cand.Name()+":auto", false)
 			}
 			lastErr = err
 			willFallback := idx < len(candidates)-1
@@ -481,6 +580,7 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 		}
 		if r.opts.Tracker != nil {
 			r.opts.Tracker.Observe(cand.Name()+":"+modelOrDefault(resp.Model), true)
+			r.opts.Tracker.Observe(cand.Name()+":auto", true)
 		}
 		r.recordSuccess(ctx, cand, resp, promptHash, req.Tier)
 		r.storeCache(ctx, promptHash, resp)
@@ -815,6 +915,17 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 	tokUsed := st.modelTokens[mKey]
 	r.mu.Unlock()
 
+	if r.opts.Shared != nil {
+		r.opts.Shared.mu.Lock()
+		if disabled != "" {
+			r.opts.Shared.disabled[p.Name()] = disabled
+		}
+		if !cooldown.IsZero() && now.Before(cooldown) {
+			r.opts.Shared.cooldowns[p.Name()] = cooldown
+		}
+		r.opts.Shared.mu.Unlock()
+	}
+
 	if r.opts.AIStore != nil {
 		var cdPtr *time.Time
 		if !cooldown.IsZero() {
@@ -934,6 +1045,11 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 }
 
 func (r *Router) lookupCache(ctx context.Context, hash string) (provider.GenerateResponse, bool) {
+	if r.opts.Shared != nil {
+		if cached, ok := r.opts.Shared.loadMemCache(hash); ok {
+			return cached, true
+		}
+	}
 	r.mu.Lock()
 	cached, ok := r.memCache[hash]
 	r.mu.Unlock()
@@ -954,8 +1070,11 @@ func (r *Router) lookupCache(ctx context.Context, hash string) (provider.Generat
 				TokensIn:  e.TokensIn,
 				TokensOut: e.TokensOut,
 			}
+			if r.opts.Shared != nil {
+				r.opts.Shared.storeMemCache(hash, resp)
+			}
 			r.mu.Lock()
-			r.memCache[hash] = resp
+			r.storeLocalMemCacheLocked(hash, resp)
 			r.mu.Unlock()
 			return resp, true
 		}
@@ -963,14 +1082,31 @@ func (r *Router) lookupCache(ctx context.Context, hash string) (provider.Generat
 	return provider.GenerateResponse{}, false
 }
 
+func (r *Router) storeLocalMemCacheLocked(hash string, resp provider.GenerateResponse) {
+	if _, exists := r.memCache[hash]; !exists {
+		if len(r.memCache) >= maxMemCacheEntries {
+			evict := memCacheEvictBatch
+			if evict > len(r.cacheOrder) {
+				evict = len(r.cacheOrder)
+			}
+			for _, old := range r.cacheOrder[:evict] {
+				delete(r.memCache, old)
+			}
+			r.cacheOrder = append([]string(nil), r.cacheOrder[evict:]...)
+		}
+		r.cacheOrder = append(r.cacheOrder, hash)
+	}
+	r.memCache[hash] = resp
+}
+
 func (r *Router) storeCache(ctx context.Context, hash string, resp provider.GenerateResponse) {
 	now := r.now()
 	exp := now.Add(promptCacheTTL)
-	r.mu.Lock()
-	if len(r.memCache) >= maxMemCacheEntries {
-		clear(r.memCache)
+	if r.opts.Shared != nil {
+		r.opts.Shared.storeMemCache(hash, resp)
 	}
-	r.memCache[hash] = resp
+	r.mu.Lock()
+	r.storeLocalMemCacheLocked(hash, resp)
 	r.mu.Unlock()
 	if r.opts.AIStore != nil {
 		if err := r.opts.AIStore.PromptCachePut(ctx, r.opts.UserID, ports.PromptCacheEntry{

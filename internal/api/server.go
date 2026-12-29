@@ -2,6 +2,8 @@ package api
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"io/fs"
 	"net/http"
@@ -26,6 +28,9 @@ type Server struct {
 	activeRun bool
 	runCancel context.CancelFunc
 	runWG     sync.WaitGroup
+
+	uiETagMu sync.RWMutex
+	uiETags  map[string]string
 }
 
 func NewServer(svc *app.Service, cfg ServerConfig, uiFS fs.FS) (*Server, error) {
@@ -97,6 +102,7 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/providers/models", s.handleListProviderModels)
 	apiMux.HandleFunc("POST /api/v1/providers/select", s.handleSelectAIModel)
 	apiMux.HandleFunc("POST /api/v1/providers/toggle", s.handleToggleProvider)
+	apiMux.HandleFunc("POST /api/v1/providers/reset-quota", s.handleResetProviderQuota)
 	apiMux.HandleFunc("GET /api/v1/ai/stats", s.handleAIStats)
 	apiMux.HandleFunc("POST /api/v1/providers/test", s.handleTestProviders)
 	apiMux.HandleFunc("POST /api/v1/providers/bench", s.handleBenchProviders)
@@ -159,6 +165,7 @@ func (s *Server) buildHandler() http.Handler {
 
 	// Runs, deliverables, approvals, feedback, prep & reports.
 	apiMux.HandleFunc("POST /api/v1/run", s.handleRunBatch)
+	apiMux.HandleFunc("POST /api/v1/run/cancel", s.handleCancelRun)
 	apiMux.HandleFunc("GET /api/v1/applications", s.handleListApplications)
 	apiMux.HandleFunc("GET /api/v1/applications/{slug}", s.handleGetBundle)
 	apiMux.HandleFunc("GET /api/v1/applications/{slug}/audit", s.handleAuditBundle)
@@ -232,6 +239,13 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", mimeForUIFile(reqPath))
+	etag := s.uiAssetETag(reqPath, data)
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "no-cache")
+	if match := strings.TrimSpace(r.Header.Get("If-None-Match")); match != "" && (match == etag || match == "*") {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method == http.MethodHead {
 		return
@@ -239,6 +253,26 @@ func (s *Server) handleUI(w http.ResponseWriter, r *http.Request) {
 	if _, err := w.Write(data); err != nil {
 		return
 	}
+}
+
+func (s *Server) uiAssetETag(reqPath string, data []byte) string {
+	s.uiETagMu.RLock()
+	if s.uiETags != nil {
+		if tag, ok := s.uiETags[reqPath]; ok {
+			s.uiETagMu.RUnlock()
+			return tag
+		}
+	}
+	s.uiETagMu.RUnlock()
+	sum := sha256.Sum256(data)
+	tag := `"` + hex.EncodeToString(sum[:8]) + `"`
+	s.uiETagMu.Lock()
+	if s.uiETags == nil {
+		s.uiETags = make(map[string]string)
+	}
+	s.uiETags[reqPath] = tag
+	s.uiETagMu.Unlock()
+	return tag
 }
 
 func mimeForUIFile(name string) string {

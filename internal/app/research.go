@@ -306,6 +306,15 @@ func (s *Service) InspectForm(ctx context.Context, userSlug, applyURL string, op
 	}, nil
 }
 
+func (s *Service) resetSearchRouterDisabled() {
+	s.mu.Lock()
+	cache := s.searchCache
+	s.mu.Unlock()
+	if cache != nil && cache.router != nil {
+		cache.router.ResetDisabled()
+	}
+}
+
 func (s *Service) buildSearchRouter(cfg config.Config) *search.Router {
 	offlineLocal := cfg.AI.Mode == domain.AIModeOfflineLocalOnly
 	searx := strings.TrimSpace(cfg.Search.SearXNGURL)

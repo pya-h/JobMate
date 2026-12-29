@@ -15,64 +15,86 @@ import (
 // WorkspaceSettingsView is the UI-editable subset of the workspace config,
 // rendered as plain current values.
 type WorkspaceSettingsView struct {
-	ApplyMode                  string   `json:"apply_mode"`
-	CoverLetterPolicy          string   `json:"cover_letter_policy"`
-	AIMode                     string   `json:"ai_mode"`
-	PinnedModel                string   `json:"pinned_model"`
-	ForceCheapForTrivial       bool     `json:"force_cheap_for_trivial"`
-	CouncilEnabled             bool     `json:"council_enabled"`
-	CouncilTrigger             string   `json:"council_trigger"`
-	MaxCandidatesPerRun        int      `json:"max_candidates_per_run"`
-	KBRefreshIntervalHours     int      `json:"kb_refresh_interval_hours"`
-	SourceRefreshIntervalHours int      `json:"source_refresh_interval_hours"`
-	DailyApplyCap              int      `json:"daily_apply_cap"`
-	MaxAIRequestsPerRun        int      `json:"max_ai_requests_per_run"`
-	PrimaryTitles              []string `json:"primary_titles,omitempty"`
-	WorkModes                  []string `json:"work_modes,omitempty"`
-	ResidenceCountry           string   `json:"residence_country,omitempty"`
-	MinScore                   float64  `json:"min_score"`
-	FreshnessMaxDays           int      `json:"freshness_max_days"`
-	HumanizerEnabled           bool     `json:"humanizer_enabled"`
-	LearnFromEdits             bool     `json:"learn_from_edits"`
-	SalaryAnswerStyle          string   `json:"salary_answer_style,omitempty"`
-	CompCurrency               string   `json:"comp_currency,omitempty"`
-	CompPeriod                 string   `json:"comp_period,omitempty"`
-	CompTargetAsk              float64  `json:"comp_target_ask"`
-	RedactPIIForCloud          bool     `json:"redact_pii_for_cloud"`
-	AllowTrainingProviders     bool     `json:"allow_training_providers"`
-	RespectRobots              bool     `json:"respect_robots"`
-	ConfigFile                 string   `json:"config_file"`
+	ApplyMode                   string   `json:"apply_mode"`
+	CoverLetterPolicy           string   `json:"cover_letter_policy"`
+	AIMode                      string   `json:"ai_mode"`
+	PinnedModel                 string   `json:"pinned_model"`
+	ForceCheapForTrivial        bool     `json:"force_cheap_for_trivial"`
+	CouncilEnabled              bool     `json:"council_enabled"`
+	CouncilTrigger              string   `json:"council_trigger"`
+	MaxCandidatesPerRun         int      `json:"max_candidates_per_run"`
+	KBRefreshIntervalHours      int      `json:"kb_refresh_interval_hours"`
+	SourceRefreshIntervalHours  int      `json:"source_refresh_interval_hours"`
+	DailyApplyCap               int      `json:"daily_apply_cap"`
+	PerCompanyCooldownDays      int      `json:"per_company_cooldown_days"`
+	MaxAIRequestsPerRun         int      `json:"max_ai_requests_per_run"`
+	DailyCloudTokenBudget       int64    `json:"daily_cloud_token_budget"`
+	PrimaryTitles               []string `json:"primary_titles,omitempty"`
+	PlanBTitles                 []string `json:"plan_b_titles,omitempty"`
+	ExcludedTerms               []string `json:"excluded_terms,omitempty"`
+	WorkModes                   []string `json:"work_modes,omitempty"`
+	ResidenceCountry            string   `json:"residence_country,omitempty"`
+	AllowedRegions              []string `json:"allowed_regions,omitempty"`
+	RequiresEOROrContractor     bool     `json:"requires_eor_or_contractor"`
+	DeepCountryRestrictionCheck bool     `json:"deep_country_restriction_check"`
+	MinTimezoneOverlapHours     int      `json:"min_timezone_overlap_hours"`
+	MinScore                    float64  `json:"min_score"`
+	FreshnessMaxDays            int      `json:"freshness_max_days"`
+	HumanizerEnabled            bool     `json:"humanizer_enabled"`
+	LearnFromEdits              bool     `json:"learn_from_edits"`
+	SalaryAnswerStyle           string   `json:"salary_answer_style,omitempty"`
+	CompCurrency                string   `json:"comp_currency,omitempty"`
+	CompPeriod                  string   `json:"comp_period,omitempty"`
+	CompMinFloor                float64  `json:"comp_min_floor"`
+	CompTargetAsk               float64  `json:"comp_target_ask"`
+	ResumeMaxPages              int      `json:"resume_max_pages"`
+	RedactPIIForCloud           bool     `json:"redact_pii_for_cloud"`
+	AllowTrainingProviders      bool     `json:"allow_training_providers"`
+	RespectRobots               bool     `json:"respect_robots"`
+	Snowball                    bool     `json:"snowball"`
+	ConfigFile                  string   `json:"config_file"`
 }
 
 // WorkspaceSettingsPatch carries optional updates; nil fields are left
 // unchanged so clients can send partial updates.
 type WorkspaceSettingsPatch struct {
-	ApplyMode                  *string  `json:"apply_mode"`
-	CoverLetterPolicy          *string  `json:"cover_letter_policy"`
-	AIMode                     *string  `json:"ai_mode"`
-	PinnedModel                *string  `json:"pinned_model"`
-	ForceCheapForTrivial       *bool    `json:"force_cheap_for_trivial"`
-	CouncilEnabled             *bool    `json:"council_enabled"`
-	CouncilTrigger             *string  `json:"council_trigger"`
-	MaxCandidatesPerRun        *int     `json:"max_candidates_per_run"`
-	KBRefreshIntervalHours     *int     `json:"kb_refresh_interval_hours"`
-	SourceRefreshIntervalHours *int     `json:"source_refresh_interval_hours"`
-	DailyApplyCap              *int     `json:"daily_apply_cap"`
-	MaxAIRequestsPerRun        *int     `json:"max_ai_requests_per_run"`
-	PrimaryTitles              []string `json:"primary_titles"`
-	WorkModes                  []string `json:"work_modes"`
-	ResidenceCountry           *string  `json:"residence_country"`
-	MinScore                   *float64 `json:"min_score"`
-	FreshnessMaxDays           *int     `json:"freshness_max_days"`
-	HumanizerEnabled           *bool    `json:"humanizer_enabled"`
-	LearnFromEdits             *bool    `json:"learn_from_edits"`
-	SalaryAnswerStyle          *string  `json:"salary_answer_style"`
-	CompCurrency               *string  `json:"comp_currency"`
-	CompPeriod                 *string  `json:"comp_period"`
-	CompTargetAsk              *float64 `json:"comp_target_ask"`
-	RedactPIIForCloud          *bool    `json:"redact_pii_for_cloud"`
-	AllowTrainingProviders     *bool    `json:"allow_training_providers"`
-	RespectRobots              *bool    `json:"respect_robots"`
+	ApplyMode                   *string  `json:"apply_mode"`
+	CoverLetterPolicy           *string  `json:"cover_letter_policy"`
+	AIMode                      *string  `json:"ai_mode"`
+	PinnedModel                 *string  `json:"pinned_model"`
+	ForceCheapForTrivial        *bool    `json:"force_cheap_for_trivial"`
+	CouncilEnabled              *bool    `json:"council_enabled"`
+	CouncilTrigger              *string  `json:"council_trigger"`
+	MaxCandidatesPerRun         *int     `json:"max_candidates_per_run"`
+	KBRefreshIntervalHours      *int     `json:"kb_refresh_interval_hours"`
+	SourceRefreshIntervalHours  *int     `json:"source_refresh_interval_hours"`
+	DailyApplyCap               *int     `json:"daily_apply_cap"`
+	PerCompanyCooldownDays      *int     `json:"per_company_cooldown_days"`
+	MaxAIRequestsPerRun         *int     `json:"max_ai_requests_per_run"`
+	DailyCloudTokenBudget       *int64   `json:"daily_cloud_token_budget"`
+	PrimaryTitles               []string `json:"primary_titles"`
+	PlanBTitles                 []string `json:"plan_b_titles"`
+	ExcludedTerms               []string `json:"excluded_terms"`
+	WorkModes                   []string `json:"work_modes"`
+	ResidenceCountry            *string  `json:"residence_country"`
+	AllowedRegions              []string `json:"allowed_regions"`
+	RequiresEOROrContractor     *bool    `json:"requires_eor_or_contractor"`
+	DeepCountryRestrictionCheck *bool    `json:"deep_country_restriction_check"`
+	MinTimezoneOverlapHours     *int     `json:"min_timezone_overlap_hours"`
+	MinScore                    *float64 `json:"min_score"`
+	FreshnessMaxDays            *int     `json:"freshness_max_days"`
+	HumanizerEnabled            *bool    `json:"humanizer_enabled"`
+	LearnFromEdits              *bool    `json:"learn_from_edits"`
+	SalaryAnswerStyle           *string  `json:"salary_answer_style"`
+	CompCurrency                *string  `json:"comp_currency"`
+	CompPeriod                  *string  `json:"comp_period"`
+	CompMinFloor                *float64 `json:"comp_min_floor"`
+	CompTargetAsk               *float64 `json:"comp_target_ask"`
+	ResumeMaxPages              *int     `json:"resume_max_pages"`
+	RedactPIIForCloud           *bool    `json:"redact_pii_for_cloud"`
+	AllowTrainingProviders      *bool    `json:"allow_training_providers"`
+	RespectRobots               *bool    `json:"respect_robots"`
+	Snowball                    *bool    `json:"snowball"`
 }
 
 func (s *Service) GetWorkspaceSettings(userSlug string) (WorkspaceSettingsView, error) {
@@ -176,17 +198,44 @@ func (s *Service) UpdateWorkspaceSettings(ctx context.Context, userSlug string, 
 		if err := applyIntPatch("daily_apply_cap", patch.DailyApplyCap, &cfg.Limits.DailyApplyCap, 0); err != nil {
 			return err
 		}
+		if err := applyIntPatch("per_company_cooldown_days", patch.PerCompanyCooldownDays, &cfg.Limits.PerCompanyCooldownDays, 0); err != nil {
+			return err
+		}
 		if err := applyIntPatch("max_ai_requests_per_run", patch.MaxAIRequestsPerRun, &cfg.Limits.MaxAIRequestsPerRun, 0); err != nil {
 			return err
 		}
+		if patch.DailyCloudTokenBudget != nil {
+			if *patch.DailyCloudTokenBudget < 0 {
+				return invalidSetting("daily_cloud_token_budget", fmt.Sprintf("%d", *patch.DailyCloudTokenBudget))
+			}
+			cfg.Limits.DailyCloudTokenBudget = *patch.DailyCloudTokenBudget
+		}
 		if patch.PrimaryTitles != nil {
 			cfg.Filters.PrimaryTitles = cleanStringList(patch.PrimaryTitles)
+		}
+		if patch.PlanBTitles != nil {
+			cfg.Filters.PlanBTitles = cleanStringList(patch.PlanBTitles)
+		}
+		if patch.ExcludedTerms != nil {
+			cfg.Filters.ExcludedTerms = cleanStringList(patch.ExcludedTerms)
 		}
 		if patch.WorkModes != nil {
 			cfg.Filters.WorkModes = cleanStringList(patch.WorkModes)
 		}
 		if patch.ResidenceCountry != nil {
 			cfg.Filters.Location.ResidenceCountry = strings.TrimSpace(*patch.ResidenceCountry)
+		}
+		if patch.AllowedRegions != nil {
+			cfg.Filters.Location.AllowedRegions = cleanStringList(patch.AllowedRegions)
+		}
+		if patch.RequiresEOROrContractor != nil {
+			cfg.Filters.Location.RequiresEOROrContractor = *patch.RequiresEOROrContractor
+		}
+		if patch.DeepCountryRestrictionCheck != nil {
+			cfg.Filters.Location.DeepCountryRestrictionCheck = *patch.DeepCountryRestrictionCheck
+		}
+		if err := applyIntPatch("min_timezone_overlap_hours", patch.MinTimezoneOverlapHours, &cfg.Filters.Location.MinTimezoneOverlapHours, 0); err != nil {
+			return err
 		}
 		if patch.MinScore != nil {
 			if *patch.MinScore < 0 || *patch.MinScore > 100 {
@@ -218,11 +267,20 @@ func (s *Service) UpdateWorkspaceSettings(ctx context.Context, userSlug string, 
 				return invalidSetting("comp_period", *patch.CompPeriod)
 			}
 		}
+		if patch.CompMinFloor != nil {
+			if *patch.CompMinFloor < 0 {
+				return invalidSetting("comp_min_floor", fmt.Sprintf("%.2f", *patch.CompMinFloor))
+			}
+			cfg.Compensation.MinFloor = *patch.CompMinFloor
+		}
 		if patch.CompTargetAsk != nil {
 			if *patch.CompTargetAsk < 0 {
 				return invalidSetting("comp_target_ask", fmt.Sprintf("%.2f", *patch.CompTargetAsk))
 			}
 			cfg.Compensation.TargetAsk = *patch.CompTargetAsk
+		}
+		if err := applyIntPatch("resume_max_pages", patch.ResumeMaxPages, &cfg.Resume.MaxPages, 1); err != nil {
+			return err
 		}
 		if patch.RedactPIIForCloud != nil {
 			cfg.Privacy.RedactPIIForCloud = *patch.RedactPIIForCloud
@@ -232,6 +290,9 @@ func (s *Service) UpdateWorkspaceSettings(ctx context.Context, userSlug string, 
 		}
 		if patch.RespectRobots != nil {
 			cfg.Sources.RespectRobots = *patch.RespectRobots
+		}
+		if patch.Snowball != nil {
+			cfg.Sources.Snowball = *patch.Snowball
 		}
 
 		if _, statErr := os.Stat(ws.ConfigFile); os.IsNotExist(statErr) {
@@ -277,33 +338,44 @@ func cleanStringList(items []string) []string {
 
 func workspaceSettingsView(ws workspace.Paths, cfg config.Config) WorkspaceSettingsView {
 	return WorkspaceSettingsView{
-		ApplyMode:                  string(cfg.Automation.ApplyMode),
-		CoverLetterPolicy:          string(cfg.Automation.CoverLetterPolicy),
-		AIMode:                     string(cfg.AI.Mode),
-		PinnedModel:                cfg.AI.PinnedModel,
-		ForceCheapForTrivial:       cfg.AI.ForceCheapForTrivial,
-		CouncilEnabled:             cfg.AI.Council.Enabled,
-		CouncilTrigger:             string(cfg.AI.Council.Trigger),
-		MaxCandidatesPerRun:        cfg.Workspace.MaxCandidatesPerRun,
-		KBRefreshIntervalHours:     cfg.Workspace.KBRefreshIntervalHours,
-		SourceRefreshIntervalHours: cfg.Workspace.SourceRefreshIntervalHours,
-		DailyApplyCap:              cfg.Limits.DailyApplyCap,
-		MaxAIRequestsPerRun:        cfg.Limits.MaxAIRequestsPerRun,
-		PrimaryTitles:              cfg.Filters.PrimaryTitles,
-		WorkModes:                  cfg.Filters.WorkModes,
-		ResidenceCountry:           cfg.Filters.Location.ResidenceCountry,
-		MinScore:                   cfg.Filters.MinScore,
-		FreshnessMaxDays:           cfg.Filters.FreshnessMaxDays,
-		HumanizerEnabled:           cfg.Humanizer.Enabled,
-		LearnFromEdits:             cfg.Humanizer.LearnFromEdits,
-		SalaryAnswerStyle:          cfg.Answers.SalaryAnswerStyle,
-		CompCurrency:               cfg.Compensation.Currency,
-		CompPeriod:                 cfg.Compensation.Period,
-		CompTargetAsk:              cfg.Compensation.TargetAsk,
-		RedactPIIForCloud:          cfg.Privacy.RedactPIIForCloud,
-		AllowTrainingProviders:     cfg.Privacy.AllowTrainingProviders,
-		RespectRobots:              cfg.Sources.RespectRobots,
-		ConfigFile:                 ws.ConfigFile,
+		ApplyMode:                   string(cfg.Automation.ApplyMode),
+		CoverLetterPolicy:           string(cfg.Automation.CoverLetterPolicy),
+		AIMode:                      string(cfg.AI.Mode),
+		PinnedModel:                 cfg.AI.PinnedModel,
+		ForceCheapForTrivial:        cfg.AI.ForceCheapForTrivial,
+		CouncilEnabled:              cfg.AI.Council.Enabled,
+		CouncilTrigger:              string(cfg.AI.Council.Trigger),
+		MaxCandidatesPerRun:         cfg.Workspace.MaxCandidatesPerRun,
+		KBRefreshIntervalHours:      cfg.Workspace.KBRefreshIntervalHours,
+		SourceRefreshIntervalHours:  cfg.Workspace.SourceRefreshIntervalHours,
+		DailyApplyCap:               cfg.Limits.DailyApplyCap,
+		PerCompanyCooldownDays:      cfg.Limits.PerCompanyCooldownDays,
+		MaxAIRequestsPerRun:         cfg.Limits.MaxAIRequestsPerRun,
+		DailyCloudTokenBudget:       cfg.Limits.DailyCloudTokenBudget,
+		PrimaryTitles:               cfg.Filters.PrimaryTitles,
+		PlanBTitles:                 cfg.Filters.PlanBTitles,
+		ExcludedTerms:               cfg.Filters.ExcludedTerms,
+		WorkModes:                   cfg.Filters.WorkModes,
+		ResidenceCountry:            cfg.Filters.Location.ResidenceCountry,
+		AllowedRegions:              cfg.Filters.Location.AllowedRegions,
+		RequiresEOROrContractor:     cfg.Filters.Location.RequiresEOROrContractor,
+		DeepCountryRestrictionCheck: cfg.Filters.Location.DeepCountryRestrictionCheck,
+		MinTimezoneOverlapHours:     cfg.Filters.Location.MinTimezoneOverlapHours,
+		MinScore:                    cfg.Filters.MinScore,
+		FreshnessMaxDays:            cfg.Filters.FreshnessMaxDays,
+		HumanizerEnabled:            cfg.Humanizer.Enabled,
+		LearnFromEdits:              cfg.Humanizer.LearnFromEdits,
+		SalaryAnswerStyle:           cfg.Answers.SalaryAnswerStyle,
+		CompCurrency:                cfg.Compensation.Currency,
+		CompPeriod:                  cfg.Compensation.Period,
+		CompMinFloor:                cfg.Compensation.MinFloor,
+		CompTargetAsk:               cfg.Compensation.TargetAsk,
+		ResumeMaxPages:              cfg.Resume.MaxPages,
+		RedactPIIForCloud:           cfg.Privacy.RedactPIIForCloud,
+		AllowTrainingProviders:      cfg.Privacy.AllowTrainingProviders,
+		RespectRobots:               cfg.Sources.RespectRobots,
+		Snowball:                    cfg.Sources.Snowball,
+		ConfigFile:                  ws.ConfigFile,
 	}
 }
 

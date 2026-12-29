@@ -188,7 +188,7 @@ func TestCheckPreconditionsCapAndCooldown(t *testing.T) {
 		Capture: cleanCap,
 		QAClean: true,
 		Policy:  Policy{ApplyMode: domain.ApplyModeFullAuto, PerCompanyCooldownDays: 30, CompanyLastAppliedAt: &last},
-	}, now); bl != domain.BlockerDailyCapReached {
+	}, now); bl != domain.BlockerCompanyCooldown {
 		t.Fatalf("expected cooldown blocker, got %s", bl)
 	}
 	if bl, _, await := CheckPreconditions(Request{

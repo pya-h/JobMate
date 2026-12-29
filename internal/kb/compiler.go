@@ -58,9 +58,8 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 	}
 
 	// Fast warm path: when every file path and BLAKE3 hash matches compiled_kb.json
-	// and the compiled cache is under 24 hours old, skip chunking and parsing.
-	if hasPrev && prev.SchemaVersion == CompiledSchemaVersion && mapsEqual(prev.SourceHashes, fileHashes) &&
-		(prev.CompiledAt.IsZero() || time.Since(prev.CompiledAt) < 24*time.Hour) {
+	// and the schema version matches, skip chunking and parsing.
+	if hasPrev && prev.SchemaVersion == CompiledSchemaVersion && mapsEqual(prev.SourceHashes, fileHashes) {
 		chunksTotal := len(prev.ChunkHashes)
 		return CompileResult{
 			Compiled:        prev,
@@ -189,6 +188,7 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 		}
 	}
 
+	compiled.Skills = mergeSkills(compiled.Skills)
 	compiled.AnswerBank = answerBank
 	compiled.Preferences = preferences
 	compiled.BaseTemplates = discoverBaseTemplates(kbDir)
@@ -223,6 +223,79 @@ func WalkKBFiles(kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 // WalkKBFilesContext is the context-aware variant of WalkKBFiles.
 func WalkKBFilesContext(ctx context.Context, kbDir string) ([]ports.RawKBFile, map[string]string, error) {
 	return walkKBFiles(ctx, kbDir)
+}
+
+func mergeSkills(skills []domain.SkillEntry) []domain.SkillEntry {
+	if len(skills) <= 1 {
+		return skills
+	}
+	rank := func(m domain.SkillMaturity) int {
+		switch m {
+		case domain.SkillProduction:
+			return 3
+		case domain.SkillProject:
+			return 2
+		case domain.SkillExposure:
+			return 1
+		case domain.SkillAbsent:
+			return 0
+		default:
+			return 0
+		}
+	}
+	idxByKey := make(map[string]int, len(skills))
+	out := make([]domain.SkillEntry, 0, len(skills))
+	for _, sk := range skills {
+		key := strings.ToLower(strings.TrimSpace(sk.CanonicalName))
+		if key == "" {
+			continue
+		}
+		idx, ok := idxByKey[key]
+		if !ok {
+			idxByKey[key] = len(out)
+			out = append(out, sk)
+			continue
+		}
+		cur := &out[idx]
+		if rank(sk.Maturity) > rank(cur.Maturity) {
+			cur.Maturity = sk.Maturity
+		}
+		if sk.YearsEstimate > cur.YearsEstimate {
+			cur.YearsEstimate = sk.YearsEstimate
+		}
+		if sk.LastUsedYear > cur.LastUsedYear {
+			cur.LastUsedYear = sk.LastUsedYear
+		}
+		if cur.Category == "" && sk.Category != "" {
+			cur.Category = sk.Category
+		}
+		if len(sk.Aliases) > 0 {
+			seen := make(map[string]bool, len(cur.Aliases))
+			for _, a := range cur.Aliases {
+				seen[strings.ToLower(a)] = true
+			}
+			for _, a := range sk.Aliases {
+				low := strings.ToLower(a)
+				if a != "" && !seen[low] {
+					cur.Aliases = append(cur.Aliases, a)
+					seen[low] = true
+				}
+			}
+		}
+		if len(sk.EvidenceRefs) > 0 {
+			seen := make(map[string]bool, len(cur.EvidenceRefs))
+			for _, ref := range cur.EvidenceRefs {
+				seen[ref] = true
+			}
+			for _, ref := range sk.EvidenceRefs {
+				if ref != "" && !seen[ref] {
+					cur.EvidenceRefs = append(cur.EvidenceRefs, ref)
+					seen[ref] = true
+				}
+			}
+		}
+	}
+	return out
 }
 
 func walkKBFiles(ctx context.Context, kbDir string) ([]ports.RawKBFile, map[string]string, error) {
@@ -982,7 +1055,7 @@ func parseProjects(body string, prov domain.Provenance) []domain.Project {
 			Name:    sec.title,
 			RepoURL: kv["repo"],
 			LiveURL: kv["live"],
-			Stack:   splitCSVField(kv["stack"]),
+			Stack:   splitListField(kv["stack"]),
 			Bullets: bullets,
 		})
 	}

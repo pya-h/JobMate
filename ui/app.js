@@ -43,6 +43,23 @@
     settingsSeq: 0,
     deliverablesSeq: 0,
     inspectorSeq: 0,
+    discoverSeq: 0,
+    logsRunsSeq: 0,
+    logsDetailSeq: 0,
+    logsSearchTimer: null,
+    allSources: [],
+    sourcesPageSize: 40,
+    allJobs: [],
+    jobsPageSize: 40,
+    allKBFiles: [],
+    allBundles: [],
+    lastDigest: null,
+    lastStatus: null,
+    lastAIStats: null,
+    settingsDirty: false,
+    answersDirty: false,
+    activeRun: false,
+    lastFocusEl: null,
   };
 
   const VIEW_META = {
@@ -314,15 +331,222 @@
     $("logout-token-btn").classList.toggle("hidden", !state.token);
   }
 
+  function formatScore(val) {
+    const n = typeof val === "number" && Number.isFinite(val) ? val : Number(val || 0);
+    return Number.isFinite(n) ? n.toFixed(1) : "0.0";
+  }
+
+  function scoreBadgeClass(val) {
+    const n = Number(val || 0);
+    if (n >= 70) return "badge ok";
+    if (n >= 50) return "badge warn";
+    return "badge err";
+  }
+
+  function renderResultSummary(container, title, chips = [], lines = [], rawObj = null, tone = "ok") {
+    if (!container) return;
+    clear(container);
+    container.classList.remove("hidden");
+    const card = el("div", { class: "result-summary" }, [
+      el("div", { class: "result-summary-head" }, [
+        el("strong", { text: title }),
+        el("span", { class: badgeClass(tone), text: tone }),
+      ]),
+    ]);
+    if (chips.length) {
+      card.appendChild(el("div", { class: "chip-wrap" }, chips.filter(Boolean).map((c) => {
+        if (c instanceof Node) return c;
+        return el("span", { class: "chip", text: String(c) });
+      })));
+    }
+    const cleanLines = (lines || []).filter(Boolean);
+    if (cleanLines.length) {
+      card.appendChild(el("div", { class: "result-summary-lines" }, cleanLines.map((ln) => el("div", { text: String(ln) }))));
+    }
+    if (rawObj !== null && rawObj !== undefined) {
+      card.appendChild(el("details", { class: "raw-json-toggle" }, [
+        el("summary", { text: "Raw JSON" }),
+        el("pre", { text: typeof rawObj === "string" ? rawObj : JSON.stringify(rawObj, null, 2) }),
+      ]));
+    }
+    container.appendChild(card);
+  }
+
+  function summarizeKBResult(label, res) {
+    if (!res || typeof res !== "object") return { chips: [], lines: [], tone: "ok" };
+    const chips = [];
+    const lines = [];
+    let tone = "ok";
+    if (typeof res.score === "number") chips.push(`Score ${res.score}/100`);
+    if (typeof res.files_read === "number") chips.push(`${res.files_read} files`);
+    if (typeof res.chunks_compiled === "number") chips.push(`${res.chunks_compiled} chunks`);
+    if (typeof res.skills_count === "number") chips.push(`${res.skills_count} skills`);
+    if (typeof res.imported_count === "number") chips.push(`${res.imported_count} imported`);
+    if (typeof res.extracted_files === "number") chips.push(`${res.extracted_files} extracted`);
+    if (typeof res.committed_files === "number") chips.push(`${res.committed_files} committed`);
+    if (res.db_state) chips.push(`DB: ${res.db_state}`);
+    if (res.cache_hit) chips.push("Warm cache");
+    if (Array.isArray(res.errors) && res.errors.length) {
+      tone = "err";
+      chips.push(`${res.errors.length} error(s)`);
+      res.errors.slice(0, 6).forEach((e) => lines.push(`Error: ${e}`));
+    }
+    if (Array.isArray(res.warnings) && res.warnings.length) {
+      if (tone === "ok") tone = "warn";
+      chips.push(`${res.warnings.length} warning(s)`);
+      res.warnings.slice(0, 6).forEach((w) => lines.push(`Warning: ${w}`));
+    }
+    if (res.message) lines.push(res.message);
+    if (res.workspace_dir) lines.push(`Workspace: ${res.workspace_dir}`);
+    if (res.config_file) lines.push(`Config: ${res.config_file}`);
+    return { title: label, chips, lines, tone };
+  }
+
+  function renderProvidersResult(title, res, kind) {
+    const out = $("providers-output");
+    if (!out) return;
+    if (kind === "test") {
+      const list = Array.isArray(res?.results) ? res.results : (Array.isArray(res) ? res : []);
+      const okCount = list.filter((p) => p.ok || p.healthy).length;
+      const chips = [`${okCount}/${list.length} healthy`];
+      const lines = list.map((p) => {
+        const st = (p.ok || p.healthy) ? "OK" : "FAIL";
+        const lat = p.latency_ms ? ` (${p.latency_ms}ms)` : "";
+        const err = p.error ? ` — ${p.error}` : "";
+        return `${st} ${p.provider || p.name}${lat}${err}`;
+      });
+      renderResultSummary(out, title, chips, lines, res, okCount === list.length ? "ok" : "warn");
+      return;
+    }
+    if (kind === "bench") {
+      const list = Array.isArray(res?.results) ? res.results : (Array.isArray(res) ? res : []);
+      const chips = list.map((b) => `${b.provider}: ${b.passed}/${b.total} (${b.latency_ms || 0}ms)`);
+      const lines = list.filter((b) => b.error).map((b) => `${b.provider}: ${b.error}`);
+      renderResultSummary(out, title, chips, lines, res, lines.length ? "warn" : "ok");
+      return;
+    }
+    renderResultSummary(out, title, [], [], res, "info");
+  }
+
+  function renderDiscoverActionResult(title, res) {
+    const out = $("discover-output");
+    if (!out || !res || typeof res !== "object") return;
+    const chips = [];
+    const lines = [];
+    let tone = "ok";
+    if (res.started) {
+      chips.push("Running in background");
+      tone = "info";
+    }
+    if (typeof res.jobs_found === "number") chips.push(`${res.jobs_found} found`);
+    if (typeof res.new_jobs === "number") chips.push(`${res.new_jobs} new`);
+    if (typeof res.sources_polled === "number") chips.push(`${res.sources_polled} polled`);
+    if (typeof res.candidates_found === "number") chips.push(`${res.candidates_found} candidates`);
+    if (Array.isArray(res.promoted)) chips.push(`${res.promoted.length} promoted`);
+    if (Array.isArray(res.pruned)) chips.push(`${res.pruned.length} pruned`);
+    if (typeof res.applied_packs === "number") chips.push(`${res.applied_packs} packs`);
+    if (typeof res.eligible_count === "number") chips.push(`${res.eligible_count} eligible`);
+    if (res.slug) chips.push(`Bundle: ${res.slug}`);
+    if (typeof res.ok === "boolean") tone = res.ok ? "ok" : "err";
+    if (res.error) { tone = "err"; lines.push(`Error: ${res.error}`); }
+    if (Array.isArray(res.errors) && res.errors.length) {
+      tone = "warn";
+      res.errors.slice(0, 5).forEach((e) => lines.push(`Error: ${e}`));
+    }
+    if (Array.isArray(res.warnings) && res.warnings.length) {
+      if (tone === "ok") tone = "warn";
+      res.warnings.slice(0, 5).forEach((w) => lines.push(`Warning: ${w}`));
+    }
+    if (res.message) lines.push(res.message);
+    renderResultSummary(out, title, chips, lines, res, tone);
+  }
+
   function badgeClass(val) {
     const s = String(val || "").toUpperCase();
-    if (s === "OK" || s === "ELIGIBLE" || s === "APPLIED" || s === "HEALTHY" || s === "ACTIVE" || s === "TRUE") return "badge ok";
+    if (s === "OK" || s === "ELIGIBLE" || s === "APPLIED" || s === "HEALTHY" || s === "ACTIVE" || s === "TRUE" || s === "OFFER" || s === "COMPLETED") return "badge ok";
+    if (s === "WITHDRAWN" || s === "ARCHIVED" || s === "EXPIRED" || s === "SKIPPED" || s === "OFF" || s === "INACTIVE") return "badge muted";
     if (s.includes("WARN") || s.includes("NEED") || s.includes("PENDING") || s.includes("DEGRADED") || s.includes("AWAITING") || s.includes("UNCONF")) return "badge warn";
-    if (s.includes("ERR") || s.includes("INELIG") || s.includes("BLOCK") || s.includes("FAIL") || s.includes("PRUN") || s.includes("DEAD") || s.includes("UNREACH")) return "badge err";
+    if (s.includes("ERR") || s.includes("INELIG") || s.includes("BLOCK") || s.includes("FAIL") || s.includes("PRUN") || s.includes("DEAD") || s.includes("UNREACH") || s.includes("REJECT")) return "badge err";
     return "badge info";
   }
 
-  function switchView(name) {
+  function relativeTime(ts) {
+    if (!ts) return "-";
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return "-";
+    const sec = Math.max(0, Math.round((Date.now() - d.getTime()) / 1000));
+    if (sec < 60) return `${sec}s ago`;
+    if (sec < 3600) return `${Math.round(sec / 60)}m ago`;
+    if (sec < 86400) return `${Math.round(sec / 3600)}h ago`;
+    return `${Math.round(sec / 86400)}d ago`;
+  }
+
+  function daysSince(ts) {
+    if (!ts) return 0;
+    const d = new Date(ts);
+    if (Number.isNaN(d.getTime())) return 0;
+    return Math.max(0, Math.floor((Date.now() - d.getTime()) / 86400000));
+  }
+
+  function isNearBottom(node, threshold = 64) {
+    if (!node) return true;
+    return node.scrollHeight - node.scrollTop - node.clientHeight <= threshold;
+  }
+
+  async function copyWithToast(text, label = "text") {
+    try {
+      await navigator.clipboard.writeText(text);
+      toast(`Copied ${label}`);
+    } catch {
+      toast("Clipboard unavailable", true);
+    }
+  }
+
+  function saveURLHash() {
+    const parts = [state.view];
+    if (state.view === "deliverables") {
+      parts.push(state.bucket || "pending");
+      if (state.selectedSlug) parts.push(encodeURIComponent(state.selectedSlug));
+      if (state.previewTab && state.previewTab !== "resume") parts.push(state.previewTab);
+    } else if (state.view === "workspace" && state.wsTab) {
+      parts.push(state.wsTab);
+    }
+    const next = "#" + parts.join("/");
+    if (window.location.hash !== next) {
+      try { history.replaceState(null, "", next); } catch {}
+    }
+  }
+
+  function restoreURLHash() {
+    const raw = (window.location.hash || "").replace(/^#/, "");
+    if (!raw) return;
+    const parts = raw.split("/").filter(Boolean);
+    const v = parts[0];
+    if (!VIEW_META[v]) return;
+    state.view = v;
+    if (v === "workspace" && parts[1]) state.wsTab = parts[1];
+    if (v === "deliverables") {
+      if (parts[1]) state.bucket = parts[1];
+      if (parts[2]) {
+        try { state.selectedSlug = decodeURIComponent(parts[2]); } catch { state.selectedSlug = parts[2]; }
+      }
+      if (parts[3]) state.previewTab = parts[3];
+    }
+  }
+
+  function confirmDiscardUnsaved(nextCtx) {
+    if (state.answersDirty && !window.confirm("You have unsaved answer edits. Discard changes and continue?")) return false;
+    if (nextCtx === "view" && state.settingsDirty && !window.confirm("You have unsaved Workspace Settings. Discard changes and leave?")) return false;
+    if (state.answersDirty) state.answersDirty = false;
+    if (nextCtx === "view" && state.settingsDirty) {
+      state.settingsDirty = false;
+      $("ws-settings-dirty")?.classList.add("hidden");
+    }
+    return true;
+  }
+
+  function switchView(name, skipHash = false) {
+    if (name !== state.view && !confirmDiscardUnsaved("view")) return;
     if (state.view === "logs" && name !== "logs") clearLogsPollTimer();
     state.view = name;
     document.querySelectorAll(".nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === name));
@@ -330,7 +554,9 @@
     const [title, sub] = VIEW_META[name] || VIEW_META.workspace;
     $("view-title").textContent = title;
     $("view-subtitle").textContent = sub;
-    window.scrollTo({ top: 0, behavior: "smooth" });
+    if (!skipHash) saveURLHash();
+    const reduced = document.documentElement.getAttribute("data-motion") === "reduced";
+    window.scrollTo({ top: 0, behavior: reduced ? "auto" : "smooth" });
     refreshCurrentView();
   }
 
@@ -383,10 +609,13 @@
     const val = collapsed ? "collapsed" : "expanded";
     document.documentElement.setAttribute("data-agent-rail", val);
     writePref("jobmate_agent_rail", val);
+    const btn = $("btn-agent-collapse");
+    if (btn) btn.setAttribute("aria-expanded", String(!collapsed));
   }
 
   function openAgentModal() {
     if (state.agentPoppedOut) return;
+    state.lastFocusEl = document.activeElement;
     const body = $("agent-stream-body");
     const target = $("agent-modal-body");
     if (!body || !target) return;
@@ -394,6 +623,7 @@
     target.appendChild(body);
     $("agent-modal").classList.remove("hidden");
     state.agentPoppedOut = true;
+    $("agent-modal-close-btn")?.focus();
   }
 
   function closeAgentModal(expandSidebar = true) {
@@ -407,6 +637,10 @@
     $("agent-modal").classList.add("hidden");
     state.agentPoppedOut = false;
     if (expandSidebar) setAgentRailCollapsed(false);
+    if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
+      try { state.lastFocusEl.focus(); } catch {}
+      state.lastFocusEl = null;
+    }
   }
 
   function ensureAgentCard(callID, meta = {}) {
@@ -428,8 +662,22 @@
     const outPre = el("pre", { class: "agent-output hidden", text: "" });
     const errDiv = el("div", { class: "error-text hidden", text: "" });
     const foot = el("div", { class: "muted small", text: "" });
+    const copyBtn = el("button", {
+      class: "btn btn-sm",
+      type: "button",
+      text: "Copy",
+      onclick: () => {
+        const parts = [];
+        if (entry.thought) parts.push("[Thinking]\n" + entry.thought);
+        if (entry.output) parts.push(entry.output);
+        if (entry.errDiv.textContent) parts.push("[Error]\n" + entry.errDiv.textContent);
+        const text = parts.join("\n\n").trim();
+        if (!text) return toast("Nothing to copy yet", true);
+        copyWithToast(text, "agent output");
+      },
+    });
     const card = el("div", { class: "agent-card running" }, [
-      el("div", { class: "agent-card-head" }, [title, badge]),
+      el("div", { class: "agent-card-head" }, [title, el("div", { class: "inline-row" }, [copyBtn, badge])]),
       sub,
       thinkBox,
       outPre,
@@ -446,8 +694,9 @@
       state.agentCards.delete(oldKey);
     }
     if (list) {
+      const stick = isNearBottom(list);
       list.appendChild(card);
-      list.scrollTop = list.scrollHeight;
+      if (stick) list.scrollTop = list.scrollHeight;
     }
     return entry;
   }
@@ -457,7 +706,19 @@
     const callID = d.call_id || d.id || "";
     const modelLabel = [d.provider, d.model].filter(Boolean).join(":");
     if (ev.kind === "agent_config") {
-      if (modelLabel) $("agent-active-model-pill").textContent = modelLabel;
+      const mode = d.ai_mode || "";
+      const pinned = d.pinned_model || "";
+      const pillText = (mode === "pinned" && pinned) ? pinned : (mode || pinned || "auto");
+      const pill = $("agent-active-model-pill");
+      if (pill) pill.textContent = pillText;
+      if (mode && $("agent-mode-select")) $("agent-mode-select").value = mode;
+      if (typeof d.force_cheap_for_trivial === "boolean" && $("agent-keep-cheap")) {
+        $("agent-keep-cheap").checked = d.force_cheap_for_trivial;
+      }
+      if ($("ws-pinned-model") && typeof d.pinned_model === "string") {
+        $("ws-pinned-model").value = pinned;
+      }
+      syncAgentModelSelectValue(pinned);
       return;
     }
     if (ev.kind === "agent_start") {
@@ -477,11 +738,12 @@
       const entry = ensureAgentCard(callID, d);
       const chunk = d.delta || d.text || ev.message || "";
       if (chunk) {
+        const list = $("agent-stream-list");
+        const stick = isNearBottom(list);
         entry.thought += chunk;
         entry.thinkPre.textContent = entry.thought;
         entry.thinkBox.classList.remove("hidden");
-        const list = $("agent-stream-list");
-        if (list) list.scrollTop = list.scrollHeight;
+        if (list && stick) list.scrollTop = list.scrollHeight;
       }
       return;
     }
@@ -489,11 +751,12 @@
       const entry = ensureAgentCard(callID, d);
       const chunk = d.delta || d.text || ev.message || "";
       if (chunk) {
+        const list = $("agent-stream-list");
+        const stick = isNearBottom(list);
         entry.output += chunk;
         entry.outPre.textContent = entry.output;
         entry.outPre.classList.remove("hidden");
-        const list = $("agent-stream-list");
-        if (list) list.scrollTop = list.scrollHeight;
+        if (list && stick) list.scrollTop = list.scrollHeight;
       }
       return;
     }
@@ -581,15 +844,28 @@
     hint.classList.remove("hidden");
   }
 
-  function switchWorkspaceTab(tab) {
+  function switchWorkspaceTab(tab, skipHash = false) {
     state.wsTab = tab || "kb";
     try { sessionStorage.setItem("jobmate_ws_tab", state.wsTab); } catch {}
     document.querySelectorAll("#workspace-subtabs .subtab").forEach((b) => {
-      b.classList.toggle("active", b.dataset.wsTab === state.wsTab);
+      const active = b.dataset.wsTab === state.wsTab;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
     });
     document.querySelectorAll(".ws-panel").forEach((p) => {
       p.classList.toggle("active", p.dataset.wsPanel === state.wsTab);
     });
+    if (!skipHash && state.view === "workspace") saveURLHash();
+  }
+
+  function syncAgentModelSelectValue(pinned) {
+    const sel = $("agent-model-select");
+    if (!sel || !pinned) return;
+    const exists = Array.from(sel.options).some((o) => o.value === pinned);
+    if (!exists) {
+      sel.appendChild(el("option", { value: pinned, text: `${pinned} (saved)` }));
+    }
+    sel.value = pinned;
   }
 
   async function loadAgentModels() {
@@ -602,15 +878,27 @@
       sel.appendChild(el("option", { value: "", text: "(select model)" }));
       for (const g of groups) {
         const og = el("optgroup", { label: `${g.provider}${g.active ? "" : " (inactive)"}` });
-        const models = (g.models && g.models.length) ? g.models : (g.configured_models || []);
-        for (const m of models) {
-          const val = `${g.provider}:${m}`;
-          og.appendChild(el("option", { value: val, text: `${m}` }));
+        const rawModels = (g.models && g.models.length) ? g.models : (g.configured_models || []);
+        for (const m of rawModels) {
+          const id = typeof m === "string" ? m : (m && m.id ? m.id : "");
+          if (!id) continue;
+          const meta = [];
+          if (m && typeof m === "object") {
+            if (m.is_free) meta.push("free");
+            if (m.context_window && m.context_window > 0) {
+              meta.push(m.context_window >= 1000 ? `${Math.round(m.context_window / 1000)}k` : String(m.context_window));
+            }
+          }
+          const label = meta.length ? `${id} (${meta.join(", ")})` : id;
+          og.appendChild(el("option", { value: `${g.provider}:${id}`, text: label }));
+        }
+        if (og.children.length === 0 && g.error) {
+          og.appendChild(el("option", { value: "", text: `(error: ${g.error})`, disabled: true }));
         }
         if (og.children.length) sel.appendChild(og);
       }
       const curPinned = $("ws-pinned-model")?.value?.trim() || "";
-      if (curPinned) sel.value = curPinned;
+      syncAgentModelSelectValue(curPinned);
     } catch {
       clear(sel);
       sel.appendChild(el("option", { value: "", text: "(models unavailable)" }));
@@ -711,9 +999,13 @@
             }
             if (ev.stage === "run") {
               if (typeof d.total === "number" && d.total > 0) {
+                state.activeRun = true;
+                $("btn-cancel-run")?.classList.remove("hidden");
                 setInlineProgress("run", ev.message || "Running batch...", d.current || 0, d.total, true, false);
               }
-              if (d.phase === "done") {
+              if (d.phase === "done" || d.phase === "error" || ev.kind === "run_summary") {
+                state.activeRun = false;
+                $("btn-cancel-run")?.classList.add("hidden");
                 setInlineProgress("run", ev.message || "Batch complete", d.total || 1, d.total || 1, true, false);
               }
             }
@@ -789,20 +1081,26 @@
     });
     if (!results || state.user !== user || seq !== state.workspaceSeq) return;
     const [status, staged, questions, projects, problems, providers, kbFiles, aiStats] = results;
+    state.lastStatus = status;
+    state.lastAIStats = aiStats;
+    state.allKBFiles = kbFiles?.files || [];
     renderIdentitySummary().catch(() => {});
     loadWorkspaceSettings();
-    renderKBFiles(kbFiles?.files || []);
+    renderKBFiles(state.allKBFiles);
     renderAIStats(aiStats);
+    renderWarningBanner(status);
+    renderOnboardingCard(status);
+    renderPreflightStrip();
 
     const kpis = $("status-kpis");
     clear(kpis);
     const items = [
       ["Workspace", status.workspace_exists ? "Ready" : "Missing", status.user_slug],
       ["Database", status.db_state, status.schema_version ? `v${status.schema_version}` : (status.db_error || "offline mode")],
-      ["Jobs Discovered", String(status.discovered_jobs_count || 0), "stored candidates"],
+      ["Jobs Discovered", String(status.discovered_jobs_count || 0), `${status.eligible_jobs_count || 0} eligible • ${status.needs_research_count || 0} review`],
       ["Pending Bundles", String(status.pending_count || 0), `${status.awaiting_approval_count || 0} awaiting approval`],
       ["Applied", String(status.applied_count || 0), "output/applied"],
-      ["Active Providers", String(status.active_providers_count || 0), `${status.pending_questions_count || 0} open questions`],
+      ["Active Providers", String(status.active_providers_count || 0), `${status.active_sources_count || 0}/${status.sources_count || 0} sources • ${status.pending_questions_count || 0} q`],
     ];
     for (const [label, val, sub] of items) {
       kpis.appendChild(el("div", { class: "kpi-card" }, [
@@ -825,6 +1123,7 @@
             class: "btn btn-sm btn-danger",
             text: "Remove",
             onclick: uiAction(async () => {
+              if (!window.confirm(`Remove staged file "${f}"?`)) return;
               await apiFetch(`/api/v1/kb/staged/${f.split("/").map(encodeURIComponent).join("/")}`, { method: "DELETE" });
               toast("Removed staged file");
               await loadWorkspaceView();
@@ -923,13 +1222,24 @@
     }
 
     const counts = el("div", { class: "inline-row wrap" }, [
+      sum.compiled_at ? el("span", { class: "badge ok", text: `Compiled ${relativeTime(sum.compiled_at)}` }) : el("span", { class: "badge warn", text: "Not compiled" }),
+      typeof sum.lint_score === "number" ? el("span", { class: badgeClass(sum.lint_score >= 80 ? "ok" : (sum.lint_score >= 60 ? "warn" : "err")), text: `Lint ${sum.lint_score}/100` }) : null,
       el("span", { class: "badge info", text: `${sum.skills_count || 0} skills` }),
       el("span", { class: "badge info", text: `${sum.experience_count || 0} experiences` }),
       el("span", { class: "badge info", text: `${sum.education_count || 0} education` }),
       el("span", { class: "badge info", text: `${sum.proud_projects_count || 0} proud projects` }),
       el("span", { class: "badge info", text: `${sum.solved_problems_count || 0} problems` }),
+      sum.never_claims_count ? el("span", { class: "chip", text: `${sum.never_claims_count} never-claims` }) : null,
+      sum.answer_bank_count ? el("span", { class: "chip", text: `${sum.answer_bank_count} answers` }) : null,
+      sum.preferences_count ? el("span", { class: "chip", text: `${sum.preferences_count} prefs` }) : null,
+      sum.star_stories_count ? el("span", { class: "chip", text: `${sum.star_stories_count} STAR stories` }) : null,
     ]);
     box.appendChild(counts);
+    const linksObj = sum.identity?.links || {};
+    const extraLinks = [...new Set([...(linksObj.githubs || []), ...(linksObj.custom || [])].filter(Boolean))];
+    if (extraLinks.length) {
+      box.appendChild(el("div", { class: "chip-wrap" }, extraLinks.map((u) => el("span", { class: "chip", text: u }))));
+    }
 
     if ((sum.top_skills || []).length) {
       box.appendChild(el("h3", { text: "Top Skills" }));
@@ -962,7 +1272,17 @@
     } else {
       const qbox = el("ul", { class: "item-list" });
       for (const q of qs.slice(0, 10)) {
-        qbox.appendChild(el("li", { text: q.question }));
+        qbox.appendChild(el("li", {}, [
+          el("span", { text: q.question }),
+          el("button", {
+            class: "btn btn-sm",
+            type: "button",
+            text: "Answer",
+            onclick: () => {
+              $("pending-questions-list")?.scrollIntoView({ behavior: "smooth", block: "center" });
+            },
+          }),
+        ]));
       }
       box.appendChild(qbox);
     }
@@ -978,7 +1298,7 @@
     const pinned = $("ws-ai-mode").value === "pinned";
     input.disabled = !pinned;
     input.required = pinned;
-    input.placeholder = pinned ? "provider/model (required)" : "provider/model (used when AI mode is pinned)";
+    input.placeholder = pinned ? "provider:model (required)" : "provider:model (used when AI mode is pinned)";
   }
 
   function readIntField(id, label, min) {
@@ -992,17 +1312,107 @@
     return value;
   }
 
+  function renderWarningBanner(status) {
+    const banner = $("status-warning-banner");
+    if (!banner) return;
+    clear(banner);
+    const msgs = [];
+    if (status?.config_error) msgs.push(`Config error: ${status.config_error}`);
+    for (const w of (status?.warnings || [])) msgs.push(`Warning: ${w}`);
+    if (!msgs.length) {
+      banner.classList.add("hidden");
+      return;
+    }
+    banner.classList.remove("hidden");
+    for (const m of msgs) banner.appendChild(el("div", { text: m }));
+  }
+
+  function renderOnboardingCard(status) {
+    const card = $("onboarding-card");
+    const box = $("onboarding-steps");
+    if (!card || !box) return;
+    const starterName = !status?.identity_name || /your name/i.test(status.identity_name);
+    const hasKB = (state.allKBFiles || []).length > 0;
+    const collected = Boolean(status?.kb_compiled_at) && !starterName;
+    if (status?.workspace_exists && hasKB && collected) {
+      card.classList.add("hidden");
+      return;
+    }
+    clear(box);
+    card.classList.remove("hidden");
+    const steps = [
+      ["1. Init Workspace", Boolean(status?.workspace_exists), () => $("btn-init-ws")?.click(), "Init"],
+      ["2. Add / Upload KB", hasKB, () => switchWorkspaceTab("kb"), "Upload"],
+      ["3. Collect & Verify", collected, () => $("btn-collect-kb")?.click(), "Collect"],
+    ];
+    for (const [label, done, act, btnTxt] of steps) {
+      box.appendChild(el("div", { class: "onboarding-step" + (done ? " done" : "") }, [
+        el("span", { text: (done ? "✓ " : "") + label }),
+        done ? el("span", { class: "badge ok", text: "Done" }) : el("button", { class: "btn btn-sm btn-primary", type: "button", text: btnTxt, onclick: act }),
+      ]));
+    }
+  }
+
+  function renderPreflightStrip() {
+    const box = $("preflight-strip");
+    if (!box) return;
+    clear(box);
+    const st = state.lastStatus || {};
+    const ai = state.lastAIStats || {};
+    const mode = $("run-apply-mode")?.value || "prepare_only";
+    const budget = ai.daily_cloud_token_budget || 0;
+    const used = ai.cloud_tokens_today || 0;
+    const budgetTxt = budget > 0 ? `${Math.round((used / budget) * 100)}% budget` : `${used} cloud tok`;
+    const chips = [
+      el("span", { class: badgeClass(st.db_state || "off"), text: `DB: ${st.db_state || "unknown"}` }),
+      el("span", { class: badgeClass((st.active_providers_count || 0) > 0 ? "ok" : "warn"), text: `AI: ${st.active_providers_count || 0} active` }),
+      el("span", { class: "chip", text: budgetTxt }),
+      el("span", { class: "chip", text: `Eligible: ${st.eligible_jobs_count || 0}` }),
+      el("span", { class: "chip", text: `Needs Research: ${st.needs_research_count || 0}` }),
+      el("span", { class: badgeClass(st.chromium_available ? "ok" : "warn"), text: st.chromium_available ? "Chromium: Ready" : "Chromium: Missing" }),
+      el("span", { class: badgeClass(mode === "full_auto" ? "warn" : "info"), text: `Mode: ${mode}` }),
+    ];
+    for (const c of chips) box.appendChild(c);
+  }
+
+  function renderAgentTelemetryBar(stats) {
+    const bar = $("agent-telemetry-bar");
+    if (!bar) return;
+    clear(bar);
+    if (!stats) return;
+    const budget = stats.daily_cloud_token_budget || 0;
+    const used = stats.cloud_tokens_today || 0;
+    const pct = budget > 0 ? `${Math.min(100, Math.round((used / budget) * 100))}%` : `${used}t`;
+    const impaired = (stats.quota_entries || []).filter((q) => q.disabled_reason || q.cooldown_until);
+    bar.appendChild(el("span", { text: `${stats.active_providers || 0}/${stats.total_providers || 0} prov • cache ${stats.cache_hits || 0} • cloud ${pct}` }));
+    if (impaired.length > 0) {
+      bar.appendChild(el("button", {
+        class: "gap-mini-btn warn",
+        type: "button",
+        text: `Reset (${impaired.length})`,
+        title: impaired.map((q) => `${q.provider}: ${q.disabled_reason || "cooldown"}`).join("\n"),
+        onclick: uiAction(async () => {
+          await apiFetch("/api/v1/providers/reset-quota", { method: "POST", json: { provider: "" } });
+          toast("Provider quotas reset");
+          await loadWorkspaceView();
+        }),
+      }));
+    }
+  }
+
   function renderKBFiles(files) {
     const box = $("kb-files-list");
     const cnt = $("kb-files-count");
     if (!box || !cnt) return;
+    const q = ($("kb-files-search")?.value || "").trim().toLowerCase();
+    const filtered = q ? files.filter((f) => String(f.path || "").toLowerCase().includes(q)) : files;
     clear(box);
-    cnt.textContent = `${files.length} file${files.length === 1 ? "" : "s"}`;
-    if (!files.length) {
-      box.appendChild(el("span", { class: "muted small", text: "No KB documents yet. Upload files or initialize starter templates." }));
+    cnt.textContent = q ? `${filtered.length}/${files.length} files` : `${files.length} file${files.length === 1 ? "" : "s"}`;
+    if (!filtered.length) {
+      box.appendChild(el("span", { class: "muted small", text: q ? "No KB files match that filter." : "No KB documents yet. Upload files or initialize starter templates." }));
       return;
     }
-    for (const f of files) {
+    for (const f of filtered) {
       const kbSize = f.size_bytes >= 1024 ? `${(f.size_bytes / 1024).toFixed(1)} KB` : `${f.size_bytes} B`;
       box.appendChild(el("span", { class: "chip", text: `${f.path} (${kbSize})` }));
     }
@@ -1010,14 +1420,17 @@
 
   function renderAIStats(stats) {
     const box = $("ai-stats-strip");
+    renderAgentTelemetryBar(stats);
     if (!box) return;
     clear(box);
     if (!stats) return;
     const items = [
       ["Mode", stats.ai_mode || "auto"],
+      ["Providers", `${stats.active_providers || 0}/${stats.total_providers || 0}`],
       ["Council", stats.council_enabled ? (stats.council_trigger || "on") : "off"],
+      ["Cache Hits", String(stats.cache_hits || 0)],
       ["Calls Today", stats.db_connected ? String(stats.calls_today || 0) : "n/a"],
-      ["Cloud Tokens", stats.db_connected ? String(stats.cloud_tokens_today || 0) : "n/a"],
+      ["Cloud Tokens", stats.db_connected ? (stats.daily_cloud_token_budget ? `${stats.cloud_tokens_today || 0}/${stats.daily_cloud_token_budget}` : String(stats.cloud_tokens_today || 0)) : "n/a"],
       ["Local Tokens", stats.db_connected ? String(stats.local_tokens_today || 0) : "n/a"],
       ["Learned Tells", stats.db_connected ? String(stats.learned_tells || 0) : "n/a"],
     ];
@@ -1056,11 +1469,25 @@
     $("ws-allow-training").checked = !!s.allow_training_providers;
     $("ws-respect-robots").checked = s.respect_robots ?? true;
     if ($("ws-force-cheap-trivial")) $("ws-force-cheap-trivial").checked = s.force_cheap_for_trivial ?? true;
+    if ($("ws-plan-b-titles")) setInputValue("ws-plan-b-titles", (s.plan_b_titles || []).join(", "));
+    if ($("ws-excluded-terms")) setInputValue("ws-excluded-terms", (s.excluded_terms || []).join(", "));
+    if ($("ws-allowed-regions")) setInputValue("ws-allowed-regions", (s.allowed_regions || []).join(", "));
+    if ($("ws-company-cooldown")) setInputValue("ws-company-cooldown", s.per_company_cooldown_days ?? 0);
+    if ($("ws-cloud-token-budget")) setInputValue("ws-cloud-token-budget", s.daily_cloud_token_budget ?? 0);
+    if ($("ws-tz-overlap")) setInputValue("ws-tz-overlap", s.min_timezone_overlap_hours ?? 0);
+    if ($("ws-comp-floor")) setInputValue("ws-comp-floor", s.comp_min_floor ?? 0);
+    if ($("ws-resume-max-pages")) setInputValue("ws-resume-max-pages", s.resume_max_pages ?? 1);
+    if ($("ws-requires-eor")) $("ws-requires-eor").checked = Boolean(s.requires_eor_or_contractor);
+    if ($("ws-deep-country")) $("ws-deep-country").checked = Boolean(s.deep_country_restriction_check);
+    if ($("ws-snowball")) $("ws-snowball").checked = s.snowball ?? true;
+    state.settingsDirty = false;
+    $("ws-settings-dirty")?.classList.add("hidden");
     if ($("agent-mode-select")) $("agent-mode-select").value = s.ai_mode ?? "auto";
     if ($("agent-keep-cheap")) $("agent-keep-cheap").checked = s.force_cheap_for_trivial ?? true;
     if ($("agent-active-model-pill")) {
       $("agent-active-model-pill").textContent = (s.ai_mode === "pinned" && s.pinned_model) ? s.pinned_model : (s.ai_mode || "auto");
     }
+    if (s.pinned_model) syncAgentModelSelectValue(s.pinned_model);
     if ($("run-apply-mode") && s.apply_mode) {
       $("run-apply-mode").value = s.apply_mode;
       syncRunApplyModeHint();
@@ -1149,6 +1576,17 @@
       allow_training_providers: $("ws-allow-training").checked,
       respect_robots: $("ws-respect-robots").checked,
       force_cheap_for_trivial: $("ws-force-cheap-trivial").checked,
+      plan_b_titles: splitCommaList("ws-plan-b-titles"),
+      excluded_terms: splitCommaList("ws-excluded-terms"),
+      allowed_regions: splitCommaList("ws-allowed-regions"),
+      per_company_cooldown_days: readIntField("ws-company-cooldown", "Company Cooldown", 0),
+      daily_cloud_token_budget: readIntField("ws-cloud-token-budget", "Daily Cloud Token Budget", 0),
+      min_timezone_overlap_hours: readIntField("ws-tz-overlap", "Min TZ Overlap", 0),
+      comp_min_floor: readFloatField("ws-comp-floor", "Comp Min Floor", 0),
+      resume_max_pages: readIntField("ws-resume-max-pages", "Resume Max Pages", 1),
+      requires_eor_or_contractor: Boolean($("ws-requires-eor")?.checked),
+      deep_country_restriction_check: Boolean($("ws-deep-country")?.checked),
+      snowball: Boolean($("ws-snowball")?.checked),
     };
     const out = $("ws-settings-output");
     const res = await apiFetch("/api/v1/workspace/settings", { method: "PUT", json: patch });
@@ -1222,6 +1660,7 @@
             class: "btn btn-sm btn-danger",
             text: "Delete",
             onclick: uiAction(async () => {
+              if (!window.confirm(`Delete project "${p.title || p.id}"?`)) return;
               await apiFetch(`/api/v1/projects/${encodeURIComponent(p.id)}`, { method: "DELETE" });
               toast("Project removed");
               await loadWorkspaceView();
@@ -1302,6 +1741,7 @@
             class: "btn btn-sm btn-danger",
             text: "Delete",
             onclick: uiAction(async () => {
+              if (!window.confirm(`Delete problem "${p.title || p.id}"?`)) return;
               await apiFetch(`/api/v1/problems/${encodeURIComponent(p.id)}`, { method: "DELETE" });
               toast("Problem removed");
               await loadWorkspaceView();
@@ -1335,29 +1775,58 @@
     } else {
       for (const p of list) {
         const tier = [p.cost_tier || (p.local ? "local" : "cloud"), p.local ? "local" : ""].filter((v, i, arr) => v && arr.indexOf(v) === i).join(" • ");
-        const notes = [p.skipped_reason || "", p.trains_on_free_tier ? "trains on free tier" : ""].filter(Boolean).join(" • ");
-        const isDisabled = String(p.skipped_reason || "").toLowerCase().includes("disabled");
-        const nextEnabled = isDisabled || !p.active;
+        const notesParts = [p.skipped_reason || "", p.trains_on_free_tier ? "trains on free tier" : ""];
+        if (Array.isArray(p.configured_models) && p.configured_models.length) {
+          notesParts.push(`models: ${p.configured_models.slice(0, 3).join(", ")}${p.configured_models.length > 3 ? "…" : ""}`);
+        }
+        const notes = notesParts.filter(Boolean).join(" • ");
+        const reasonLower = String(p.skipped_reason || "").toLowerCase();
+        const isDisabledInConfig = reasonLower.includes("disabled");
+        const isKeyMissing = !p.active && !isDisabledInConfig && (reasonLower.includes("key") || reasonLower.includes("account_id") || reasonLower.includes("base_url"));
+        const isPolicyBlocked = !p.active && !isDisabledInConfig && !isKeyMissing && reasonLower.includes("blocked");
+        let actionNode;
+        if (p.active) {
+          actionNode = el("button", {
+            class: "btn btn-sm",
+            text: "Disable",
+            onclick: uiAction(async () => {
+              await apiFetch("/api/v1/providers/toggle", {
+                method: "POST",
+                json: { provider: p.name, enabled: false },
+              });
+              toast(`${p.name} disabled`);
+              await loadWorkspaceView();
+              loadAgentModels();
+            }),
+          });
+        } else if (isDisabledInConfig) {
+          actionNode = el("button", {
+            class: "btn btn-sm btn-primary",
+            text: "Enable",
+            onclick: uiAction(async () => {
+              await apiFetch("/api/v1/providers/toggle", {
+                method: "POST",
+                json: { provider: p.name, enabled: true },
+              });
+              toast(`${p.name} enabled`);
+              await loadWorkspaceView();
+              loadAgentModels();
+            }),
+          });
+        } else {
+          actionNode = el("button", {
+            class: "btn btn-sm",
+            text: isKeyMissing ? "Needs key" : (isPolicyBlocked ? "Blocked" : "Unavailable"),
+            disabled: true,
+            title: p.skipped_reason || "Configure environment variable or policy to enable",
+          });
+        }
         tbody.appendChild(el("tr", {}, [
           el("td", { text: p.name || "" }),
           el("td", { text: tier }),
           el("td", {}, [el("span", { class: badgeClass(p.active ? "active" : "off"), text: p.active ? "active" : "inactive" })]),
           el("td", { class: "muted", text: notes }),
-          el("td", {}, [
-            el("button", {
-              class: "btn btn-sm",
-              text: isDisabled ? "Enable" : "Disable",
-              onclick: uiAction(async () => {
-                await apiFetch("/api/v1/providers/toggle", {
-                  method: "POST",
-                  json: { provider: p.name, enabled: nextEnabled },
-                });
-                toast(`${p.name} ${nextEnabled ? "enabled" : "disabled"}`);
-                await loadWorkspaceView();
-                loadAgentModels();
-              }),
-            }),
-          ]),
+          el("td", {}, [actionNode]),
         ]));
       }
     }
@@ -1373,6 +1842,7 @@
 
   // --- VIEW 2: DISCOVER & JOBS ---
   async function loadDiscoverView() {
+    const seq = ++state.discoverSeq;
     $("sources-summary").textContent = "Loading sources...";
     const [sources, jobs] = await Promise.all([
       apiFetch("/api/v1/sources"),
@@ -1387,22 +1857,41 @@
         },
       }),
     ]);
-    const slist = sources.sources || [];
-    $("sources-summary").textContent = slist.length > 60
-      ? `${slist.length} registered source(s) (showing first 60)`
-      : `${slist.length} registered source(s)`;
+    if (seq !== state.discoverSeq) return;
+    state.allSources = sources.sources || [];
+    state.allJobs = jobs.jobs || [];
+    renderSourcesTable();
+    renderJobsTable();
+  }
+
+  function renderSourcesTable() {
+    const q = ($("sources-search")?.value || "").trim().toLowerCase();
+    const stFilter = ($("sources-status-filter")?.value || "").trim().toLowerCase();
+    const filtered = (state.allSources || []).filter((s) => {
+      if (stFilter && String(s.status || "active").toLowerCase() !== stFilter) return false;
+      if (q) {
+        const hay = `${s.id || ""} ${s.name || ""} ${s.endpoint_url || ""} ${s.adapter || ""} ${s.origin || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+    const shown = filtered.slice(0, state.sourcesPageSize);
+    $("sources-summary").textContent = `${filtered.length} matching source(s) (showing ${shown.length})`;
+    $("btn-sources-more")?.classList.toggle("hidden", shown.length >= filtered.length);
     const stbody = $("sources-tbody");
     clear(stbody);
-    for (const s of slist.slice(0, 60)) {
+    if (!shown.length) {
+      stbody.appendChild(el("tr", {}, [el("td", { colspan: "6", class: "muted", text: "No sources match filter." })]));
+      return;
+    }
+    for (const s of shown) {
       const actions = [
         el("button", {
           class: "btn btn-sm",
           text: "Test",
           onclick: uiAction(async () => {
             const res = await apiFetch("/api/v1/sources/test", { method: "POST", json: { id_or_url: s.id || s.endpoint_url } });
-            const out = $("discover-output");
-            out.classList.remove("hidden");
-            out.textContent = JSON.stringify(res, null, 2);
+            renderDiscoverActionResult(`Source Test: ${s.id || s.endpoint_url}`, res);
           }),
         }),
       ];
@@ -1417,44 +1906,74 @@
           }),
         }));
       }
+      const healthTxt = typeof s.health_score === "number" ? s.health_score.toFixed(2) : "-";
+      const failTxt = s.failure_count ? ` (${s.failure_count}f)` : "";
       stbody.appendChild(el("tr", {}, [
-        el("td", { text: s.id || s.endpoint_url }),
+        el("td", { title: s.endpoint_url || "" }, [
+          el("div", { text: s.name || s.id || s.endpoint_url }),
+          el("div", { class: "muted small", text: [s.origin || "", s.endpoint_url ? s.endpoint_url.slice(0, 48) : ""].filter(Boolean).join(" • ") }),
+        ]),
         el("td", { text: s.adapter || "" }),
         el("td", {}, [el("span", { class: badgeClass(s.status), text: s.status || "active" })]),
-        el("td", { text: typeof s.health_score === "number" ? s.health_score.toFixed(2) : "-" }),
+        el("td", { text: healthTxt + failTxt }),
+        el("td", { class: "muted small", text: relativeTime(s.last_polled_at) }),
         el("td", {}, [el("div", { class: "btn-group" }, actions)]),
       ]));
     }
+  }
 
+  function renderJobsTable() {
+    const sortBy = $("job-sort-select")?.value || "score";
+    const list = [...(state.allJobs || [])];
+    list.sort((a, b) => {
+      if (sortBy === "company") return String(a.job?.company || "").localeCompare(String(b.job?.company || ""));
+      if (sortBy === "reposts") return (b.job?.repost_count || 0) - (a.job?.repost_count || 0);
+      if (sortBy === "freshness") {
+        const ta = new Date(a.job?.posted_at || a.job?.last_seen_at || 0).getTime();
+        const tb = new Date(b.job?.posted_at || b.job?.last_seen_at || 0).getTime();
+        return tb - ta;
+      }
+      return (b.evaluation?.score_total || 0) - (a.evaluation?.score_total || 0);
+    });
+    const shown = list.slice(0, state.jobsPageSize);
+    if ($("jobs-count-label")) $("jobs-count-label").textContent = `Showing ${shown.length} of ${list.length} candidate(s)`;
+    $("btn-jobs-more")?.classList.toggle("hidden", shown.length >= list.length);
     const jtbody = $("jobs-tbody");
     clear(jtbody);
-    const jlist = jobs.jobs || [];
-    if (!jlist.length) {
+    if (!shown.length) {
       jtbody.appendChild(el("tr", {}, [el("td", { colspan: "5", class: "muted", text: "No matching jobs. Run Discover or add a single URL." })]));
       return;
     }
-    for (const item of jlist) {
+    for (const item of shown) {
       const j = item.job || {};
       const ev = item.evaluation || null;
       const flags = [];
+      if (ev && ev.track) flags.push(el("span", { class: "chip", text: ev.track }));
       if (ev && ev.agency_flag) flags.push(el("span", { class: "badge warn", text: "agency" }));
       if (ev && ev.scam_flags && ev.scam_flags.length) flags.push(el("span", { class: "badge err", text: `scam:${ev.scam_flags.length}` }));
+      if (j.repost_count > 0) flags.push(el("span", { class: "chip", text: `repost:${j.repost_count}` }));
+      const compTxt = j.compensation_parsed && j.compensation_parsed.max ? `${j.compensation_parsed.currency || ""} ${j.compensation_parsed.min || ""}-${j.compensation_parsed.max}`.trim() : "";
+      const meta = [
+        j.company || "Unknown",
+        j.location_raw || j.work_mode || "",
+        j.timezone_bounds || "",
+        compTxt,
+        j.ats_type || "",
+        relativeTime(j.posted_at || j.last_seen_at),
+      ].filter(Boolean).join(" • ");
 
       jtbody.appendChild(el("tr", {}, [
         el("td", {}, [
           el("strong", { text: j.title || "(untitled)" }),
-          el("div", { class: "muted small", text: `${j.company || "Unknown"} • ${j.location_raw || j.work_mode || ""}` }),
+          el("div", { class: "muted small", text: meta }),
         ]),
-        el("td", { text: ev ? ev.score_total.toFixed(3) : "-" }),
+        el("td", {}, [ev ? el("span", { class: scoreBadgeClass(ev.score_total), text: formatScore(ev.score_total) }) : el("span", { class: "muted", text: "-" })]),
         el("td", {}, [ev ? el("span", { class: badgeClass(ev.eligibility_status), text: ev.eligibility_status }) : el("span", { class: "badge", text: "UNSCORED" })]),
         el("td", {}, flags.length ? flags : [el("span", { class: "muted", text: "-" })]),
         el("td", {}, [
           el("div", { class: "btn-group" }, [
-            el("button", {
-              class: "btn btn-sm",
-              text: "Why",
-              onclick: () => loadWhy(j.canonical_id || j.apply_url),
-            }),
+            el("button", { class: "btn btn-sm", text: "Why", onclick: () => loadWhy(j.canonical_id || j.apply_url) }),
+            j.apply_url && /^https?:\/\//i.test(j.apply_url) ? el("a", { class: "btn btn-sm", href: j.apply_url, target: "_blank", rel: "noopener noreferrer", text: "↗", title: "Open posting" }) : null,
             j.apply_url ? el("button", {
               class: "btn btn-sm btn-primary",
               text: "Tailor",
@@ -1467,9 +1986,7 @@
                     offline_links: $("single-job-offline").checked,
                   },
                 });
-                const out = $("discover-output");
-                out.classList.remove("hidden");
-                out.textContent = JSON.stringify(res, null, 2);
+                renderDiscoverActionResult("Single Job Bundle Ready", res);
                 toast(`Tailored bundle ${res.slug || ""} ready`);
               }),
             }) : null,
@@ -1486,7 +2003,7 @@
     return el("div", { class: "meter-row" }, [
       el("span", { text: label }),
       el("div", { class: "meter-track" }, [el("div", { class: fillCls, style: `width:${pct.toFixed(1)}%` })]),
-      el("span", { class: "meter-val", text: num.toFixed(maxVal > 1 ? 0 : 2) }),
+      el("span", { class: "meter-val", text: num.toFixed(maxVal > 1 ? 1 : 2) }),
     ]);
   }
 
@@ -1559,8 +2076,41 @@
       panel.appendChild(el("div", { class: "chip-wrap" }, data.matched_skills.map((s) => el("span", { class: "chip skill", text: s }))));
     }
     if ((data.gap_flags || []).length) {
-      panel.appendChild(el("div", { class: "field-label", text: "Skill Gaps" }));
-      panel.appendChild(el("div", { class: "chip-wrap" }, data.gap_flags.map((s) => el("span", { class: "chip gap", text: s }))));
+      panel.appendChild(el("div", { class: "field-label", text: "Skill Gaps (quick actions)" }));
+      panel.appendChild(el("div", { class: "chip-wrap" }, data.gap_flags.map((s) => el("div", { class: "gap-chip-row" }, [
+        el("span", { text: s }),
+        el("button", {
+          class: "gap-mini-btn",
+          type: "button",
+          text: "+ Have",
+          title: `Add ${s} to your KB`,
+          onclick: uiAction(async () => {
+            await apiFetch("/api/v1/facts", { method: "POST", json: { text: `I have hands-on experience with ${s}.`, confirmed: true } });
+            toast(`Added ${s} to KB`);
+          }),
+        }),
+        el("button", {
+          class: "gap-mini-btn warn",
+          type: "button",
+          text: "Exclude",
+          title: `Add ${s} as an exclusion preference`,
+          onclick: uiAction(async () => {
+            await apiFetch("/api/v1/facts", { method: "POST", json: { text: `pref: avoid roles requiring ${s}`, confirmed: true } });
+            toast(`Added exclusion for ${s}`);
+          }),
+        }),
+      ]))));
+    }
+    const extraMeta = [];
+    if (ev.track) extraMeta.push(`Track: ${ev.track}`);
+    if (ev.detected_language) extraMeta.push(`Lang: ${ev.detected_language}`);
+    if (br.ghost_job_penalty) extraMeta.push(`Ghost penalty: -${Number(br.ghost_job_penalty).toFixed(2)}`);
+    if (br.ucb_exploration_bonus) extraMeta.push(`Exploration: +${Number(br.ucb_exploration_bonus).toFixed(2)}`);
+    if ((data.propagated_skills || []).length) extraMeta.push(`DAG inferred: ${data.propagated_skills.join(", ")}`);
+    if ((ev.risk_flags || []).length) extraMeta.push(`Risk flags: ${ev.risk_flags.join(", ")}`);
+    if ((j.assessment_signals || []).length) extraMeta.push(`Assessments: ${j.assessment_signals.join(", ")}`);
+    if (extraMeta.length) {
+      panel.appendChild(el("div", { class: "chip-wrap" }, extraMeta.map((t) => el("span", { class: "chip", text: t }))));
     }
     if ((ev.disqualifiers || []).length) {
       panel.appendChild(el("div", { class: "field-label", text: "Disqualifiers" }));
@@ -1585,28 +2135,57 @@
   }
 
   function renderDigest(dig) {
+    state.lastDigest = dig;
     const box = $("digest-panel");
     clear(box);
     box.classList.remove("hidden");
-    box.appendChild(el("div", { class: "inline-row space-between" }, [
+    box.appendChild(el("div", { class: "inline-row space-between wrap" }, [
       el("h3", { text: `Digest (${dig.total_evaluated || 0} evaluated)` }),
       el("div", { class: "btn-group" }, [
         el("span", { class: "badge ok", text: `Top Eligible: ${(dig.top_eligible || []).length}` }),
         el("span", { class: "badge warn", text: `Needs Research: ${(dig.needs_research || []).length}` }),
         el("span", { class: "badge err", text: `Scam: ${dig.scam_count || 0}` }),
         el("span", { class: "badge info", text: `Agency: ${dig.agency_count || 0}` }),
+        el("button", {
+          class: "btn btn-sm",
+          type: "button",
+          text: "Copy Markdown Brief",
+          onclick: () => {
+            const lines = [`# JobMate Digest (${dig.total_evaluated || 0} evaluated)`, "", "## Top Eligible"];
+            for (const e of (dig.top_eligible || [])) {
+              lines.push(`- **${e.title}** @ ${e.company} — ${formatScore(e.score)} (${e.track || ""})`);
+            }
+            if ((dig.needs_research || []).length) {
+              lines.push("", "## Needs Research");
+              for (const n of dig.needs_research) lines.push(`- **${n.title}** @ ${n.company} — ${formatScore(n.score)}`);
+            }
+            copyWithToast(lines.join("\n"), "digest brief");
+          },
+        }),
       ]),
     ]));
     const grid = el("div", { class: "card-grid two-col" });
     const topCol = el("div", { class: "stack-list" }, [el("div", { class: "field-label", text: "Top Eligible" })]);
-    for (const e of (dig.top_eligible || []).slice(0, 5)) {
+    for (const e of (dig.top_eligible || []).slice(0, 10)) {
       topCol.appendChild(el("div", { class: "list-card clickable", onclick: () => loadWhy(e.job_id) }, [
         el("div", { class: "inline-row space-between" }, [
           el("strong", { text: e.title }),
-          el("span", { class: "badge ok", text: Number(e.score || 0).toFixed(1) }),
+          el("span", { class: scoreBadgeClass(e.score), text: formatScore(e.score) }),
         ]),
         el("div", { class: "muted small", text: `${e.company} • ${e.track || ""}` }),
       ]));
+    }
+    if ((dig.needs_research || []).length) {
+      topCol.appendChild(el("div", { class: "field-label", text: "Needs Research" }));
+      for (const e of dig.needs_research.slice(0, 8)) {
+        topCol.appendChild(el("div", { class: "list-card clickable", onclick: () => loadWhy(e.job_id) }, [
+          el("div", { class: "inline-row space-between" }, [
+            el("strong", { text: e.title }),
+            el("span", { class: "badge warn", text: formatScore(e.score) }),
+          ]),
+          el("div", { class: "muted small", text: e.company || "" }),
+        ]));
+      }
     }
     const rejEntries = Object.entries(dig.rejected_by_reason || {}).sort((a, b) => b[1] - a[1]);
     const maxRej = rejEntries.length ? rejEntries[0][1] : 1;
@@ -1614,7 +2193,7 @@
     if (!rejEntries.length) {
       rejCol.appendChild(el("div", { class: "muted small", text: "No rejections recorded." }));
     } else {
-      for (const [reason, count] of rejEntries.slice(0, 6)) {
+      for (const [reason, count] of rejEntries.slice(0, 8)) {
         rejCol.appendChild(renderMeterRow(reason, count, maxRej, "err"));
       }
     }
@@ -1632,15 +2211,26 @@
         el("strong", { text: b.company_slug || "Company Brief" }),
         el("span", { class: badgeClass(b.us_eu_nexus_risk === "high" ? "err" : (b.us_eu_nexus_risk === "low" ? "ok" : "info")), text: b.hiring_model_evidence || "unknown" }),
       ]),
+      b.researched_at ? el("div", { class: "muted small", text: `Researched ${relativeTime(b.researched_at)}${b.ttl_expires_at ? " • TTL exp " + new Date(b.ttl_expires_at).toLocaleDateString() : ""}` }) : null,
+      b.us_eu_nexus_risk ? el("div", { class: "small", text: `US/EU nexus risk: ${b.us_eu_nexus_risk}` }) : null,
       b.legal_jurisdiction ? el("div", { class: "small", text: `Jurisdiction: ${b.legal_jurisdiction}` }) : null,
       b.parent_entity ? el("div", { class: "small", text: `Parent: ${b.parent_entity}` }) : null,
       b.product_summary ? el("div", { class: "muted small", text: b.product_summary }) : null,
+      b.interview_process_notes ? el("div", { class: "small", text: `Interviews: ${b.interview_process_notes}` }) : null,
+      b.comp_benchmarks ? el("div", { class: "small", text: `Comp: ${b.comp_benchmarks}` }) : null,
     ]);
+    if ((b.verified_tech_stack || []).length) {
+      card.appendChild(el("div", { class: "chip-wrap" }, b.verified_tech_stack.map((t) => el("span", { class: "chip skill", text: t }))));
+    }
     if ((b.eor_partners_seen || []).length) {
       card.appendChild(el("div", { class: "chip-wrap" }, b.eor_partners_seen.map((e) => el("span", { class: "chip skill", text: `EOR: ${e}` }))));
     }
     if ((b.assessment_hints || []).length) {
       card.appendChild(el("div", { class: "chip-wrap" }, b.assessment_hints.map((h) => el("span", { class: "chip gap", text: h }))));
+    }
+    const sent = b.employee_sentiment || {};
+    if ((sent.positives || []).length || (sent.warnings || []).length) {
+      card.appendChild(el("div", { class: "small muted", text: [sent.positives?.length ? `+ ${sent.positives.join("; ")}` : "", sent.warnings?.length ? `⚠ ${sent.warnings.join("; ")}` : ""].filter(Boolean).join(" | ") }));
     }
     box.appendChild(card);
   }
@@ -1650,6 +2240,7 @@
     clear(box);
     const cap = res.capture || {};
     const schema = cap.schema || {};
+    const fields = schema.fields || [];
     const card = el("div", { class: "list-card" }, [
       el("div", { class: "inline-row space-between" }, [
         el("strong", { text: `Form (${cap.ats_vendor || "generic"})` }),
@@ -1657,7 +2248,7 @@
       ]),
       el("div", { class: "chip-wrap" }, [
         el("span", { class: "chip", text: `Layer: ${schema.capture_layer || "none"}` }),
-        el("span", { class: "chip", text: `Fields: ${(schema.fields || []).length}` }),
+        el("span", { class: "chip", text: `Fields: ${fields.length}` }),
         res.canary_passed === true ? el("span", { class: "badge ok", text: "Country Canary OK" }) : null,
         res.canary_passed === false ? el("span", { class: "badge err", text: "Country Excluded" }) : null,
         cap.has_antibot_gate ? el("span", { class: "badge err", text: "CAPTCHA Gate" }) : null,
@@ -1668,6 +2259,16 @@
     if (cap.primary_blocker_notes) {
       card.appendChild(el("div", { class: "muted small", text: cap.primary_blocker_notes }));
     }
+    if (fields.length) {
+      const fDetails = el("details", { class: "raw-json-toggle" }, [
+        el("summary", { text: `Show ${fields.length} captured field(s)` }),
+        el("div", { class: "stack-list" }, fields.slice(0, 40).map((f) => el("div", {
+          class: "small",
+          text: `${f.label || f.name || f.id || "field"} [${f.input_type || "text"}]${f.required ? " *" : ""}`,
+        }))),
+      ]);
+      card.appendChild(fDetails);
+    }
     box.appendChild(card);
   }
 
@@ -1676,6 +2277,10 @@
     document.querySelectorAll("#bundles-list .list-card[data-slug]").forEach((card) => {
       card.classList.toggle("selected", card.dataset.slug === state.selectedSlug);
     });
+  }
+
+  function hideBundleActions() {
+    document.querySelectorAll("#bundle-actions button, #bundle-actions a, #bundle-actions select").forEach((b) => b.classList.add("hidden"));
   }
 
   function resetInspector() {
@@ -1688,7 +2293,7 @@
     $("inspector-meta").textContent = "";
     clear($("bundle-score-strip"));
     clear($("preview-pane"));
-    document.querySelectorAll("#bundle-actions button, #bundle-actions a, #bundle-actions select").forEach((b) => b.classList.add("hidden"));
+    hideBundleActions();
   }
 
   async function loadDeliverablesView() {
@@ -1724,36 +2329,72 @@
 
       const res = await apiFetch("/api/v1/applications", { params: { bucket: state.bucket } });
       if (seq !== state.deliverablesSeq) return;
-      clear(listBox);
-      const apps = res.applications || [];
-      if (!apps.length) {
-        if (state.selectedSlug || state.selectedBundle) resetInspector();
-        listBox.appendChild(el("div", { class: "muted small", text: `No bundles in ${state.bucket}/.` }));
-        return;
-      }
-      for (const a of apps) {
-        listBox.appendChild(el("div", {
-          class: "list-card clickable" + (state.selectedSlug === a.slug ? " selected" : ""),
-          "data-slug": a.slug,
-          onclick: () => { inspectBundle(a.slug); },
-        }, [
-          el("div", { class: "inline-row space-between" }, [
-            el("strong", { text: a.role || a.slug }),
-            el("span", { class: badgeClass(a.state), text: a.state }),
-          ]),
-          el("div", { class: "muted small", text: [a.company || "", a.ats_score ? `ATS ${a.ats_score}/100` : "", a.blocker || ""].filter(Boolean).join(" • ") }),
-        ]));
-      }
-      if (state.selectedSlug && apps.some((a) => a.slug === state.selectedSlug)) {
+      state.allBundles = res.applications || [];
+      renderBundlesList();
+      if (state.selectedSlug && state.allBundles.some((a) => a.slug === state.selectedSlug)) {
         await inspectBundle(state.selectedSlug);
       } else if (state.selectedSlug || state.selectedBundle) {
         resetInspector();
       }
+      renderPreflightStrip();
     } catch (err) {
       if (seq !== state.deliverablesSeq || (err && err.message === "Unauthorized")) return;
       clear(listBox);
       listBox.appendChild(el("div", { class: "error-text", text: "Failed to load deliverables: " + err.message }));
       throw err;
+    }
+  }
+
+  function renderBundlesList() {
+    const listBox = $("bundles-list");
+    if (!listBox) return;
+    clear(listBox);
+    const q = ($("bundles-search")?.value || "").trim().toLowerCase();
+    const apps = (state.allBundles || []).filter((a) => {
+      if (!q) return true;
+      const hay = `${a.slug || ""} ${a.role || ""} ${a.company || ""} ${a.blocker || ""} ${a.blocker_note || ""} ${a.state || ""}`.toLowerCase();
+      return hay.includes(q);
+    });
+    if (!apps.length) {
+      listBox.appendChild(el("div", { class: "muted small", text: q ? "No bundles match filter." : `No bundles in ${state.bucket}/.` }));
+      return;
+    }
+    for (const a of apps) {
+      const ageDays = daysSince(a.updated_at);
+      const chips = [];
+      if (a.qa_passed === true) chips.push(el("span", { class: "badge ok", text: "QA" }));
+      else if (a.qa_passed === false && a.ats_score) chips.push(el("span", { class: "badge err", text: "QA!" }));
+      if (state.bucket === "applied" && ageDays >= 7 && a.state === "applied") {
+        chips.push(el("span", { class: badgeClass(ageDays >= 14 ? "err" : "warn"), text: `Follow-up ${ageDays}d` }));
+        chips.push(el("button", {
+          class: "gap-mini-btn",
+          type: "button",
+          text: "Copy draft",
+          onclick: (ev) => {
+            ev.stopPropagation();
+            const draft = `Hi team,\n\nI applied for the ${a.role || "open"} role at ${a.company || "your company"} about ${ageDays} days ago and wanted to briefly check in on next steps. Happy to share any additional details.\n\nBest,`;
+            copyWithToast(draft, "follow-up draft");
+          },
+        }));
+      }
+      const meta = [a.company || "", a.ats_score ? `ATS ${a.ats_score}/100` : "", a.blocker || "", relativeTime(a.updated_at)].filter(Boolean).join(" • ");
+      listBox.appendChild(el("div", {
+        class: "list-card clickable" + (state.selectedSlug === a.slug ? " selected" : ""),
+        "data-slug": a.slug,
+        onclick: () => {
+          if (!confirmDiscardUnsaved("bundle")) return;
+          inspectBundle(a.slug);
+          saveURLHash();
+        },
+      }, [
+        el("div", { class: "inline-row space-between" }, [
+          el("strong", { text: a.role || a.slug }),
+          el("span", { class: badgeClass(a.state), text: a.state }),
+        ]),
+        el("div", { class: "muted small", text: meta }),
+        a.blocker_note ? el("div", { class: "small muted", text: a.blocker_note }) : null,
+        chips.length ? el("div", { class: "chip-wrap" }, chips) : null,
+      ]));
     }
   }
 
@@ -1767,7 +2408,7 @@
     $("inspector-title").textContent = fileName;
     $("inspector-meta").textContent = `Run ID: ${rep.run_id || "-"} • Applied ${appliedN} • Pending ${pendingN}`;
     clear($("bundle-score-strip"));
-    document.querySelectorAll("#bundle-actions button").forEach((b) => b.classList.add("hidden"));
+    hideBundleActions();
     const pane = $("preview-pane");
     clear(pane);
     try {
@@ -1797,7 +2438,7 @@
       $("inspector-title").textContent = slug;
       $("inspector-meta").textContent = "Failed to load bundle";
       clear($("bundle-score-strip"));
-      document.querySelectorAll("#bundle-actions button").forEach((b) => b.classList.add("hidden"));
+      hideBundleActions();
       const pane = $("preview-pane");
       clear(pane);
       pane.appendChild(el("div", { class: "error-text", text: err.message }));
@@ -1932,12 +2573,20 @@
         if (file.endsWith(".html")) frameAttrs.sandbox = "";
         pane.appendChild(el("iframe", frameAttrs));
       } else if (state.previewTab === "answers") {
-        const ta = el("textarea", { class: "textarea", rows: 16 });
+        const ta = el("textarea", { id: "answers-editor", class: "textarea", rows: 16 });
         ta.value = d.answers_md || "";
+        state.answersDirty = false;
+        const dirtyBadge = el("span", { class: "badge warn hidden", text: "Unsaved" });
+        ta.addEventListener("input", () => {
+          state.answersDirty = true;
+          dirtyBadge.classList.remove("hidden");
+        });
         const learnOut = el("div", { class: "output-box muted small", text: "Edit answers above and click Save & Learn to feed your edits back into the self-improving Humanizer." });
         pane.appendChild(ta);
-        pane.appendChild(el("div", { class: "inline-row right" }, [
+        pane.appendChild(el("div", { class: "inline-row space-between" }, [
+          dirtyBadge,
           el("button", {
+            id: "btn-save-answers",
             class: "btn btn-primary",
             text: "Save & Learn",
             onclick: uiAction(async () => {
@@ -1946,8 +2595,13 @@
                 json: { text: ta.value, model: "" },
               });
               d.answers_md = ta.value;
-              learnOut.textContent = "Saved. Learned patterns: " + JSON.stringify(res.learned_patterns || []);
-              toast("Answers saved & fed to Humanizer");
+              state.answersDirty = false;
+              dirtyBadge.classList.add("hidden");
+              const pats = res.learned_patterns || [];
+              learnOut.textContent = pats.length
+                ? `Saved. Humanizer learned ${pats.length} pattern(s): ${pats.map((p) => p.pattern || p.Pattern || p).join(", ")}`
+                : "Saved. No new AI tells detected in your edit.";
+              toast(pats.length ? `Saved — learned ${pats.length} new style rule(s)` : "Answers saved");
             }),
           }),
         ]));
@@ -2013,24 +2667,62 @@
           }),
         ]));
         if (state.qaRaw) {
-          pane.appendChild(el("div", { class: "output-box", text: JSON.stringify({ ats_score: a.ats_score, pdf: a.pdf, humanizer: a.humanizer, issues: a.issues, provenance_count: (a.provenance || []).length }, null, 2) }));
-        } else if ((a.issues || []).length) {
-          const issBox = el("div", { class: "stack-list" });
-          for (const iss of a.issues) {
-            issBox.appendChild(el("div", { class: "list-card" }, [
-              el("div", { class: "inline-row space-between" }, [
-                el("strong", { text: iss.code || "ISSUE" }),
-                el("span", { class: badgeClass(iss.severity === "error" ? "err" : "warn"), text: iss.severity || "warn" }),
-              ]),
-              el("div", { class: "small", text: iss.message || "" }),
-              iss.snippet ? el("code", { text: iss.snippet }) : null,
+          pane.appendChild(el("div", { class: "output-box", text: JSON.stringify({ ats_score: a.ats_score, pdf: a.pdf, humanizer: a.humanizer, issues: a.issues, links: a.links, provenance: a.provenance }, null, 2) }));
+        } else {
+          if ((a.issues || []).length) {
+            const issBox = el("div", { class: "stack-list" });
+            for (const iss of a.issues) {
+              issBox.appendChild(el("div", { class: "list-card" }, [
+                el("div", { class: "inline-row space-between" }, [
+                  el("strong", { text: iss.code || "ISSUE" }),
+                  el("span", { class: badgeClass(iss.severity === "error" ? "err" : "warn"), text: iss.severity || "warn" }),
+                ]),
+                el("div", { class: "small", text: iss.message || "" }),
+                iss.snippet ? el("code", { text: iss.snippet }) : null,
+              ]));
+            }
+            pane.appendChild(issBox);
+          } else {
+            pane.appendChild(el("div", { class: "muted small", text: "Zero QA or Humanizer issues detected." }));
+          }
+          if ((a.links || []).length) {
+            pane.appendChild(el("details", { class: "raw-json-toggle" }, [
+              el("summary", { text: `Link Checks (${a.links.length})` }),
+              el("div", { class: "stack-list" }, a.links.map((lk) => el("div", {
+                class: "small",
+                text: `${lk.ok ? "OK" : "FAIL"} ${lk.url || ""}${lk.status ? " (" + lk.status + ")" : ""}${lk.error ? " — " + lk.error : ""}`,
+              }))),
             ]));
           }
-          pane.appendChild(issBox);
-        } else {
-          pane.appendChild(el("div", { class: "muted small", text: "Zero QA or Humanizer issues detected." }));
+          if ((a.provenance || []).length) {
+            pane.appendChild(el("details", { class: "raw-json-toggle" }, [
+              el("summary", { text: `Provenance Refs (${a.provenance.length})` }),
+              el("div", { class: "stack-list" }, a.provenance.slice(0, 40).map((pv) => el("div", {
+                class: "small muted",
+                text: typeof pv === "string" ? pv : `${pv.ref || pv.kb_ref || ""} → ${pv.file || pv.source || ""}`,
+              }))),
+            ]));
+          }
         }
       } else if (state.previewTab === "handoff") {
+        const files = s.files || [];
+        if (files.length) {
+          pane.appendChild(el("div", { class: "inline-row space-between wrap" }, [
+            el("div", { class: "chip-wrap" }, files.map((fn) => el("a", {
+              class: "chip",
+              href: apiURL(`/api/v1/applications/${encodeURIComponent(slug)}/files/${fn}`),
+              target: "_blank",
+              rel: "noopener noreferrer",
+              text: fn,
+            }))),
+            el("button", {
+              class: "btn btn-sm",
+              type: "button",
+              text: "Copy Slug",
+              onclick: () => copyWithToast(slug, "bundle slug"),
+            }),
+          ]));
+        }
         if (s.has_receipt) {
           const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/submission-receipt.png`;
           const src = state.token ? await fetchPreviewBlobURL(path, seq) : apiURL(path);
@@ -2099,8 +2791,10 @@
   }
 
   async function loadLogRuns(category) {
+    const seq = ++state.logsRunsSeq;
     $("logs-runs-heading").textContent = `Runs (${category})`;
     const res = await apiFetch("/api/v1/logs/runs", { params: { category, limit: 50 } });
+    if (seq !== state.logsRunsSeq) return;
     const runs = res.runs || [];
     const box = $("logs-runs-list");
     clear(box);
@@ -2139,6 +2833,7 @@
 
   async function loadLogRunDetail(runID) {
     clearLogsPollTimer();
+    const seq = ++state.logsDetailSeq;
     const res = await apiFetch(`/api/v1/logs/runs/${encodeURIComponent(runID)}`, {
       params: {
         level: state.logsLevel,
@@ -2147,6 +2842,7 @@
         limit: 500,
       },
     });
+    if (seq !== state.logsDetailSeq) return;
     const meta = res.meta || {};
     const entries = res.entries || [];
     state.logsLastEntries = entries;
@@ -2224,9 +2920,7 @@
         el("button", {
           class: "btn btn-sm",
           text: "Copy",
-          onclick: async () => {
-            try { await navigator.clipboard.writeText(cmd); toast("Copied command"); } catch {}
-          },
+          onclick: () => copyWithToast(cmd, "command"),
         }),
       ]));
     }
@@ -2248,9 +2942,7 @@
           el("button", {
             class: "btn btn-sm",
             text: "Copy",
-            onclick: async () => {
-              try { await navigator.clipboard.writeText(c.path); toast("Copied " + c.path); } catch {}
-            },
+            onclick: () => copyWithToast(c.path, c.path),
           }),
         ]),
         el("div", { class: "small", text: c.short || "" }),
@@ -2276,12 +2968,40 @@
       state.user = val;
       state.workspaceSeq += 1;
       state.deliverablesSeq += 1;
+      state.discoverSeq += 1;
+      state.logsRunsSeq += 1;
+      state.logsDetailSeq += 1;
+      clearLogsPollTimer();
       resetWorkspaceUserState();
       resetInspector();
       state.sseEvents = [];
+      state.sseUnread = 0;
       renderSSELog();
+      state.discoverLogEvents = [];
+      state.discoverLogUnread = 0;
+      renderDiscoverLog();
+      state.agentCards.clear();
+      state.agentCardOrder = [];
+      const asl = $("agent-stream-list");
+      if (asl) {
+        clear(asl);
+        asl.appendChild(el("div", { class: "muted small", text: "Agent thoughts, streaming output, token stats, and errors appear here in real time." }));
+      }
       state.lastWhy = null;
       renderWhyPanel();
+      state.logsCategory = "";
+      state.logsRunID = "";
+      state.logsLastEntries = [];
+      for (const id of [
+        "kb-lint-output", "add-fact-result", "mine-result",
+        "providers-output", "db-backup-output", "discover-output", "inspector-tool-output",
+      ]) {
+        const node = $(id);
+        if (node) {
+          clear(node);
+          node.classList.add("hidden");
+        }
+      }
       clear($("staged-kb-list"));
       clear($("pending-questions-list"));
       clear($("projects-list"));
@@ -2291,10 +3011,17 @@
       clear($("bundles-list"));
       clear($("kb-files-list"));
       clear($("ai-stats-strip"));
+      clear($("logs-categories-list"));
+      clear($("logs-runs-list"));
+      clear($("logs-entries-list"));
+      if ($("logs-run-meta")) $("logs-run-meta").textContent = "Select an operation and run to inspect step-by-step entries.";
+      $("discover-log-badge")?.classList.add("hidden");
+      $("sse-unread-badge")?.classList.add("hidden");
       $("digest-panel").classList.add("hidden");
       toast(`Switched workspace to ${val}`);
       connectSSE();
       refreshCurrentView();
+      loadAgentModels();
     });
     $("logout-token-btn").addEventListener("click", () => {
       if (state.sseAbort) {
@@ -2333,36 +3060,42 @@
     // Workspace actions
     $("btn-init-ws").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/init", { method: "POST" });
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("Workspace Initialized", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("Workspace initialized");
       await loadWorkspaceView();
     }));
     $("btn-init-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/init", { method: "POST" });
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("KB Starter Templates Created", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("KB starter templates created");
     }));
     $("btn-collect-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/collect", { method: "POST" });
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("KB Collection Complete", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("KB collected");
       await loadWorkspaceView();
     }));
     $("btn-lint-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/lint");
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("KB Lint Report", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("KB lint complete");
     }));
     $("btn-import-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/import", { method: "POST" });
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("KB Import Complete", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("Imported CSV/JSON files");
       await loadWorkspaceView();
     }));
     $("btn-reset-kb").addEventListener("click", uiAction(async () => {
       if (!window.confirm("Reset compiled KB cache and mining/finalize state? Your markdown files stay intact.")) return;
       const res = await apiFetch("/api/v1/kb/reset", { method: "POST", json: { wipe_kb: false } });
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("KB Cache Reset", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("KB cache reset");
       await loadWorkspaceView();
     }));
@@ -2415,7 +3148,8 @@
     }));
     $("btn-stage-commit").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/staged/commit", { method: "POST" });
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("Staged KB Committed", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("Committed staged KB & collected");
       await loadWorkspaceView();
     }));
@@ -2425,7 +3159,8 @@
       const fd = new FormData();
       fd.append("file", file);
       const res = await apiFetch("/api/v1/kb/upload-zip", { method: "POST", body: fd });
-      $("kb-lint-output").textContent = JSON.stringify(res, null, 2);
+      const s = summarizeKBResult("ZIP Uploaded & Collected", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       $("kb-zip-file").value = "";
       toast("ZIP uploaded & collected");
       await loadWorkspaceView();
@@ -2437,7 +3172,10 @@
         method: "POST",
         json: { text, confirmed: $("add-fact-confirmed").checked },
       });
-      $("add-fact-result").textContent = JSON.stringify(res, null, 2);
+      const chips = [];
+      if (res.kind) chips.push(`Kind: ${res.kind}`);
+      if (res.target_file) chips.push(res.target_file);
+      renderResultSummary($("add-fact-result"), "Fact Recorded", chips, res.summary ? [res.summary] : [], res, "ok");
       $("add-fact-text").value = "";
       toast("Fact added");
       await loadWorkspaceView();
@@ -2445,9 +3183,7 @@
     $("btn-mine-now").addEventListener("click", uiAction(async () => {
       setInlineProgress("mine", "Starting repository mining...", 0, 0, true, true);
       const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: true, problems: true, async: true } });
-      const out = $("mine-result");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      renderResultSummary($("mine-result"), "Portfolio Mining Started", res.started ? ["Running in background"] : [], [], res, "info");
       toast("Portfolio mining started");
     }));
     $("project-form").addEventListener("submit", uiAction(async (e) => {
@@ -2481,16 +3217,60 @@
     }));
     $("btn-test-providers").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/providers/test", { method: "POST" });
-      const out = $("providers-output");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      renderProvidersResult("Provider Health Check", res, "test");
     }));
     $("btn-bench-providers").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/providers/bench", { method: "POST" });
-      const out = $("providers-output");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      renderProvidersResult("Provider Benchmark Suite", res, "bench");
     }));
+    $("btn-reset-quotas")?.addEventListener("click", uiAction(async () => {
+      await apiFetch("/api/v1/providers/reset-quota", { method: "POST", json: { provider: "" } });
+      toast("Cleared AI provider cooldowns and disable flags");
+      await loadWorkspaceView();
+      loadAgentModels();
+    }));
+    $("kb-files-search")?.addEventListener("input", () => renderKBFiles(state.allKBFiles));
+    $("sources-search")?.addEventListener("input", renderSourcesTable);
+    $("sources-status-filter")?.addEventListener("change", renderSourcesTable);
+    $("btn-sources-more")?.addEventListener("click", () => {
+      state.sourcesPageSize += 40;
+      renderSourcesTable();
+    });
+    $("job-sort-select")?.addEventListener("change", renderJobsTable);
+    $("btn-jobs-more")?.addEventListener("click", () => {
+      state.jobsPageSize += 40;
+      renderJobsTable();
+    });
+    $("bundles-search")?.addEventListener("input", renderBundlesList);
+    $("ws-settings-form")?.addEventListener("input", () => {
+      state.settingsDirty = true;
+      $("ws-settings-dirty")?.classList.remove("hidden");
+    });
+    $("ws-settings-form")?.addEventListener("change", () => {
+      state.settingsDirty = true;
+      $("ws-settings-dirty")?.classList.remove("hidden");
+    });
+    $("btn-cancel-run")?.addEventListener("click", uiAction(async () => {
+      const res = await apiFetch("/api/v1/run/cancel", { method: "POST" });
+      state.activeRun = false;
+      $("btn-cancel-run")?.classList.add("hidden");
+      toast(res.cancelled ? "Batch run cancelled" : "No active run to cancel", !res.cancelled);
+    }));
+    const bindEnter = (inputId, actionId) => {
+      $(inputId)?.addEventListener("keydown", (e) => {
+        if (e.key === "Enter") {
+          e.preventDefault();
+          $(actionId)?.click();
+        }
+      });
+    };
+    bindEnter("user-slug-input", "user-apply-btn");
+    bindEnter("add-source-url", "btn-add-source");
+    bindEnter("single-job-url", "btn-process-single-job");
+    bindEnter("osint-company-input", "btn-research-company");
+    bindEnter("form-inspect-url", "btn-inspect-form");
+    bindEnter("job-filter-query", "btn-filter-jobs");
+    bindEnter("auth-token-input", "auth-token-submit");
     $("db-import-file").addEventListener("change", (e) => {
       const file = e.target.files[0];
       if (!file) return;
@@ -2514,16 +3294,21 @@
     $("btn-db-import").addEventListener("click", uiAction(async () => {
       const file = $("db-import-file").files[0];
       if (!file) return toast("Select a backup archive first", true);
+      const mode = $("db-import-mode").value;
+      if (mode === "replace" && !window.confirm("REPLACE mode overwrites all existing data for this workspace. Are you sure you want to continue?")) {
+        return;
+      }
       const fd = new FormData();
       fd.append("file", file);
       const res = await apiFetch("/api/v1/db/import", {
         method: "POST",
-        params: { format: $("db-import-format").value, mode: $("db-import-mode").value },
+        params: { format: $("db-import-format").value, mode },
         body: fd,
       });
-      const out = $("db-backup-output");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      const chips = [`Mode: ${$("db-import-mode").value}`, `Format: ${$("db-import-format").value}`];
+      if (typeof res.tables_imported === "number") chips.push(`${res.tables_imported} tables`);
+      if (typeof res.rows_imported === "number") chips.push(`${res.rows_imported} rows`);
+      renderResultSummary($("db-backup-output"), "Database Import Complete", chips, [], res, "ok");
       $("db-import-file").value = "";
       toast("DB import complete");
     }));
@@ -2531,9 +3316,7 @@
     // Discover actions
     const runDiscoverAction = async (path, json, msg) => {
       const res = await apiFetch(path, { method: "POST", json });
-      const out = $("discover-output");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      renderDiscoverActionResult(msg, res);
       toast(msg);
       await loadDiscoverView();
     };
@@ -2541,17 +3324,13 @@
       setInlineProgress("discover", "Starting discovery...", 0, 0, true, true);
       const force = $("discover-force-poll")?.checked || false;
       const res = await apiFetch("/api/v1/discover", { method: "POST", json: { force, async: true } });
-      const out = $("discover-output");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      renderDiscoverActionResult(force ? "Force Discovery Started" : "Discovery Started", res);
       toast(force ? "Force discovery started" : "Discovery started");
     }));
     $("btn-run-discover-web").addEventListener("click", uiAction(async () => {
       setInlineProgress("discover", "Starting web source discovery...", 0, 0, true, true);
       const res = await apiFetch("/api/v1/sources/discover-web", { method: "POST", json: { force: true, async: true } });
-      const out = $("discover-output");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      renderDiscoverActionResult("Web Source Discovery Started", res);
       toast("Web source discovery started");
     }));
     $("btn-pull-packs").addEventListener("click", uiAction(() => {
@@ -2565,9 +3344,7 @@
     $("btn-run-evaluate").addEventListener("click", uiAction(async () => {
       setInlineProgress("discover", "Starting evaluation...", 0, 0, true, true);
       const res = await apiFetch("/api/v1/evaluate", { method: "POST", json: { async: true } });
-      const out = $("discover-output");
-      out.classList.remove("hidden");
-      out.textContent = JSON.stringify(res, null, 2);
+      renderDiscoverActionResult("Evaluation Started", res);
       toast("Evaluation started");
     }));
     $("btn-discover-log-toggle").addEventListener("click", () => {
@@ -2654,6 +3431,8 @@
         method: "POST",
         json: { apply_mode: $("run-apply-mode").value, unattended: true, async: true },
       });
+      state.activeRun = true;
+      $("btn-cancel-run")?.classList.remove("hidden");
       toast("Run started (" + res.apply_mode + ")");
     }));
     document.querySelectorAll("#sse-filter-chips button").forEach((b) => {
@@ -2703,6 +3482,7 @@
     }));
     $("btn-bundle-decline").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
+      if (!window.confirm(`Decline bundle "${state.selectedSlug}"?`)) return;
       await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/approve`, { method: "POST", json: { approve: false } });
       toast("Declined bundle");
       await loadDeliverablesView();
@@ -2715,6 +3495,7 @@
     }));
     $("btn-bundle-archive").addEventListener("click", uiAction(async () => {
       if (!state.selectedSlug) return;
+      if (!window.confirm(`Archive bundle "${state.selectedSlug}"?`)) return;
       await apiFetch(`/api/v1/applications/${encodeURIComponent(state.selectedSlug)}/mark`, { method: "POST", json: { state: "archived" } });
       toast("Archived bundle");
       await loadDeliverablesView();
@@ -2746,6 +3527,9 @@
       setAgentRailCollapsed(!cur);
     };
     $("btn-agent-collapse").addEventListener("click", toggleAgentRail);
+    if ($("agent-backdrop")) {
+      $("agent-backdrop").addEventListener("click", () => setAgentRailCollapsed(true));
+    }
     $("topbar-agent-pill").addEventListener("click", () => {
       if (state.agentPoppedOut) {
         closeAgentModal(true);
@@ -2796,7 +3580,11 @@
     });
     $("logs-search-input").addEventListener("input", (e) => {
       state.logsQuery = e.target.value.trim();
-      if (state.logsRunID) loadLogRunDetail(state.logsRunID).catch(() => {});
+      if (state.logsSearchTimer) clearTimeout(state.logsSearchTimer);
+      state.logsSearchTimer = setTimeout(() => {
+        state.logsSearchTimer = null;
+        if (state.logsRunID) loadLogRunDetail(state.logsRunID).catch(() => {});
+      }, 220);
     });
     $("btn-logs-copy-jsonl").addEventListener("click", async () => {
       const text = (state.logsLastEntries || []).map((e) => JSON.stringify(e)).join("\n");
@@ -2839,11 +3627,102 @@
       toast("Appearance reset to defaults");
     });
 
+    // Command palette (Ctrl+K / Cmd+K)
+    const paletteCommands = [
+      { label: "View: Workspace & KB", run: () => switchView("workspace") },
+      { label: "View: Discover & Jobs", run: () => switchView("discover") },
+      { label: "View: Run & Deliverables", run: () => switchView("deliverables") },
+      { label: "View: Process Logs", run: () => switchView("logs") },
+      { label: "View: Help & CLI Catalog", run: () => switchView("help") },
+      { label: "Tab: KB & Uploads", run: () => { switchView("workspace"); switchWorkspaceTab("kb"); } },
+      { label: "Tab: Identity & Memory", run: () => { switchView("workspace"); switchWorkspaceTab("identity"); } },
+      { label: "Tab: Projects & Problems", run: () => { switchView("workspace"); switchWorkspaceTab("portfolio"); } },
+      { label: "Tab: AI & Settings", run: () => { switchView("workspace"); switchWorkspaceTab("ai"); } },
+      { label: "Tab: DB Backup", run: () => { switchView("workspace"); switchWorkspaceTab("backup"); } },
+      { label: "Action: Collect KB", run: () => { switchView("workspace"); $("btn-collect-kb")?.click(); } },
+      { label: "Action: Run Discovery", run: () => { switchView("discover"); $("btn-run-discover")?.click(); } },
+      { label: "Action: Evaluate Jobs", run: () => { switchView("discover"); $("btn-run-evaluate")?.click(); } },
+      { label: "Action: Mine Portfolio", run: () => { switchView("workspace"); switchWorkspaceTab("portfolio"); $("btn-mine-now")?.click(); } },
+      { label: "Action: Start Batch Run", run: () => { switchView("deliverables"); $("btn-start-run")?.click(); } },
+      { label: "Action: Cancel Active Run", run: () => $("btn-cancel-run")?.click() },
+      { label: "Action: Reset AI Quotas", run: () => $("btn-reset-quotas")?.click() },
+      { label: "UI: Toggle Agent Sidebar", run: () => setAgentRailCollapsed(document.documentElement.getAttribute("data-agent-rail") !== "collapsed") },
+      { label: "UI: Toggle Light / Dark Theme", run: () => applyTheme(currentTheme() === "dark" ? "light" : "dark") },
+    ];
+    const renderCmdPalette = () => {
+      const list = $("cmd-palette-list");
+      const q = ($("cmd-palette-input")?.value || "").trim().toLowerCase();
+      if (!list) return;
+      clear(list);
+      const matches = paletteCommands.filter((c) => !q || c.label.toLowerCase().includes(q));
+      if (!matches.length) {
+        list.appendChild(el("div", { class: "muted small", text: "No matching commands." }));
+        return;
+      }
+      for (const item of matches) {
+        list.appendChild(el("button", {
+          class: "cmd-palette-item",
+          type: "button",
+          text: item.label,
+          onclick: () => {
+            closeCmdPalette();
+            item.run();
+          },
+        }));
+      }
+    };
+    const openCmdPalette = () => {
+      state.lastFocusEl = document.activeElement;
+      $("cmd-palette-modal")?.classList.remove("hidden");
+      const inp = $("cmd-palette-input");
+      if (inp) { inp.value = ""; inp.focus(); }
+      renderCmdPalette();
+    };
+    const closeCmdPalette = () => {
+      $("cmd-palette-modal")?.classList.add("hidden");
+      if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
+        try { state.lastFocusEl.focus(); } catch {}
+        state.lastFocusEl = null;
+      }
+    };
+    $("cmd-palette-btn")?.addEventListener("click", openCmdPalette);
+    $("cmd-palette-close")?.addEventListener("click", closeCmdPalette);
+    $("cmd-palette-modal")?.addEventListener("click", (e) => { if (e.target === $("cmd-palette-modal")) closeCmdPalette(); });
+    $("cmd-palette-input")?.addEventListener("input", renderCmdPalette);
+    $("cmd-palette-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const first = $("cmd-palette-list")?.querySelector(".cmd-palette-item");
+        if (first) { e.preventDefault(); first.click(); }
+      }
+    });
+
     // Safe global keyboard shortcuts (ignored when typing in inputs/editors)
     document.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if ($("cmd-palette-modal")?.classList.contains("hidden")) openCmdPalette();
+        else closeCmdPalette();
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        if (state.view === "deliverables" && state.previewTab === "answers" && $("btn-save-answers")) {
+          e.preventDefault();
+          $("btn-save-answers").click();
+          return;
+        }
+        if (state.view === "workspace" && state.wsTab === "ai" && $("btn-save-ws-settings")) {
+          e.preventDefault();
+          $("btn-save-ws-settings").click();
+          return;
+        }
+      }
       if (e.key === "Escape") {
         $("customize-modal").classList.add("hidden");
+        if (!$("cmd-palette-modal")?.classList.contains("hidden")) closeCmdPalette();
         if (state.agentPoppedOut) closeAgentModal(true);
+        else if (window.innerWidth <= 1200 && document.documentElement.getAttribute("data-agent-rail") === "expanded") {
+          setAgentRailCollapsed(true);
+        }
         return;
       }
       if (e.ctrlKey || e.metaKey || e.altKey) return;
@@ -2876,12 +3755,16 @@
     initTheme();
     bindEvents();
     try {
-      const h = await fetch("/api/v1/health").then((r) => r.json());
+      const resp = await fetch("/api/v1/health");
+      if (!resp.ok) throw new Error(`Health check failed (${resp.status})`);
+      const h = await resp.json();
       state.health = {
         allow_full_auto: Boolean(h.allow_full_auto),
         is_loopback: h.is_loopback !== false,
         log_level: h.log_level || "info",
       };
+      state.activeRun = Boolean(h.active_run);
+      $("btn-cancel-run")?.classList.toggle("hidden", !state.activeRun);
       if ($("logs-level-badge")) $("logs-level-badge").textContent = `JOBMATE_LOG_LEVEL: ${state.health.log_level}`;
       if (h.default_user) {
         state.user = h.default_user;
@@ -2893,8 +3776,10 @@
         return;
       }
       $("logout-token-btn").classList.toggle("hidden", !state.token);
+      restoreURLHash();
+      switchWorkspaceTab(state.wsTab, true);
+      switchView(state.view, true);
       connectSSE();
-      refreshCurrentView();
       loadAgentModels();
     } catch (err) {
       toast("Failed to connect to server: " + err.message, true);

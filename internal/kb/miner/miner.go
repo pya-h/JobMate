@@ -263,7 +263,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 		listURL := fmt.Sprintf("%s/users/%s/repos?sort=pushed&per_page=%d", m.opts.GitHubAPIBase, url.PathEscape(user), maxReposToInspect)
 		etagKey := "gh:list:" + user
 		reqETag := ""
-		if mineProjects && !mineProblems {
+		if len(st.RepoCache[user]) > 0 {
 			reqETag = st.RepoETags[etagKey]
 		}
 		raw, etag, notMod, err := m.getJSON(ctx, listURL, reqETag, m.opts.GitHubToken, "")
@@ -325,7 +325,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 		etagKey := "gh:repo:" + safeSlug
 		cacheKey := "repo:" + safeSlug
 		reqETag := ""
-		if mineProjects && !mineProblems {
+		if len(st.RepoCache[cacheKey]) > 0 {
 			reqETag = st.RepoETags[etagKey]
 		}
 		raw, etag, notMod, err := m.getJSON(ctx, repoURL, reqETag, m.opts.GitHubToken, "")
@@ -475,7 +475,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 			}
 			res.Projects = append(res.Projects, MinedProject{
 				Project: domain.ProudProject{
-					ID:         kb.ProjectID(kp.Name),
+					ID:         kb.ProjectIDForRepo(kp.RepoURL, kp.Name),
 					Title:      kp.Name,
 					RepoURL:    kp.RepoURL,
 					LiveURL:    kp.LiveURL,
@@ -492,7 +492,16 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 	if mineProblems {
 		var problemCandidates []ProblemCandidate
 		for idx, r := range repos {
-			if r.Fork {
+			if r.Fork || r.Archived || r.IsTemplate {
+				logRun.Debug("problem_mine", "skipping fork/archived/template repo", map[string]any{"repo": r.FullName})
+				continue
+			}
+			if strings.EqualFold(r.Name, r.Owner.Login) {
+				logRun.Debug("problem_mine", "skipping profile README repo", map[string]any{"repo": r.FullName})
+				continue
+			}
+			if low, reason := isLowSignalRepo(r, st.ReadmeCache["gh:readme:"+r.FullName]); low {
+				logRun.Debug("problem_mine", "skipping low-signal repo for commits", map[string]any{"repo": r.FullName, "reason": reason})
 				continue
 			}
 			if !mineProjects {
@@ -504,6 +513,10 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 			if err != nil {
 				logRun.Warn("problem_mine", "repo commit scan failed", map[string]any{"repo": r.FullName, "error": err.Error()})
 				res.Warnings = append(res.Warnings, fmt.Sprintf("github commits %s: %v", r.FullName, err))
+				if domain.IsKind(err, domain.ErrKindRateLimited) {
+					logRun.Warn("problem_mine", "stopping commit scan early due to rate limit", map[string]any{"remaining_repos": len(repos) - idx - 1})
+					break
+				}
 				continue
 			}
 			res.CommitsScanned += scanned
@@ -823,7 +836,7 @@ func (m *Miner) fetchGitLabProjects(ctx context.Context, username string, st *St
 		}
 		out = append(out, MinedProject{
 			Project: domain.ProudProject{
-				ID:         kb.ProjectID(it.Name),
+				ID:         kb.ProjectIDForRepo(it.WebURL, it.Name),
 				Title:      it.Name,
 				RepoURL:    it.WebURL,
 				Summary:    summary,
@@ -880,7 +893,7 @@ func (m *Miner) getJSON(ctx context.Context, rawURL, etag, ghToken, glToken stri
 	if resp.StatusCode == http.StatusNotModified {
 		return nil, etag, true, nil
 	}
-	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusForbidden && strings.Contains(strings.ToLower(string(body)), "rate limit")) {
+	if resp.StatusCode == http.StatusTooManyRequests || (resp.StatusCode == http.StatusForbidden && (strings.Contains(strings.ToLower(string(body)), "rate limit") || resp.Header.Get("X-RateLimit-Remaining") == "0")) {
 		ra := netguard.ParseRetryAfter(resp.Header.Get("Retry-After"), m.now(), netguard.DefaultMaxRetryAfter)
 		return nil, "", false, domain.NewError(domain.ErrKindRateLimited, "miner.HTTP", fmt.Sprintf("http %d rate limited", resp.StatusCode), domain.ErrRateLimited).WithRetryAfter(ra)
 	}

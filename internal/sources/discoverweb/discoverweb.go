@@ -223,16 +223,35 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 
 // DefaultQueries builds baseline web source-discovery queries from user target titles.
 func DefaultQueries(titles []string) []string {
-	role := "software engineer"
-	if len(titles) > 0 && strings.TrimSpace(titles[0]) != "" {
-		role = strings.TrimSpace(titles[0])
+	clean := make([]string, 0, 3)
+	for _, t := range titles {
+		if s := strings.TrimSpace(t); s != "" {
+			clean = append(clean, s)
+			if len(clean) >= 3 {
+				break
+			}
+		}
 	}
-	return []string{
+	if len(clean) == 0 {
+		clean = []string{"software engineer"}
+	}
+	role := clean[0]
+	queries := []string{
 		`site:boards.greenhouse.io "remote" ` + role,
 		`site:jobs.ashbyhq.com "remote" ` + role,
 		`site:jobs.lever.co "remote" ` + role,
+		`site:apply.workable.com "remote" ` + role,
+		`site:jobs.smartrecruiters.com "remote" ` + role,
+		`(site:recruitee.com OR site:personio.com OR site:bamboohr.com OR site:breezy.hr OR site:pinpointhq.com) "remote" ` + role,
 		role + ` remote job board rss OR api`,
 	}
+	for _, extra := range clean[1:] {
+		queries = append(queries,
+			`site:boards.greenhouse.io "remote" `+extra,
+			`site:jobs.ashbyhq.com "remote" `+extra,
+		)
+	}
+	return queries
 }
 
 func isCandidateFeedURL(raw string) bool {

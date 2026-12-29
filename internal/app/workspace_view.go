@@ -286,7 +286,11 @@ func (s *Service) GetBundleDetails(ctx context.Context, userSlug, slug string) (
 	if raw, rErr := os.ReadFile(filepath.Join(bundleDir, "application-answers.md")); rErr == nil {
 		details.AnswersMD = string(raw)
 	}
-	if audit, aErr := s.AuditDeliverable(ctx, userSlug, slug, AuditOptions{OfflineLinks: true}); aErr == nil {
+	modNano := modTime.UnixNano()
+	if cached, ok := s.getCachedAudit(ws.UserSlug, slug, modNano); ok {
+		details.Audit = &cached
+	} else if audit, aErr := s.AuditDeliverable(ctx, userSlug, slug, AuditOptions{OfflineLinks: true}); aErr == nil {
+		s.putCachedAudit(ws.UserSlug, slug, modNano, audit)
 		details.Audit = &audit
 	}
 	return details, nil
@@ -299,6 +303,7 @@ func (s *Service) SaveBundleAnswers(ctx context.Context, userSlug, slug, model, 
 	if err != nil {
 		return nil, err
 	}
+	s.invalidateCachedAudit(ws.UserSlug, slug)
 	_, bundleDir, err := locateBundleWithBucket(ws, slug)
 	if err != nil {
 		return nil, err

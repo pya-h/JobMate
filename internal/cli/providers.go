@@ -256,5 +256,30 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 		},
 	})
 
+	cmd.AddCommand(&cobra.Command{
+		Use:   "reset-quota [provider]",
+		Short: "Clear persisted AI provider cooldowns and disable flags (all if omitted)",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			cctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
+			defer cancel()
+			prov := ""
+			if len(args) == 1 {
+				prov = args[0]
+			}
+			if err := r.serviceForFlags().ResetProviderQuota(cctx, r.Flags.UserSlug, prov); err != nil {
+				return fmt.Errorf("providers reset-quota: %w", err)
+			}
+			label := prov
+			if label == "" {
+				label = "all providers"
+			}
+			if r.Flags.JSON {
+				return writeJSON(r.Out, map[string]any{"reset": true, "provider": prov})
+			}
+			return renderStatusLine(r.Out, label, "quotas reset", styleOK)
+		},
+	})
+
 	return cmd
 }

@@ -80,6 +80,8 @@ const (
 	BlockerCountryExcluded     BlockerCode = "COUNTRY_DROPDOWN_EXCLUDED"
 	BlockerMissingRequiredFact BlockerCode = "MISSING_REQUIRED_FACT"
 	BlockerDailyCapReached     BlockerCode = "DAILY_CAP_REACHED"
+	BlockerDuplicateJob        BlockerCode = "DUPLICATE_JOB"
+	BlockerCompanyCooldown     BlockerCode = "COMPANY_COOLDOWN"
 	BlockerUserDeclined        BlockerCode = "USER_DECLINED"
 	BlockerPrepareOnly         BlockerCode = "PREPARE_ONLY"
 )

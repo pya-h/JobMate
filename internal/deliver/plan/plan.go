@@ -275,17 +275,53 @@ func refineWithLLM(ctx context.Context, in Input, base SelectionPlan) (Selection
 	}
 	exps := make([]expMeta, 0, len(in.KB.Experiences))
 	validBullets := make(map[string]map[string]domain.BulletFact, len(in.KB.Experiences))
+	rankTerms := make(map[string]struct{}, len(in.Job.RequiredSkills)+len(base.MatchedKeywords))
+	for _, s := range in.Job.RequiredSkills {
+		if k := strings.ToLower(strings.TrimSpace(s)); k != "" {
+			rankTerms[k] = struct{}{}
+		}
+	}
+	for _, s := range base.MatchedKeywords {
+		if k := strings.ToLower(strings.TrimSpace(s)); k != "" {
+			rankTerms[k] = struct{}{}
+		}
+	}
 	for _, e := range in.KB.Experiences {
 		m := make(map[string]domain.BulletFact, len(e.Bullets))
-		items := make([]bulletSnippet, 0, min(len(e.Bullets), 10))
-		for _, b := range e.Bullets {
+		type scoredBullet struct {
+			id    string
+			text  string
+			score int
+			idx   int
+		}
+		eligible := make([]scoredBullet, 0, len(e.Bullets))
+		for bi, b := range e.Bullets {
 			if b.Confidentiality == domain.ConfidentialityPrivate || containsNeverClaim(b.Text, in.KB.NeverClaims) {
 				continue
 			}
 			m[b.ID] = b
-			if len(items) < 10 {
-				items = append(items, bulletSnippet{ID: b.ID, Text: clipRunes(b.Text, 110)})
+			lower := strings.ToLower(b.Text)
+			score := 0
+			for term := range rankTerms {
+				if strings.Contains(lower, term) {
+					score += 2
+				}
 			}
+			if strings.ContainsAny(b.Text, "0123456789") {
+				score++
+			}
+			eligible = append(eligible, scoredBullet{id: b.ID, text: clipRunes(b.Text, 110), score: score, idx: bi})
+		}
+		sort.SliceStable(eligible, func(i, j int) bool {
+			if eligible[i].score != eligible[j].score {
+				return eligible[i].score > eligible[j].score
+			}
+			return eligible[i].idx < eligible[j].idx
+		})
+		capN := min(len(eligible), 12)
+		items := make([]bulletSnippet, 0, capN)
+		for _, sb := range eligible[:capN] {
+			items = append(items, bulletSnippet{ID: sb.id, Text: sb.text})
 		}
 		validBullets[e.ID] = m
 		exps = append(exps, expMeta{ID: e.ID, Role: e.RoleTitle, Bullets: items})

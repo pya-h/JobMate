@@ -113,5 +113,5 @@ func LinksHash(links domain.IdentityLinks) string {
 }
 
 func HasLinks(links domain.IdentityLinks) bool {
-	return links.GitHub != "" || links.Portfolio != "" || links.Website != "" || len(links.Custom) > 0
+	return links.GitHub != "" || len(links.GitHubs) > 0 || links.Portfolio != "" || links.Website != "" || len(links.Custom) > 0
 }

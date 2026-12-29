@@ -279,6 +279,10 @@ func MergeJobs(existing, incoming domain.NormalizedJob, now time.Time) domain.No
 	if atsFidelityRank(incoming.ATSType) > atsFidelityRank(out.ATSType) {
 		out.ApplyURL = incoming.ApplyURL
 		out.ATSType = incoming.ATSType
+		if strings.TrimSpace(incoming.Title) != "" {
+			out.Title = incoming.Title
+			out.NormalizedTitle = incoming.NormalizedTitle
+		}
 		if incoming.CompanyDomain != "" {
 			out.CompanyDomain = incoming.CompanyDomain
 		}
@@ -292,18 +296,18 @@ func MergeJobs(existing, incoming domain.NormalizedJob, now time.Time) domain.No
 		if incoming.SimHash64 != 0 {
 			out.SimHash64 = incoming.SimHash64
 		}
-		if len(incoming.DescriptionSections.MustHave) > len(out.DescriptionSections.MustHave) {
-			out.DescriptionSections.MustHave = incoming.DescriptionSections.MustHave
-		}
-		if len(incoming.DescriptionSections.NiceToHave) > len(out.DescriptionSections.NiceToHave) {
-			out.DescriptionSections.NiceToHave = incoming.DescriptionSections.NiceToHave
-		}
-		if len(incoming.DescriptionSections.About) > len(out.DescriptionSections.About) {
-			out.DescriptionSections.About = incoming.DescriptionSections.About
-		}
-		if len(incoming.DescriptionSections.Benefits) > len(out.DescriptionSections.Benefits) {
-			out.DescriptionSections.Benefits = incoming.DescriptionSections.Benefits
-		}
+	}
+	if len(incoming.DescriptionSections.MustHave) > len(out.DescriptionSections.MustHave) {
+		out.DescriptionSections.MustHave = incoming.DescriptionSections.MustHave
+	}
+	if len(incoming.DescriptionSections.NiceToHave) > len(out.DescriptionSections.NiceToHave) {
+		out.DescriptionSections.NiceToHave = incoming.DescriptionSections.NiceToHave
+	}
+	if len(incoming.DescriptionSections.About) > len(out.DescriptionSections.About) {
+		out.DescriptionSections.About = incoming.DescriptionSections.About
+	}
+	if len(incoming.DescriptionSections.Benefits) > len(out.DescriptionSections.Benefits) {
+		out.DescriptionSections.Benefits = incoming.DescriptionSections.Benefits
 	}
 	if out.CompensationParsed == nil && incoming.CompensationParsed != nil {
 		out.CompensationParsed = incoming.CompensationParsed

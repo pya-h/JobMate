@@ -124,4 +124,17 @@ func (s *PostgresStore) ListQuotaLedger(ctx context.Context, userID int64) ([]po
 	return out, nil
 }
 
+func (s *PostgresStore) ClearQuotaLedger(ctx context.Context, userID int64, provider string) error {
+	var err error
+	if provider == "" {
+		_, err = s.pool.Exec(ctx, `DELETE FROM quota_ledger WHERE user_id = $1`, userID)
+	} else {
+		_, err = s.pool.Exec(ctx, `DELETE FROM quota_ledger WHERE user_id = $1 AND lower(provider) = lower($2)`, userID, provider)
+	}
+	if err != nil {
+		return domain.NewError(domain.ErrKindTransport, "store.ClearQuotaLedger", "delete quota_ledger", err)
+	}
+	return nil
+}
+
 var _ ports.AIStore = (*PostgresStore)(nil)

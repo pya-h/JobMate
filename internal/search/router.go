@@ -120,6 +120,16 @@ func (r *Router) Name() string {
 	return "router"
 }
 
+// ResetDisabled clears cooldowns and disabled flags on all search backends.
+func (r *Router) ResetDisabled() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, st := range r.entries {
+		st.disabledReason = ""
+		st.cooldownUntil = time.Time{}
+	}
+}
+
 // Status returns a snapshot of all registered search providers and their quota state.
 func (r *Router) Status() []ProviderStatus {
 	r.mu.Lock()
@@ -412,7 +422,7 @@ func (c JinaSearchClient) Name() string { return "jina" }
 func (c JinaSearchClient) Search(ctx context.Context, query string, maxResults int) ([]discoverweb.SearchHit, error) {
 	hc := c.Client
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultHTTPTimeout}
+		hc = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{})
 	}
 	base := strings.TrimRight(c.BaseURL, "/")
 	if base == "" {
@@ -489,7 +499,7 @@ func (c HNAlgoliaClient) Name() string { return "hn_algolia" }
 func (c HNAlgoliaClient) Search(ctx context.Context, query string, maxResults int) ([]discoverweb.SearchHit, error) {
 	hc := c.Client
 	if hc == nil {
-		hc = &http.Client{Timeout: defaultHTTPTimeout}
+		hc = netguard.NewHTTPClient(defaultHTTPTimeout, netguard.Options{})
 	}
 	if maxResults <= 0 {
 		maxResults = 10
@@ -552,6 +562,7 @@ func (c HNAlgoliaClient) Search(ctx context.Context, query string, maxResults in
 		if snip == "" {
 			snip = strings.TrimSpace(h.StoryText)
 		}
+		snip = stripSimpleHTML(snip)
 		hits = append(hits, discoverweb.SearchHit{
 			Title:   title,
 			URL:     target,
@@ -559,6 +570,33 @@ func (c HNAlgoliaClient) Search(ctx context.Context, query string, maxResults in
 		})
 	}
 	return hits, nil
+}
+
+func stripSimpleHTML(s string) string {
+	if s == "" || (!strings.ContainsRune(s, '<') && !strings.ContainsRune(s, '&')) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	inTag := false
+	for _, r := range s {
+		switch r {
+		case '<':
+			inTag = true
+		case '>':
+			if inTag {
+				inTag = false
+				b.WriteByte(' ')
+			}
+		default:
+			if !inTag {
+				b.WriteRune(r)
+			}
+		}
+	}
+	out := b.String()
+	repl := strings.NewReplacer("&#x2F;", "/", "&#x27;", "'", "&amp;", "&", "&lt;", "<", "&gt;", ">", "&quot;", "\"")
+	return strings.Join(strings.Fields(repl.Replace(out)), " ")
 }
 
 func mapSearchHTTPStatus(provider string, status int, retryAfter string) error {

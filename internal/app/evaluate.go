@@ -401,6 +401,9 @@ func EvaluateBatch(
 			scoreSkills = append(scoreSkills, tr.ExtractedSkills...)
 		}
 		scoreSkills = uniqueEvalStrings(scoreSkills)
+		if job.TimezoneBounds == "" {
+			job.TimezoneBounds = compute.ExtractTimezoneBounds(job.LocationRaw, job.RawDescription)
+		}
 		candidates[i] = ports.CandidateDoc{
 			ID:             job.CanonicalID,
 			SourceID:       srcKey,
@@ -616,11 +619,11 @@ func (s *Service) BuildDigest(ctx context.Context, userSlug string, topN int) (D
 			userID = u.ID
 		}
 	}
-	jobs, err := s.loadStoredJobs(ctx, ws, st, userID, 500)
+	jobs, err := s.loadStoredJobs(ctx, ws, st, userID, 2000)
 	if err != nil {
 		return DigestResult{}, err
 	}
-	evals, err := s.loadStoredEvaluations(ctx, ws, st, userID, 500)
+	evals, err := s.loadStoredEvaluations(ctx, ws, st, userID, 2000)
 	if err != nil {
 		return DigestResult{}, err
 	}
@@ -695,7 +698,7 @@ func (s *Service) BuildDigest(ctx context.Context, userSlug string, topN int) (D
 
 func (s *Service) loadStoredJobs(ctx context.Context, ws workspace.Paths, st ports.Store, userID int64, limit int) ([]domain.NormalizedJob, error) {
 	if limit <= 0 {
-		limit = 500
+		limit = 2000
 	}
 	if st != nil {
 		if ss, ok := st.(ports.SourceStore); ok {
@@ -848,18 +851,23 @@ func loadCachedCanaryOK(stateDir string, job domain.NormalizedJob, now time.Time
 	return nil
 }
 
-var reInternWord = regexp.MustCompile(`\b(?:intern|internship|trainee)\b`)
+var (
+	reInternWord    = regexp.MustCompile(`\b(?:intern|internship|trainee)\b`)
+	reJuniorWord    = regexp.MustCompile(`\b(?:junior|entry|associate)\b`)
+	rePrincipalWord = regexp.MustCompile(`\b(?:principal|distinguished|vp|director)\b`)
+	reSeniorWord    = regexp.MustCompile(`\b(?:staff|lead|senior|sr\.?)\b`)
+)
 
 func seniorityRank(title string) int {
 	t := strings.ToLower(title)
 	switch {
 	case reInternWord.MatchString(t):
 		return 1
-	case strings.Contains(t, "junior") || strings.Contains(t, "entry") || strings.Contains(t, "associate"):
+	case reJuniorWord.MatchString(t):
 		return 2
-	case strings.Contains(t, "principal") || strings.Contains(t, "distinguished") || strings.Contains(t, "vp ") || strings.Contains(t, "director"):
+	case rePrincipalWord.MatchString(t):
 		return 5
-	case strings.Contains(t, "staff") || strings.Contains(t, "lead") || strings.Contains(t, "senior") || strings.Contains(t, "sr."):
+	case reSeniorWord.MatchString(t):
 		return 4
 	default:
 		return 3

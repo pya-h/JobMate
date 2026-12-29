@@ -2,13 +2,19 @@ package app
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/ai/router"
+	"github.com/pya-h/JobMate/internal/browser/cdp"
 	"github.com/pya-h/JobMate/internal/config"
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/kb"
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/workspace"
 )
@@ -49,7 +55,21 @@ type StatusResult struct {
 	AwaitingApprovalCount int           `json:"awaiting_approval_count"`
 	PendingQuestionsCount int           `json:"pending_questions_count"`
 	ActiveProvidersCount  int           `json:"active_providers_count"`
+	SourcesCount          int           `json:"sources_count"`
+	ActiveSourcesCount    int           `json:"active_sources_count"`
+	EligibleJobsCount     int           `json:"eligible_jobs_count"`
+	NeedsResearchCount    int           `json:"needs_research_count"`
+	KBCompiledAt          *time.Time    `json:"kb_compiled_at,omitempty"`
+	KBLintScore           int           `json:"kb_lint_score,omitempty"`
+	IdentityName          string        `json:"identity_name,omitempty"`
+	IdentityEmail         string        `json:"identity_email,omitempty"`
+	ChromiumAvailable     bool          `json:"chromium_available"`
 	Warnings              []string      `json:"warnings,omitempty"`
+}
+
+type cachedAuditEntry struct {
+	modTimeNano int64
+	audit       AuditResult
 }
 
 type ComputeSeams struct {
@@ -87,6 +107,19 @@ type Service struct {
 	catalog            CommandCatalog
 	disableAIProviders bool
 	searchCache        *cachedSearchRouter
+
+	poolMu         sync.Mutex
+	cachedStore    ports.Store
+	cachedDSN      string
+	cachedMaxConns int32
+	lastPingAt     time.Time
+
+	aiSharedMu sync.Mutex
+	aiShared   map[string]*router.SharedState
+
+	auditCacheMu sync.Mutex
+	auditCache   map[string]cachedAuditEntry
+	auditOrder   []string
 }
 
 func NewService(opts Options) *Service {
@@ -116,7 +149,77 @@ func NewService(opts Options) *Service {
 		seams:              opts.Seams,
 		catalog:            opts.Catalog,
 		disableAIProviders: opts.DisableAIProviders,
+		aiShared:           make(map[string]*router.SharedState),
+		auditCache:         make(map[string]cachedAuditEntry),
 	}
+}
+
+// Close releases the shared PostgreSQL pool cached by openStoreIfAvailable.
+func (s *Service) Close() {
+	s.poolMu.Lock()
+	st := s.cachedStore
+	s.cachedStore = nil
+	s.cachedDSN = ""
+	s.cachedMaxConns = 0
+	s.lastPingAt = time.Time{}
+	s.poolMu.Unlock()
+	if st != nil {
+		st.Close()
+	}
+}
+
+func (s *Service) getAISharedState(userSlug string) *router.SharedState {
+	key := strings.TrimSpace(userSlug)
+	if key == "" {
+		key = "default"
+	}
+	s.aiSharedMu.Lock()
+	defer s.aiSharedMu.Unlock()
+	if s.aiShared == nil {
+		s.aiShared = make(map[string]*router.SharedState)
+	}
+	ss, ok := s.aiShared[key]
+	if !ok {
+		ss = router.NewSharedState(1)
+		s.aiShared[key] = ss
+	}
+	return ss
+}
+
+func (s *Service) getCachedAudit(userSlug, slug string, modNano int64) (AuditResult, bool) {
+	key := userSlug + "\x00" + slug
+	s.auditCacheMu.Lock()
+	defer s.auditCacheMu.Unlock()
+	entry, ok := s.auditCache[key]
+	if !ok || entry.modTimeNano != modNano {
+		return AuditResult{}, false
+	}
+	return entry.audit, true
+}
+
+func (s *Service) putCachedAudit(userSlug, slug string, modNano int64, audit AuditResult) {
+	key := userSlug + "\x00" + slug
+	s.auditCacheMu.Lock()
+	defer s.auditCacheMu.Unlock()
+	if s.auditCache == nil {
+		s.auditCache = make(map[string]cachedAuditEntry)
+	}
+	if _, exists := s.auditCache[key]; !exists {
+		if len(s.auditCache) >= 64 && len(s.auditOrder) > 0 {
+			old := s.auditOrder[0]
+			s.auditOrder = append([]string(nil), s.auditOrder[1:]...)
+			delete(s.auditCache, old)
+		}
+		s.auditOrder = append(s.auditOrder, key)
+	}
+	s.auditCache[key] = cachedAuditEntry{modTimeNano: modNano, audit: audit}
+}
+
+func (s *Service) invalidateCachedAudit(userSlug, slug string) {
+	key := userSlug + "\x00" + slug
+	s.auditCacheMu.Lock()
+	defer s.auditCacheMu.Unlock()
+	delete(s.auditCache, key)
 }
 
 func (s *Service) SetWorkspacesRoot(root string) {
@@ -277,10 +380,21 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 		}
 		res.PendingCount = countSubdirs(ws.PendingDir)
 		res.AppliedCount = countSubdirs(ws.AppliedDir)
+		_, res.ChromiumAvailable = cdp.ResolveBrowserBinary(cfg.Browser.ChromiumPath)
 		_, provInfos, _ := s.BuildProviders(cfg)
 		for _, pi := range provInfos {
 			if pi.Active {
 				res.ActiveProvidersCount++
+			}
+		}
+		if raw, rErr := os.ReadFile(filepath.Join(ws.StateDir, "compiled_kb.json")); rErr == nil {
+			var compiled domain.CompiledKB
+			if json.Unmarshal(raw, &compiled) == nil && !compiled.CompiledAt.IsZero() {
+				ts := compiled.CompiledAt
+				res.KBCompiledAt = &ts
+				res.IdentityName = compiled.Identity.FullName
+				res.IdentityEmail = compiled.Identity.Email
+				res.KBLintScore = kb.Lint(compiled).Score
 			}
 		}
 		if qs, qErr := readPendingQuestionsJSON(ws.StateDir, true); qErr == nil {
@@ -294,10 +408,29 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 				res.AwaitingApprovalCount++
 			}
 		}
-		if jobs, jErr := s.loadStoredJobs(ctx, ws, nil, 0, 10000); jErr == nil {
+		if srcs, sErr := s.loadSourcesWithStore(ctx, ws, cfg, nil, 0); sErr == nil {
+			res.SourcesCount = len(srcs)
+			for _, src := range srcs {
+				if src.Status == "" || src.Status == "active" || src.Status == "healthy" {
+					res.ActiveSourcesCount++
+				}
+			}
+		}
+		if jobs, jErr := s.loadStoredJobs(ctx, ws, nil, 0, 2000); jErr == nil {
 			res.DiscoveredJobsCount = len(jobs)
 		} else {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("read stored jobs: %v", jErr))
+		}
+		if evals, eErr := s.loadStoredEvaluations(ctx, ws, nil, 0, 2000); eErr == nil {
+			for _, ev := range evals {
+				switch ev.EligibilityStatus {
+				case domain.EligibilityEligible:
+					res.EligibleJobsCount++
+				case domain.EligibilityNeedsDeepResearch:
+					res.NeedsResearchCount++
+				case domain.EligibilityIneligible:
+				}
+			}
 		}
 	}
 
@@ -348,10 +481,40 @@ func (s *Service) GetStatus(ctx context.Context, userSlug string) (StatusResult,
 			}
 		}
 		if ss, ok := st.(ports.SourceStore); ok {
-			if jobs, jErr := ss.ListJobs(ctx, user.ID, 10000); jErr == nil {
+			if srcs, sErr := ss.ListSources(ctx, user.ID, ""); sErr == nil {
+				res.SourcesCount = len(srcs)
+				res.ActiveSourcesCount = 0
+				for _, src := range srcs {
+					if src.Status == "" || src.Status == "active" || src.Status == "healthy" {
+						res.ActiveSourcesCount++
+					}
+				}
+			}
+			if jc, ok := st.(interface {
+				CountJobs(context.Context, int64) (int, error)
+			}); ok {
+				if cnt, jErr := jc.CountJobs(ctx, user.ID); jErr == nil {
+					res.DiscoveredJobsCount = cnt
+				} else {
+					res.Warnings = append(res.Warnings, fmt.Sprintf("count discovered jobs: %v", jErr))
+				}
+			} else if jobs, jErr := ss.ListJobs(ctx, user.ID, 10000); jErr == nil {
 				res.DiscoveredJobsCount = len(jobs)
 			} else {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("query discovered jobs: %v", jErr))
+			}
+		}
+		if evals, eErr := s.loadStoredEvaluations(ctx, ws, st, user.ID, 2000); eErr == nil {
+			res.EligibleJobsCount = 0
+			res.NeedsResearchCount = 0
+			for _, ev := range evals {
+				switch ev.EligibilityStatus {
+				case domain.EligibilityEligible:
+					res.EligibleJobsCount++
+				case domain.EligibilityNeedsDeepResearch:
+					res.NeedsResearchCount++
+				case domain.EligibilityIneligible:
+				}
 			}
 		}
 	}
@@ -373,11 +536,34 @@ func (s *Service) openStoreIfAvailable(ctx context.Context, cfg config.Config) (
 	if s.storeFactory == nil {
 		return nil, false, DBHealthUnreachable, domain.NewError(domain.ErrKindNotImplemented, "app.openStore", "no Postgres store factory configured", domain.ErrNotImplemented)
 	}
+
+	s.poolMu.Lock()
+	defer s.poolMu.Unlock()
+
+	if s.cachedStore != nil && s.cachedDSN == dsn && s.cachedMaxConns == cfg.Database.MaxConns {
+		if time.Since(s.lastPingAt) < 30*time.Second {
+			return s.cachedStore, false, DBHealthOK, nil
+		}
+		if err := s.cachedStore.Ping(ctx); err == nil {
+			s.lastPingAt = time.Now()
+			return s.cachedStore, false, DBHealthOK, nil
+		}
+		s.cachedStore.Close()
+		s.cachedStore = nil
+	} else if s.cachedStore != nil {
+		s.cachedStore.Close()
+		s.cachedStore = nil
+	}
+
 	st, err := s.storeFactory(ctx, dsn, cfg.Database.MaxConns)
 	if err != nil {
 		return nil, false, DBHealthUnreachable, err
 	}
-	return st, true, DBHealthOK, nil
+	s.cachedStore = st
+	s.cachedDSN = dsn
+	s.cachedMaxConns = cfg.Database.MaxConns
+	s.lastPingAt = time.Now()
+	return st, false, DBHealthOK, nil
 }
 
 func countSubdirs(dir string) int {

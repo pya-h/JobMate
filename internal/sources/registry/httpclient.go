@@ -158,7 +158,7 @@ func (c *Client) do(ctx context.Context, method, target, accept, contentType str
 	out, err := c.doOnce(ctx, method, target, accept, contentType, payload, etag, lastModified)
 	if err != nil && shouldRetryOnce(ctx, out.StatusCode, err) {
 		backoff := 500 * time.Millisecond
-		if out.StatusCode == http.StatusTooManyRequests {
+		if out.StatusCode == http.StatusTooManyRequests || out.StatusCode == http.StatusServiceUnavailable {
 			if d := domain.RetryAfter(err); d > 0 && d <= 5*time.Second {
 				backoff = d
 			} else if d > 5*time.Second {

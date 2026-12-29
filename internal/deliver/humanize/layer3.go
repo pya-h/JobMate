@@ -28,8 +28,8 @@ var deterministicReplacements = []struct {
 	{regexp.MustCompile(`(?i)\bthrive\b`), "work well"},
 	{regexp.MustCompile(`(?i)\bfoster\b`), "support"},
 	{regexp.MustCompile(`(?i)\bpivotal\b`), "key"},
-	{regexp.MustCompile(`(?i)\bfurthermore,\s*`), "Also, "},
-	{regexp.MustCompile(`(?i)\bmoreover,\s*`), "Also, "},
+	{regexp.MustCompile(`(?i)\bfurthermore,\s*`), "also, "},
+	{regexp.MustCompile(`(?i)\bmoreover,\s*`), "also, "},
 	{regexp.MustCompile(`(?i)\bmeticulous\b`), "careful"},
 	{regexp.MustCompile(`(?i)\bcutting-edge\b`), "modern"},
 	{regexp.MustCompile(`(?i)\btransformative\b`), "significant"},
@@ -59,6 +59,14 @@ func RewriteLayer3(ctx context.Context, text string, findings []Finding, opts Op
 
 	lines := strings.Split(text, "\n")
 	fixes := 0
+	type pendingAI struct {
+		idx      int
+		detLine  string
+		origLine string
+		flagged  []Finding
+		prevErrs int
+	}
+	var toRewrite []pendingAI
 	for i, line := range lines {
 		flagged := lineFindings(line, findings)
 		if len(flagged) == 0 {
@@ -67,10 +75,9 @@ func RewriteLayer3(ctx context.Context, text string, findings []Finding, opts Op
 		// Try zero-token deterministic cleanup first; only escalate to the AI
 		// router when blocking tells still remain afterward.
 		detLine := applyDeterministicRewrites(line)
-		updated := detLine
 		if opts.Router != nil {
 			prevErrs := countBlockingFindings(flagged)
-			detErrs := 0
+			detErrs := prevErrs
 			if detLine != line {
 				postDet := Inspect(detLine, Options{
 					SanitizeUnicode: opts.SanitizeUnicode,
@@ -79,21 +86,105 @@ func RewriteLayer3(ctx context.Context, text string, findings []Finding, opts Op
 					VoiceProfile:    opts.VoiceProfile,
 				})
 				detErrs = countBlockingFindings(postDet.Findings)
-			} else {
-				detErrs = prevErrs
 			}
 			if detLine == line || detErrs > 0 {
-				if aiLine, ok := rewriteLineWithAI(ctx, detLine, flagged, prevErrs, opts); ok {
-					updated = aiLine
-				}
+				toRewrite = append(toRewrite, pendingAI{
+					idx:      i,
+					detLine:  detLine,
+					origLine: line,
+					flagged:  flagged,
+					prevErrs: prevErrs,
+				})
+				continue
 			}
 		}
-		if updated != line {
-			lines[i] = updated
+		if detLine != line {
+			lines[i] = detLine
 			fixes++
 		}
 	}
+	if len(toRewrite) == 1 {
+		p := toRewrite[0]
+		updated := p.detLine
+		if aiLine, ok := rewriteLineWithAI(ctx, p.detLine, p.flagged, p.prevErrs, opts); ok {
+			updated = aiLine
+		}
+		if updated != p.origLine {
+			lines[p.idx] = updated
+			fixes++
+		}
+	} else if len(toRewrite) > 1 {
+		batchLines := make([]string, len(toRewrite))
+		allReasons := make([]string, 0, len(toRewrite)*2)
+		for bi, p := range toRewrite {
+			batchLines[bi] = p.detLine
+			for _, f := range p.flagged {
+				allReasons = append(allReasons, f.RuleID+":"+f.Snippet)
+			}
+		}
+		batched, ok := rewriteBatchWithAI(ctx, batchLines, allReasons, opts)
+		for bi, p := range toRewrite {
+			updated := p.detLine
+			if ok {
+				if cand, found := batched[bi]; found {
+					if validated, vok := validateAIRewrite(p.detLine, cand, p.prevErrs, opts); vok {
+						updated = validated
+					}
+				}
+			}
+			if updated != p.origLine {
+				lines[p.idx] = updated
+				fixes++
+			}
+		}
+	}
 	return strings.Join(lines, "\n"), fixes
+}
+
+func rewriteBatchWithAI(ctx context.Context, lines []string, reasons []string, opts Options) (map[int]string, bool) {
+	avoid := make([]string, 0, len(reasons)+len(opts.NegativeRules)+len(opts.VoiceProfile.AvoidedWords))
+	avoid = append(avoid, reasons...)
+	avoid = append(avoid, opts.NegativeRules...)
+	avoid = append(avoid, opts.VoiceProfile.AvoidedWords...)
+	var sb strings.Builder
+	for i, l := range lines {
+		fmt.Fprintf(&sb, "[%d] %s\n", i, l)
+	}
+	sys := fmt.Sprintf(
+		"Rewrite each numbered line in plain human engineering prose. Preserve every factual detail and number verbatim. Target avg sentence length %.1f words (stddev %.1f), contraction rate %.2f. Avoid: %s. Return ONLY JSON: {\"lines\":[{\"i\":0,\"t\":\"...\"}]}.",
+		opts.VoiceProfile.AvgSentenceLen,
+		opts.VoiceProfile.LenStdDev,
+		opts.VoiceProfile.ContractionRate,
+		strings.Join(avoid, "; "),
+	)
+	resp, err := opts.Router.Generate(ctx, provider.GenerateRequest{
+		Task:      "humanize_batch",
+		Tier:      domain.TierNano,
+		System:    sys,
+		Prompt:    sb.String(),
+		MaxTokens: min(1200, len(lines)*130+80),
+	})
+	if err != nil {
+		return nil, false
+	}
+	type batchItem struct {
+		I int    `json:"i"`
+		T string `json:"t"`
+	}
+	parsed, err := provider.DecodeStructuredJSON[struct {
+		Lines []batchItem `json:"lines"`
+	}](resp.Text)
+	if err != nil {
+		return nil, false
+	}
+	out := make(map[int]string, len(parsed.Lines))
+	for _, it := range parsed.Lines {
+		t := strings.TrimSpace(it.T)
+		if t != "" && !strings.Contains(t, "\n") {
+			out[it.I] = t
+		}
+	}
+	return out, len(out) > 0
 }
 
 func lineFindings(line string, findings []Finding) []Finding {

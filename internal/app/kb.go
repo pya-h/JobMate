@@ -427,6 +427,13 @@ type KBIdentitySummary struct {
 	EducationCount       int                     `json:"education_count"`
 	ProudProjectsCount   int                     `json:"proud_projects_count"`
 	SolvedProblemsCount  int                     `json:"solved_problems_count"`
+	NeverClaimsCount     int                     `json:"never_claims_count"`
+	AnswerBankCount      int                     `json:"answer_bank_count"`
+	PreferencesCount     int                     `json:"preferences_count"`
+	STARStoriesCount     int                     `json:"star_stories_count"`
+	BaseTemplatesCount   int                     `json:"base_templates_count"`
+	LintScore            int                     `json:"lint_score"`
+	LintWarnings         []string                `json:"lint_warnings,omitempty"`
 	OpenQuestions        []ports.PendingQuestion `json:"open_questions,omitempty"`
 	CompiledAt           time.Time               `json:"compiled_at,omitempty"`
 	VoiceAvgSentenceLen  float64                 `json:"voice_avg_sentence_len,omitempty"`
@@ -443,6 +450,7 @@ func (s *Service) GetKBIdentitySummary(ctx context.Context, userSlug string) (KB
 		return KBIdentitySummary{}, err
 	}
 	compiled := s.loadCompiledKB(ctx, ws)
+	lintRep := kb.Lint(compiled)
 	out := KBIdentitySummary{
 		Identity:             compiled.Identity,
 		SkillsCount:          len(compiled.Skills),
@@ -450,6 +458,13 @@ func (s *Service) GetKBIdentitySummary(ctx context.Context, userSlug string) (KB
 		EducationCount:       len(compiled.Education),
 		ProudProjectsCount:   len(compiled.ProudProjects),
 		SolvedProblemsCount:  len(compiled.SolvedProblems),
+		NeverClaimsCount:     len(compiled.NeverClaims),
+		AnswerBankCount:      len(compiled.AnswerBank),
+		PreferencesCount:     len(compiled.Preferences),
+		STARStoriesCount:     len(compiled.STARStories),
+		BaseTemplatesCount:   len(compiled.BaseTemplates),
+		LintScore:            lintRep.Score,
+		LintWarnings:         append(append([]string(nil), lintRep.Errors...), lintRep.Warnings...),
 		CompiledAt:           compiled.CompiledAt,
 		VoiceAvgSentenceLen:  compiled.VoiceProfile.AvgSentenceLen,
 		VoiceContractionRate: compiled.VoiceProfile.ContractionRate,
@@ -521,6 +536,14 @@ func (s *Service) ResetKB(ctx context.Context, userSlug string, wipeKB bool) err
 		for _, marker := range []string{"miner_state.json", dbSyncMarkerFile, kbFinalizeStateFile} {
 			if err := os.Remove(filepath.Join(ws.StateDir, marker)); err != nil && !os.IsNotExist(err) {
 				return fmt.Errorf("remove %s: %w", marker, err)
+			}
+		}
+		if wipeKB {
+			if err := os.Remove(filepath.Join(ws.StateDir, "pending_questions.json")); err != nil && !os.IsNotExist(err) {
+				return fmt.Errorf("remove pending_questions.json: %w", err)
+			}
+			if err := os.RemoveAll(filepath.Join(ws.StateDir, "forms")); err != nil {
+				return fmt.Errorf("remove forms cache: %w", err)
 			}
 		}
 		if wipeKB && st != nil && userFound {

@@ -5,10 +5,21 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/pya-h/JobMate/internal/compute"
 	"github.com/pya-h/JobMate/internal/ports"
 )
+
+var (
+	humanizeLexOnce   sync.Once
+	humanizeLexCached *compute.LexiconBundle
+)
+
+func cachedHumanizeLexicon() *compute.LexiconBundle {
+	humanizeLexOnce.Do(func() { humanizeLexCached = compute.DefaultLexiconBundle() })
+	return humanizeLexCached
+}
 
 var (
 	diffTokenRE = regexp.MustCompile(`[A-Za-z][A-Za-z'’-]{1,}`)
@@ -58,7 +69,7 @@ func DiffLearnedTells(beforeText, afterText string, ignoreTerms ...string) []Can
 		}
 	}
 	// Protect canonical technical skills so editing out a skill never bans it globally.
-	defaultLex := compute.DefaultLexiconBundle()
+	defaultLex := cachedHumanizeLexicon()
 
 	afterSet := make(map[string]struct{}, len(afterToks))
 	for _, t := range afterToks {

@@ -28,5 +28,8 @@
   root.setAttribute("data-radius", radius === "sharp" ? "sharp" : "rounded");
 
   var agentRail = read("jobmate_agent_rail");
-  root.setAttribute("data-agent-rail", agentRail === "collapsed" ? "collapsed" : "expanded");
+  if (agentRail !== "collapsed" && agentRail !== "expanded") {
+    agentRail = (window.innerWidth && window.innerWidth <= 1280) ? "collapsed" : "expanded";
+  }
+  root.setAttribute("data-agent-rail", agentRail);
 })();

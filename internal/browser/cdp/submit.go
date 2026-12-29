@@ -158,7 +158,7 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 						break;
 					}
 				}
-				if (!found) el.value = cfg.value;
+				if (!found) return { ok: false, reason: 'option not found' };
 			} else {
 				const prev = el.value;
 				const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -266,14 +266,15 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 		const firstEl = findControl(firstSel);
 		const targetForm = firstEl ? firstEl.closest('form') : null;
 		const scope = targetForm || document;
-		const explicit = scope.querySelector('button[type="submit"], input[type="submit"]');
+		const isEnabled = (b) => b && !b.disabled && b.getAttribute('aria-disabled') !== 'true';
+		const explicit = Array.from(scope.querySelectorAll('button[type="submit"], input[type="submit"]')).find(isEnabled) || null;
 		let btn = explicit;
 		if (!btn) {
-			const cands = Array.from(scope.querySelectorAll('button:not([type="button"]):not([type="reset"])'));
+			const cands = Array.from(scope.querySelectorAll('button:not([type="button"]):not([type="reset"])')).filter(isEnabled);
 			btn = cands.find(b => /submit|apply|send/i.test((b.textContent || '').trim())) || null;
 		}
 		if (!btn && !targetForm) {
-			btn = document.querySelector('button[type="submit"], input[type="submit"]');
+			btn = Array.from(document.querySelectorAll('button[type="submit"], input[type="submit"]')).find(isEnabled) || null;
 		}
 		if (!btn) return false;
 		btn.click();
@@ -379,7 +380,11 @@ func (e *CDPEngine) SubmitForm(ctx context.Context, applyURL string, fields []Su
 func isAntiBotSubmitState(lowerBody string) bool {
 	return strings.Contains(lowerBody, "please complete the captcha") ||
 		strings.Contains(lowerBody, "verify you are human") ||
-		strings.Contains(lowerBody, "i am not a robot")
+		strings.Contains(lowerBody, "i am not a robot") ||
+		strings.Contains(lowerBody, "cf-turnstile") ||
+		strings.Contains(lowerBody, "challenges.cloudflare.com") ||
+		strings.Contains(lowerBody, "recaptcha") ||
+		strings.Contains(lowerBody, "hcaptcha")
 }
 
 func isNewConfirmedSubmitState(preLowerURL, lowerURL, preLowerBody, lowerBody string) bool {

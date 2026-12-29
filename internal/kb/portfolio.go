@@ -360,6 +360,20 @@ func AppendAnswerBankEntry(kbDir, question, answer string) error {
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read %s: %w", AnswerBankFile, err)
 	}
+	targetQ := strings.ToLower(singleLine(q))
+	if len(existing) > 0 {
+		raw := string(existing)
+		sections := strings.Split(raw, "\n### ")
+		if len(sections) > 1 {
+			for i := 1; i < len(sections); i++ {
+				head, _, _ := strings.Cut(sections[i], "\n")
+				if strings.ToLower(strings.TrimSpace(head)) == targetQ {
+					sections[i] = singleLine(q) + "\n" + a + "\n"
+					return writeKBFileAtomic(kbDir, AnswerBankFile, []byte(strings.Join(sections, "\n### ")))
+				}
+			}
+		}
+	}
 	var sb strings.Builder
 	if len(existing) == 0 {
 		sb.WriteString("## Answer bank\n")
@@ -385,6 +399,17 @@ func AppendPreferenceEntry(kbDir, pref string) error {
 	existing, err := os.ReadFile(path)
 	if err != nil && !os.IsNotExist(err) {
 		return fmt.Errorf("read %s: %w", PreferencesFile, err)
+	}
+	normalized := strings.ToLower(singleLine(clean))
+	if len(existing) > 0 {
+		for _, line := range strings.Split(string(existing), "\n") {
+			t := strings.TrimSpace(line)
+			if strings.HasPrefix(t, "- ") || strings.HasPrefix(t, "* ") {
+				if strings.ToLower(strings.TrimSpace(t[2:])) == normalized {
+					return nil
+				}
+			}
+		}
 	}
 	var sb strings.Builder
 	if len(existing) == 0 {

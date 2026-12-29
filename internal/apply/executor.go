@@ -113,12 +113,12 @@ type Outcome struct {
 // CheckPreconditions returns the first policy or form blocker preventing auto-submit.
 func CheckPreconditions(req Request, now time.Time) (domain.BlockerCode, string, bool) {
 	if req.Policy.AlreadyAppliedJob {
-		return domain.BlockerDailyCapReached, "duplicate application: job already applied", false
+		return domain.BlockerDuplicateJob, "duplicate application: job already applied", false
 	}
 	if req.Policy.PerCompanyCooldownDays > 0 && req.Policy.CompanyLastAppliedAt != nil {
 		cutoff := now.Add(-time.Duration(req.Policy.PerCompanyCooldownDays) * 24 * time.Hour)
 		if req.Policy.CompanyLastAppliedAt.After(cutoff) {
-			return domain.BlockerDailyCapReached, fmt.Sprintf("company cooldown active (%d days)", req.Policy.PerCompanyCooldownDays), false
+			return domain.BlockerCompanyCooldown, fmt.Sprintf("company cooldown active (%d days)", req.Policy.PerCompanyCooldownDays), false
 		}
 	}
 	if req.Policy.DailyApplyCap > 0 && req.Policy.AppliedToday >= req.Policy.DailyApplyCap {
@@ -617,15 +617,32 @@ func firstNonEmpty(a, b string) string {
 	return b
 }
 
+func escapeCSSAttr(raw string) string {
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r == '\\' || r == '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		case r < 0x20 || r == 0x7f:
+			fmt.Fprintf(&b, "\\%x ", r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
 func safeFieldSelector(f domain.FormField) string {
 	if f.ID != "" && !strings.HasPrefix(f.ID, "f_") && !strings.HasPrefix(f.ID, "gh_") {
 		if isSimpleCSSID(f.ID) {
 			return "#" + f.ID
 		}
-		return fmt.Sprintf(`[id="%s"]`, strings.ReplaceAll(f.ID, `"`, `\"`))
+		return fmt.Sprintf(`[id="%s"]`, escapeCSSAttr(f.ID))
 	}
 	if f.Name != "" {
-		return fmt.Sprintf(`[name="%s"]`, strings.ReplaceAll(f.Name, `"`, `\"`))
+		return fmt.Sprintf(`[name="%s"]`, escapeCSSAttr(f.Name))
 	}
 	return ""
 }

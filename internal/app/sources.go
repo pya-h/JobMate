@@ -194,8 +194,11 @@ func (s *Service) AddSource(ctx context.Context, userSlug, rawURL string, opts S
 			return lErr
 		}
 		found := false
+		normEP := strings.TrimRight(strings.ToLower(strings.TrimSpace(rec.EndpointURL)), "/")
 		for i := range sources {
-			if sources[i].ID == rec.ID {
+			curEP := strings.TrimRight(strings.ToLower(strings.TrimSpace(sources[i].EndpointURL)), "/")
+			if sources[i].ID == rec.ID || (normEP != "" && curEP == normEP) {
+				rec.ID = sources[i].ID
 				sources[i] = rec
 				found = true
 				break
@@ -1291,10 +1294,7 @@ func (s *Service) persistSources(ctx context.Context, ws workspace.Paths, st por
 }
 
 func (s *Service) resolveSearchProvider(cfg config.Config) discoverweb.SearchProvider {
-	if strings.TrimSpace(cfg.Search.SearXNGURL) == "" &&
-		strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv)) == "" &&
-		strings.TrimSpace(s.getenv(cfg.Search.TavilyAPIKeyEnv)) == "" &&
-		strings.TrimSpace(s.getenv(cfg.Search.BraveAPIKeyEnv)) == "" {
+	if cfg.AI.Mode == domain.AIModeOfflineLocalOnly && strings.TrimSpace(cfg.Search.SearXNGURL) == "" {
 		return nil
 	}
 	return s.buildSearchRouter(cfg)
