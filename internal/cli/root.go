@@ -70,6 +70,7 @@ func NewRootCmd(svc *app.Service, out, errOut io.Writer) *cobra.Command {
 	root.PersistentFlags().StringVar(&r.Flags.WorkspacesRoot, "workspaces-root", config.DefaultWorkspacesRoot, "root directory for per-user workspaces")
 
 	root.AddCommand(newInitCmd(r))
+	root.AddCommand(newWorkspacesCmd(r))
 	root.AddCommand(newStatusCmd(r))
 	root.AddCommand(newCollectCmd(r))
 	root.AddCommand(newKBCmd(r))
@@ -103,61 +104,143 @@ func NewRootCmd(svc *app.Service, out, errOut io.Writer) *cobra.Command {
 	return root
 }
 
-func newInitCmd(r *Runner) *cobra.Command {
-	return &cobra.Command{
-		Use:   "init",
-		Short: "Initialize a user workspace, starter config.toml, and database migrations",
-		RunE: func(cmd *cobra.Command, _ []string) error {
-			ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
-			defer cancel()
+func runInitWorkspace(cmd *cobra.Command, r *Runner, targetSlug string) error {
+	ctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
+	defer cancel()
 
-			svc := r.serviceForFlags()
-			res, err := svc.InitWorkspace(ctx, r.Flags.UserSlug)
-			if r.Flags.JSON {
-				if encErr := writeJSON(r.Out, res); encErr != nil {
-					return encErr
-				}
-				if err != nil {
-					return fmt.Errorf("init command: %w", err)
-				}
-				return nil
+	slug, err := workspace.ValidateUserSlug(targetSlug)
+	if err != nil {
+		return fmt.Errorf("init command: %w", err)
+	}
+
+	svc := r.serviceForFlags()
+	res, err := svc.InitWorkspace(ctx, slug)
+	if r.Flags.JSON {
+		if encErr := writeJSON(r.Out, res); encErr != nil {
+			return encErr
+		}
+		if err != nil {
+			return fmt.Errorf("init command: %w", err)
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("init command: %w", err)
+	}
+	if _, err := fmt.Fprintln(r.Out, styleTitle.Render("JobMate Workspace Initialized")); err != nil {
+		return fmt.Errorf("write init header: %w", err)
+	}
+	if err := renderStatusLine(r.Out, "User", res.UserSlug, styleOK); err != nil {
+		return err
+	}
+	if err := renderStatusLine(r.Out, "Workspace", res.WorkspaceDir, styleDim); err != nil {
+		return err
+	}
+	cfgStatus := "existing"
+	if res.ConfigCreated {
+		cfgStatus = "created starter config.toml"
+	}
+	if err := renderStatusLine(r.Out, "Config", fmt.Sprintf("%s (%s)", res.ConfigFile, cfgStatus), styleDim); err != nil {
+		return err
+	}
+	switch app.DBHealthState(res.DBState) {
+	case app.DBHealthOK:
+		if err := renderStatusLine(r.Out, "Database", fmt.Sprintf("migrated (schema v%d)", res.SchemaVersion), styleOK); err != nil {
+			return err
+		}
+	case app.DBHealthUnconfigured:
+		if err := renderStatusLine(r.Out, "Database", "unconfigured (set JOBMATE_DATABASE_URL to run migrations)", styleWarn); err != nil {
+			return err
+		}
+	case app.DBHealthUnreachable, app.DBHealthNeedsMigration:
+		if err := renderStatusLine(r.Out, "Database", fmt.Sprintf("%s: %s", res.DBState, res.DBMessage), styleErr); err != nil {
+			return err
+		}
+	}
+	if res.UserSlug != workspace.DefaultUserSlug {
+		if err := renderStatusLine(r.Out, "Tip", fmt.Sprintf("pass --user %s to CLI commands or select %q in the Web UI", res.UserSlug, res.UserSlug), styleDim); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func newInitCmd(r *Runner) *cobra.Command {
+	var nameFlag string
+	cmd := &cobra.Command{
+		Use:   "init [workspace-name]",
+		Short: "Initialize an independent user workspace, starter config.toml, and database migrations",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			target := r.Flags.UserSlug
+			if len(args) == 1 && nameFlag != "" && args[0] != nameFlag {
+				return fmt.Errorf("init command: positional workspace name %q conflicts with --name %q", args[0], nameFlag)
 			}
-			if err != nil {
-				return fmt.Errorf("init command: %w", err)
+			if nameFlag != "" {
+				target = nameFlag
+			} else if len(args) == 1 {
+				target = args[0]
 			}
-			if _, err := fmt.Fprintln(r.Out, styleTitle.Render("JobMate Workspace Initialized")); err != nil {
-				return fmt.Errorf("write init header: %w", err)
-			}
-			if err := renderStatusLine(r.Out, "User", res.UserSlug, styleOK); err != nil {
-				return err
-			}
-			if err := renderStatusLine(r.Out, "Workspace", res.WorkspaceDir, styleDim); err != nil {
-				return err
-			}
-			cfgStatus := "existing"
-			if res.ConfigCreated {
-				cfgStatus = "created starter config.toml"
-			}
-			if err := renderStatusLine(r.Out, "Config", fmt.Sprintf("%s (%s)", res.ConfigFile, cfgStatus), styleDim); err != nil {
-				return err
-			}
-			switch app.DBHealthState(res.DBState) {
-			case app.DBHealthOK:
-				if err := renderStatusLine(r.Out, "Database", fmt.Sprintf("migrated (schema v%d)", res.SchemaVersion), styleOK); err != nil {
-					return err
-				}
-			case app.DBHealthUnconfigured:
-				if err := renderStatusLine(r.Out, "Database", "unconfigured (set JOBMATE_DATABASE_URL to run migrations)", styleWarn); err != nil {
-					return err
-				}
-			case app.DBHealthUnreachable, app.DBHealthNeedsMigration:
-				if err := renderStatusLine(r.Out, "Database", fmt.Sprintf("%s: %s", res.DBState, res.DBMessage), styleErr); err != nil {
-					return err
-				}
-			}
-			return nil
+			return runInitWorkspace(cmd, r, target)
 		},
 	}
+	cmd.Flags().StringVar(&nameFlag, "name", "", "workspace name/slug to initialize (defaults to --user)")
+	return cmd
+}
+
+func newWorkspacesCmd(r *Runner) *cobra.Command {
+	listRun := func(_ *cobra.Command, _ []string) error {
+		items, err := r.serviceForFlags().ListWorkspaces()
+		if err != nil {
+			return fmt.Errorf("workspaces list: %w", err)
+		}
+		if r.Flags.JSON {
+			return writeJSON(r.Out, map[string]any{"workspaces": items})
+		}
+		if _, err := fmt.Fprintln(r.Out, styleTitle.Render("JobMate Workspaces")); err != nil {
+			return fmt.Errorf("write workspaces header: %w", err)
+		}
+		if len(items) == 0 {
+			return renderStatusLine(r.Out, "Workspaces", "none initialized yet (run: jobmate init <name>)", styleWarn)
+		}
+		for _, ws := range items {
+			details := "config=missing"
+			if ws.ConfigExists {
+				details = "config=ok"
+			}
+			if ws.KBExists {
+				details += " kb=ok"
+			}
+			if ws.IsDefault {
+				details += " (default)"
+			}
+			if err := renderStatusLine(r.Out, ws.Slug, fmt.Sprintf("%s [%s]", ws.Dir, details), styleOK); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	cmd := &cobra.Command{
+		Use:     "workspaces",
+		Aliases: []string{"workspace", "ws"},
+		Short:   "List and initialize independent user workspaces",
+		RunE:    listRun,
+	}
+	cmd.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List all initialized workspaces",
+		RunE:  listRun,
+	})
+	cmd.AddCommand(&cobra.Command{
+		Use:   "init <name>",
+		Short: "Initialize a new named workspace",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runInitWorkspace(cmd, r, args[0])
+		},
+	})
+	return cmd
 }
 
 func newStatusCmd(r *Runner) *cobra.Command {

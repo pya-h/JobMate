@@ -120,7 +120,7 @@ workspaces/default/
 | `GEMINI_API_KEY` | Google Gemini API (note: free tier trains by default; blocked unless `privacy.allow_training_providers = true`) |
 | `GITHUB_TOKEN`, `GITLAB_TOKEN` | Higher GitHub/GitLab API limits for portfolio mining (and GitHub Models) |
 | `JOBMATE_GITHUB_API_BASE`, `JOBMATE_GITLAB_API_BASE` | Optional self-hosted or test API base URLs for portfolio mining |
-| `NVIDIA_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_SERVER_PASSWORD` | Additional AI providers and optional OpenCode serve auth |
+| `NVIDIA_API_KEY`, `OPENAI_API_KEY`, `OPENCODE_API_KEY`, `OPENCODE_MODE`, `OPENCODE_SERVER_PASSWORD` | Additional AI providers and OpenCode mode (`zen_http`, `serve`, `run_cli`) / serve auth |
 | `SERPER_API_KEY`, `BRAVE_API_KEY`, `TAVILY_API_KEY` | Optional search APIs (SearXNG URL is set in `config.toml`; HN Algolia and Jina work without keys) |
 | `JOBMATE_ALLOW_EXEC_PLUGINS=1` | Explicit opt-in for external `exec_jsonl` source plugins |
 

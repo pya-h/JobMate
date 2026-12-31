@@ -73,8 +73,32 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 		}
 
 		enabled := pc.Enabled || apiKey != ""
-		if name == "opencode" && pc.Mode == "serve" && pc.Enabled {
-			enabled = true
+		envOpenCodeMode := ""
+		pcMode := strings.ToLower(strings.TrimSpace(pc.Mode))
+		if name == "opencode" {
+			envOpenCodeMode = strings.ToLower(strings.TrimSpace(s.getenv("OPENCODE_MODE")))
+			if envOpenCodeMode != "" {
+				switch envOpenCodeMode {
+				case "zen_http", "serve", "run_cli":
+					pcMode = envOpenCodeMode
+					if envOpenCodeMode == "serve" || envOpenCodeMode == "run_cli" {
+						enabled = true
+					}
+				default:
+					pi := ProviderInfo{
+						Name:             name,
+						Local:            local,
+						CostTier:         pc.CostTier,
+						TrainsOnFreeTier: pc.TrainsOnFreeTier,
+						SkippedReason:    fmt.Sprintf("invalid OPENCODE_MODE %q (expected zen_http, serve, or run_cli)", envOpenCodeMode),
+					}
+					info = append(info, pi)
+					continue
+				}
+			}
+			if pcMode == "serve" && pc.Enabled {
+				enabled = true
+			}
 		}
 
 		costTier := pc.CostTier
@@ -107,9 +131,10 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			continue
 		}
 
-		if name == "opencode" && pc.Mode != "zen_http" {
+		useOpenCodeCLI := name == "opencode" && pcMode != "zen_http" && (pc.Enabled || apiKey == "" || envOpenCodeMode == "serve" || envOpenCodeMode == "run_cli")
+		if useOpenCodeCLI {
 			mode := cli_agent.ModeOpenCodeServe
-			if pc.Mode == "run_cli" {
+			if pcMode == "run_cli" {
 				mode = cli_agent.ModeOpenCodeRunCLI
 			}
 			active = append(active, cli_agent.NewAdapter(cli_agent.Config{
@@ -160,6 +185,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 		case "ollama":
 			dialect = provider.DialectOllama
 		case "opencode":
+			dialect = provider.DialectOpenCode
 			if baseURL == "" {
 				baseURL = "https://opencode.ai/zen/v1"
 			}

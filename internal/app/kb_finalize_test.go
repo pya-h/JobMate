@@ -217,7 +217,8 @@ func (st *kbFinalizeStubRouter) Generate(_ context.Context, req provider.Generat
 // that genuinely remain.
 func TestRunKBFinalizeReviewsFilesBeforeParsedData(t *testing.T) {
 	root := t.TempDir()
-	svc := NewService(Options{WorkspacesRoot: root, Getenv: func(string) string { return "" }})
+	svc := NewService(Options{WorkspacesRoot: root, Getenv: func(string) string { return "" }, DisableAIProviders: true, DisableWebSearch: true})
+	defer svc.Close()
 	ws, err := workspace.Resolve(root, "default")
 	if err != nil {
 		t.Fatalf("resolve workspace: %v", err)
@@ -359,7 +360,8 @@ func TestKBClipIsUTF8SafeAndUsesASCIIEllipsis(t *testing.T) {
 
 func TestRunKBFinalizeIncrementalSkipsUnchangedFiles(t *testing.T) {
 	root := t.TempDir()
-	svc := NewService(Options{WorkspacesRoot: root, Getenv: func(string) string { return "" }})
+	svc := NewService(Options{WorkspacesRoot: root, Getenv: func(string) string { return "" }, DisableAIProviders: true, DisableWebSearch: true})
+	defer svc.Close()
 	ws, err := workspace.Resolve(root, "inc")
 	if err != nil {
 		t.Fatal(err)

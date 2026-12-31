@@ -113,6 +113,9 @@ func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.Prou
 				return items[i], false, nil
 			}
 			item.ID = items[i].ID
+			if item.Status == domain.ItemAutoMined {
+				item = mergeAutoMinedProject(items[i], item)
+			}
 			if reflect.DeepEqual(items[i], item) {
 				return items[i], false, nil
 			}
@@ -128,6 +131,71 @@ func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.Prou
 		return domain.ProudProject{}, false, err
 	}
 	return item, true, nil
+}
+
+func mergeStringsFold(base, incoming []string) []string {
+	out := make([]string, 0, len(base)+len(incoming))
+	seen := make(map[string]struct{}, len(base)+len(incoming))
+	for _, list := range [][]string{base, incoming} {
+		for _, v := range list {
+			clean := singleLine(v)
+			if clean == "" {
+				continue
+			}
+			key := strings.ToLower(clean)
+			if _, ok := seen[key]; ok {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, clean)
+		}
+	}
+	return out
+}
+
+func mergeAutoMinedProject(prev, next domain.ProudProject) domain.ProudProject {
+	if next.RepoURL == "" {
+		next.RepoURL = prev.RepoURL
+	}
+	if next.LiveURL == "" {
+		next.LiveURL = prev.LiveURL
+	}
+	if next.Summary == "" {
+		next.Summary = prev.Summary
+	} else if len(prev.Summary) > len(next.Summary) && !strings.Contains(strings.ToLower(prev.Summary), "no description") {
+		next.Summary = prev.Summary
+	}
+	next.Stack = mergeStringsFold(prev.Stack, next.Stack)
+	next.ArchitectureHighlights = mergeStringsFold(prev.ArchitectureHighlights, next.ArchitectureHighlights)
+	next.ImpactMetrics = mergeStringsFold(prev.ImpactMetrics, next.ImpactMetrics)
+	return next
+}
+
+func mergeAutoMinedProblem(prev, next domain.SolvedProblem) domain.SolvedProblem {
+	if next.ProjectRef == "" {
+		next.ProjectRef = prev.ProjectRef
+	}
+	if next.CommitSHA == "" {
+		next.CommitSHA = prev.CommitSHA
+	}
+	if next.CommitURL == "" {
+		next.CommitURL = prev.CommitURL
+	}
+	if next.Symptom == "" {
+		next.Symptom = prev.Symptom
+	}
+	if next.RootCause == "" {
+		next.RootCause = prev.RootCause
+	}
+	if next.SolutionAndTradeoffs == "" {
+		next.SolutionAndTradeoffs = prev.SolutionAndTradeoffs
+	}
+	if next.Impact == "" {
+		next.Impact = prev.Impact
+	}
+	next.Tags = mergeStringsFold(prev.Tags, next.Tags)
+	next.Provenance.SourceRefs = mergeStringsFold(prev.Provenance.SourceRefs, next.Provenance.SourceRefs)
+	return next
 }
 
 func RemoveProudProjectFile(kbDir, idOrTitle string) (domain.ProudProject, bool, error) {
@@ -250,6 +318,11 @@ func UpsertSolvedProblemFile(kbDir string, item domain.SolvedProblem) (domain.So
 		items = append(items, item)
 	} else {
 		item.ID = items[matched[0]].ID
+		if item.Status == domain.ItemAutoMined {
+			for _, idx := range matched {
+				item = mergeAutoMinedProblem(items[idx], item)
+			}
+		}
 		if len(matched) == 1 && reflect.DeepEqual(items[matched[0]], item) {
 			return items[matched[0]], false, nil
 		}

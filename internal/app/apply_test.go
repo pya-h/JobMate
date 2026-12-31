@@ -52,7 +52,8 @@ func TestRunBatchFourLocalFormsAndApproveAndPrep(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
-	svc := NewService(Options{WorkspacesRoot: root, Getenv: func(string) string { return "" }, DisableAIProviders: true})
+	svc := NewService(Options{WorkspacesRoot: root, Getenv: func(string) string { return "" }, DisableAIProviders: true, DisableWebSearch: true})
+	defer svc.Close()
 	now := time.Date(2026, 12, 27, 14, 0, 0, 0, time.UTC)
 
 	rep, err := svc.RunBatch(context.Background(), "batcher", RunBatchOptions{

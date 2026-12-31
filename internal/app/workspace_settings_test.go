@@ -27,6 +27,7 @@ func newSettingsTestService(root string) *app.Service {
 		WorkspacesRoot:     root,
 		Getenv:             func(string) string { return "" },
 		DisableAIProviders: true,
+		DisableWebSearch:   true,
 	})
 }
 

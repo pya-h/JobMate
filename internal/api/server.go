@@ -9,11 +9,21 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/app"
 	"github.com/pya-h/JobMate/internal/workspace"
 )
+
+type activeOperation struct {
+	ID        string    `json:"id"`
+	Operation string    `json:"operation"`
+	Stage     string    `json:"stage"`
+	UserSlug  string    `json:"user_slug"`
+	StartedAt time.Time `json:"started_at"`
+	cancel    context.CancelFunc
+}
 
 // Server exposes JobMate's headless app.Service over single-owner HTTP JSON,
 // streaming upload/backup routes, SSE telemetry, and an embedded static UI.
@@ -28,6 +38,10 @@ type Server struct {
 	activeRun bool
 	runCancel context.CancelFunc
 	runWG     sync.WaitGroup
+
+	opsMu sync.Mutex
+	ops   map[string]*activeOperation
+	opSeq atomic.Uint64
 
 	uiETagMu sync.RWMutex
 	uiETags  map[string]string
@@ -56,9 +70,87 @@ func NewServer(svc *app.Service, cfg ServerConfig, uiFS fs.FS) (*Server, error) 
 		cfg:  cfg,
 		hub:  hub,
 		uiFS: uiFS,
+		ops:  make(map[string]*activeOperation),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
+}
+
+func (s *Server) registerOp(op, stage, user string, cancel context.CancelFunc) string {
+	id := fmt.Sprintf("op-%d", s.opSeq.Add(1))
+	s.opsMu.Lock()
+	if s.ops == nil {
+		s.ops = make(map[string]*activeOperation)
+	}
+	s.ops[id] = &activeOperation{
+		ID:        id,
+		Operation: op,
+		Stage:     stage,
+		UserSlug:  user,
+		StartedAt: time.Now().UTC(),
+		cancel:    cancel,
+	}
+	s.opsMu.Unlock()
+	return id
+}
+
+func (s *Server) unregisterOp(id string) {
+	if id == "" {
+		return
+	}
+	s.opsMu.Lock()
+	delete(s.ops, id)
+	s.opsMu.Unlock()
+}
+
+func (s *Server) listOps(user string) []activeOperation {
+	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
+	out := make([]activeOperation, 0, len(s.ops))
+	for _, op := range s.ops {
+		if user != "" && op.UserSlug != user {
+			continue
+		}
+		out = append(out, activeOperation{
+			ID:        op.ID,
+			Operation: op.Operation,
+			Stage:     op.Stage,
+			UserSlug:  op.UserSlug,
+			StartedAt: op.StartedAt,
+		})
+	}
+	return out
+}
+
+func (s *Server) cancelOps(user, opID, opName string, all bool) []activeOperation {
+	s.opsMu.Lock()
+	var matched []*activeOperation
+	var summary []activeOperation
+	for _, op := range s.ops {
+		if user != "" && op.UserSlug != user {
+			continue
+		}
+		hit := all ||
+			(opID != "" && op.ID == opID) ||
+			(opName != "" && (strings.EqualFold(op.Operation, opName) || strings.EqualFold(op.Stage, opName)))
+		if hit {
+			matched = append(matched, op)
+			summary = append(summary, activeOperation{
+				ID:        op.ID,
+				Operation: op.Operation,
+				Stage:     op.Stage,
+				UserSlug:  op.UserSlug,
+				StartedAt: op.StartedAt,
+			})
+		}
+	}
+	s.opsMu.Unlock()
+	for _, op := range matched {
+		if op.cancel != nil {
+			op.cancel()
+		}
+	}
+	return summary
 }
 
 func (s *Server) Handler() http.Handler {
@@ -76,6 +168,7 @@ func (s *Server) Close() {
 	if cancel != nil {
 		cancel()
 	}
+	s.cancelOps("", "", "", true)
 	s.runWG.Wait()
 	s.hub.Close()
 }
@@ -113,7 +206,11 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("GET /api/v1/logs/runs/{run_id}", s.handleGetLogRun)
 
 	// Workspace, KB & memory.
+	apiMux.HandleFunc("GET /api/v1/workspaces", s.handleListWorkspaces)
 	apiMux.HandleFunc("POST /api/v1/init", s.handleInit)
+	apiMux.HandleFunc("GET /api/v1/operations", s.handleListOperations)
+	apiMux.HandleFunc("POST /api/v1/operations/cancel", s.handleCancelOperation)
+	apiMux.HandleFunc("POST /api/v1/agent/stop", s.handleAgentStop)
 	apiMux.HandleFunc("POST /api/v1/kb/init", s.handleKBInit)
 	apiMux.HandleFunc("POST /api/v1/kb/collect", s.handleKBCollect)
 	apiMux.HandleFunc("GET /api/v1/kb/lint", s.handleKBLint)

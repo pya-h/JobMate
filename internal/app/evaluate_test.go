@@ -16,7 +16,8 @@ import (
 
 func TestEvaluateWhyAndDigestOver220Jobs(t *testing.T) {
 	tmp := t.TempDir()
-	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }, DisableAIProviders: true})
+	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }, DisableAIProviders: true, DisableWebSearch: true})
+	defer svc.Close()
 	if _, err := svc.InitWorkspace(context.Background(), "eval-user"); err != nil {
 		t.Fatalf("InitWorkspace: %v", err)
 	}
@@ -174,4 +175,38 @@ func mkDirWrite(path, body string) error {
 		return err
 	}
 	return atomicWriteFile(path, []byte(body), 0o600)
+}
+
+func TestPersistEvaluationsMergesOfflineJSON(t *testing.T) {
+	tmp := t.TempDir()
+	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }, DisableAIProviders: true, DisableWebSearch: true})
+	defer svc.Close()
+	ws := mustResolveWS(t, tmp, "merge-user")
+	if err := ws.EnsureDirs(); err != nil {
+		t.Fatal(err)
+	}
+	first := []domain.EvaluationResult{
+		{JobID: "j1", ScoreTotal: 80, EligibilityStatus: domain.EligibilityEligible},
+		{JobID: "j2", ScoreTotal: 60, EligibilityStatus: domain.EligibilityNeedsDeepResearch},
+	}
+	if err := svc.persistEvaluations(context.Background(), ws, nil, 0, first); err != nil {
+		t.Fatalf("first persistEvaluations: %v", err)
+	}
+	second := []domain.EvaluationResult{
+		{JobID: "j2", ScoreTotal: 90, EligibilityStatus: domain.EligibilityEligible},
+		{JobID: "j3", ScoreTotal: 70, EligibilityStatus: domain.EligibilityEligible},
+	}
+	if err := svc.persistEvaluations(context.Background(), ws, nil, 0, second); err != nil {
+		t.Fatalf("second persistEvaluations: %v", err)
+	}
+	loaded, err := svc.loadStoredEvaluations(context.Background(), ws, nil, 0, 10)
+	if err != nil {
+		t.Fatalf("loadStoredEvaluations: %v", err)
+	}
+	if len(loaded) != 3 {
+		t.Fatalf("expected 3 merged evaluations (j1 retained, j2 updated, j3 added), got %d: %+v", len(loaded), loaded)
+	}
+	if loaded[0].JobID != "j2" || loaded[0].ScoreTotal != 90 {
+		t.Fatalf("expected updated j2 score=90 ranked first, got %+v", loaded[0])
+	}
 }

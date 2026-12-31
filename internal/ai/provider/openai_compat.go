@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/pya-h/JobMate/internal/domain"
@@ -21,10 +22,15 @@ import (
 
 const (
 	// Cap provider response reads so a misbehaving endpoint cannot exhaust RAM.
-	maxResponseBytes       = 4 * 1024 * 1024
-	maxStreamScannerBytes  = 1 * 1024 * 1024
-	defaultTimeout         = 60 * time.Second
-	modelDiscoveryRetryTTL = 30 * time.Second
+	maxResponseBytes        = 4 * 1024 * 1024
+	maxStreamScannerBytes   = 1 * 1024 * 1024
+	connectTimeout          = 10 * time.Second
+	firstByteTimeout        = 35 * time.Second
+	defaultStreamIdlePeriod = 45 * time.Second
+	defaultTimeout          = 120 * time.Second
+	modelDiscoveryTimeout   = 20 * time.Second
+	modelDiscoveryRetryTTL  = 30 * time.Second
+	reasoningReserveTokens  = 1024
 )
 
 type Dialect string
@@ -35,23 +41,25 @@ const (
 	DialectOllama       Dialect = "ollama"
 	DialectGitHubModels Dialect = "github_models"
 	DialectCloudflare   Dialect = "cloudflare"
+	DialectOpenCode     Dialect = "opencode"
 )
 
 type OpenAICompatConfig struct {
-	Name             string
-	BaseURL          string
-	APIKey           string
-	AccountID        string
-	Local            bool
-	AutoFree         bool
-	TrainsOnFreeTier bool
-	CostTier         string
-	Dialect          Dialect
-	DefaultModel     string
-	ExtraModels      []string
-	MaxInFlight      int
-	HTTPClient       *http.Client
-	ModelsURL        string
+	Name              string
+	BaseURL           string
+	APIKey            string
+	AccountID         string
+	Local             bool
+	AutoFree          bool
+	TrainsOnFreeTier  bool
+	CostTier          string
+	Dialect           Dialect
+	DefaultModel      string
+	ExtraModels       []string
+	MaxInFlight       int
+	HTTPClient        *http.Client
+	ModelsURL         string
+	StreamIdleTimeout time.Duration
 }
 
 type OpenAICompat struct {
@@ -76,14 +84,24 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *OpenAICompat {
 			cfg.CostTier = "cloud_free"
 		}
 	}
+	if cfg.StreamIdleTimeout <= 0 {
+		cfg.StreamIdleTimeout = defaultStreamIdlePeriod
+	}
 	var streamClient *http.Client
 	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: defaultTimeout}
+		dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
 		if base, ok := http.DefaultTransport.(*http.Transport); ok {
-			tr := base.Clone()
-			tr.ResponseHeaderTimeout = defaultTimeout
-			streamClient = &http.Client{Transport: tr}
+			apiTr := base.Clone()
+			apiTr.DialContext = dialer.DialContext
+			apiTr.ResponseHeaderTimeout = firstByteTimeout
+			cfg.HTTPClient = &http.Client{Timeout: defaultTimeout, Transport: apiTr}
+
+			streamTr := base.Clone()
+			streamTr.DialContext = dialer.DialContext
+			streamTr.ResponseHeaderTimeout = firstByteTimeout
+			streamClient = &http.Client{Transport: streamTr}
 		} else {
+			cfg.HTTPClient = &http.Client{Timeout: defaultTimeout}
 			streamClient = &http.Client{}
 		}
 	} else {
@@ -94,6 +112,19 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *OpenAICompat {
 		sem = make(chan struct{}, cfg.MaxInFlight)
 	}
 	return &OpenAICompat{cfg: cfg, streamClient: streamClient, sem: sem}
+}
+
+// CloseIdleConnections releases idle keep-alive connections held by this provider.
+func (p *OpenAICompat) CloseIdleConnections() {
+	if p == nil {
+		return
+	}
+	if p.cfg.HTTPClient != nil {
+		p.cfg.HTTPClient.CloseIdleConnections()
+	}
+	if p.streamClient != nil && p.streamClient != p.cfg.HTTPClient {
+		p.streamClient.CloseIdleConnections()
+	}
 }
 
 func (p *OpenAICompat) Name() string           { return p.cfg.Name }
@@ -138,7 +169,7 @@ func (p *OpenAICompat) modelsEndpoint() string {
 			return strings.Replace(p.cfg.BaseURL, "/ai/v1", "/ai/models/search?task=Text+Generation", 1)
 		}
 		return p.cfg.BaseURL + "/models"
-	case DialectOpenAICompat, DialectOpenRouter:
+	case DialectOpenAICompat, DialectOpenRouter, DialectOpenCode:
 		return p.cfg.BaseURL + "/models"
 	}
 	return p.cfg.BaseURL + "/models"
@@ -151,7 +182,9 @@ var defaultCloudflareFreeModels = []string{
 }
 
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, p.modelsEndpoint(), nil)
+	listCtx, cancel := context.WithTimeout(ctx, modelDiscoveryTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(listCtx, http.MethodGet, p.modelsEndpoint(), nil)
 	if err != nil {
 		return nil, fmt.Errorf("%s build models request: %w", p.cfg.Name, err)
 	}
@@ -197,7 +230,7 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		if extra != "" && !seen[extra] {
 			seen[extra] = true
 			extraFree := p.cfg.Local || p.cfg.CostTier == "local_free" ||
-				(p.cfg.CostTier != "paid" && (p.cfg.Dialect != DialectOpenRouter || strings.HasSuffix(extra, ":free") || extra == "openrouter/free"))
+				(p.cfg.CostTier != "paid" && isModelFreeByDialect(p.cfg.Dialect, extra, false))
 			models = append(models, ModelInfo{ID: extra, Provider: p.cfg.Name, IsFree: extraFree})
 		}
 	}
@@ -335,12 +368,16 @@ func parseModelsBody(provName string, dialect Dialect, costTier string, body []b
 				}
 			}
 		}
-	case DialectOpenAICompat, DialectOpenRouter:
+	case DialectOpenAICompat, DialectOpenRouter, DialectOpenCode:
 		var doc struct {
 			Data []struct {
 				ID            string `json:"id"`
 				ContextLength int    `json:"context_length"`
-				Pricing       *struct {
+				Architecture  *struct {
+					Modality         string   `json:"modality"`
+					OutputModalities []string `json:"output_modalities"`
+				} `json:"architecture"`
+				Pricing *struct {
 					Prompt     string `json:"prompt"`
 					Completion string `json:"completion"`
 				} `json:"pricing"`
@@ -351,12 +388,11 @@ func parseModelsBody(provName string, dialect Dialect, costTier string, body []b
 				if m.ID == "" || !IsChatModel(m.ID) {
 					continue
 				}
-				isFree := costTier != "paid" && dialect != DialectOpenRouter
-				if dialect == DialectOpenRouter {
-					isFree = m.ID == "openrouter/free" ||
-						strings.HasSuffix(m.ID, ":free") ||
-						(m.Pricing != nil && isZeroPrice(m.Pricing.Prompt) && isZeroPrice(m.Pricing.Completion))
+				if dialect == DialectOpenRouter && m.Architecture != nil && !hasTextOutput(m.Architecture.OutputModalities, m.Architecture.Modality) {
+					continue
 				}
+				zeroPrice := m.Pricing != nil && isZeroPrice(m.Pricing.Prompt) && isZeroPrice(m.Pricing.Completion)
+				isFree := costTier != "paid" && isModelFreeByDialect(dialect, m.ID, zeroPrice)
 				out = append(out, ModelInfo{
 					ID:            m.ID,
 					Provider:      provName,
@@ -367,6 +403,64 @@ func parseModelsBody(provName string, dialect Dialect, costTier string, body []b
 		}
 	}
 	return out
+}
+
+func hasTextOutput(outputModalities []string, modality string) bool {
+	if len(outputModalities) > 0 {
+		for _, item := range outputModalities {
+			if strings.EqualFold(strings.TrimSpace(item), "text") {
+				return true
+			}
+		}
+		return false
+	}
+	if modality != "" {
+		parts := strings.Split(modality, "->")
+		return strings.Contains(strings.ToLower(parts[len(parts)-1]), "text")
+	}
+	return true
+}
+
+var knownOpenCodeFreeModels = map[string]bool{
+	"big-pickle":                 true,
+	"glm-4.7-free":               true,
+	"minimax-m2.5-free":          true,
+	"trinity-large-preview-free": true,
+	"nemotron-3-super-free":      true,
+}
+
+func isModelFreeByDialect(dialect Dialect, modelID string, zeroPrice bool) bool {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	switch dialect {
+	case DialectOpenRouter:
+		return low == "openrouter/free" || strings.HasSuffix(low, ":free") || zeroPrice
+	case DialectOpenCode:
+		return zeroPrice ||
+			strings.HasSuffix(low, "-free") ||
+			strings.HasSuffix(low, ":free") ||
+			knownOpenCodeFreeModels[low]
+	case DialectOpenAICompat, DialectOllama, DialectGitHubModels, DialectCloudflare:
+		return true
+	}
+	return true
+}
+
+func isReasoningModel(modelID string) bool {
+	low := strings.ToLower(modelID)
+	for _, kw := range []string{"gpt-oss", "deepseek-r1", "qwq", "reasoning", "thinking", "o1-", "o3-", "/o1", "/o3"} {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return low == "o1" || low == "o3"
+}
+
+func isGroqLowEffortModel(provName, modelID string) bool {
+	if !strings.EqualFold(provName, "groq") {
+		return false
+	}
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	return low == "openai/gpt-oss-20b" || low == "openai/gpt-oss-120b"
 }
 
 func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (GenerateResponse, error) {
@@ -386,9 +480,14 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 	}
 	messages = append(messages, map[string]string{"role": "user", "content": req.Prompt})
 
-	wantStream := req.OnStream != nil
-	includeSchema := len(req.JSONSchema) > 0 && json.Valid(req.JSONSchema)
-	includeStreamOpts := wantStream && p.cfg.Dialect != DialectCloudflare
+	// Always stream chat completions over SSE so long replies only hit the
+	// idle-chunk watchdog instead of a fixed wall-clock request timeout.
+	// Providers that ignore stream=true and return application/json still decode normally.
+	wantStream := true
+	hasCallback := req.OnStream != nil
+	includeSchema := len(req.JSONSchema) > 0 && json.Valid(req.JSONSchema) &&
+		p.cfg.Dialect != DialectOpenCode && p.cfg.Dialect != DialectCloudflare
+	includeStreamOpts := wantStream && p.cfg.Dialect != DialectCloudflare && p.cfg.Dialect != DialectOpenCode
 
 	buildPayload := func(withSchema, withStreamOpts bool) ([]byte, bool, error) {
 		payload := map[string]any{
@@ -396,10 +495,17 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 			"messages": messages,
 		}
 		if req.MaxTokens > 0 {
-			payload["max_tokens"] = req.MaxTokens
+			maxTok := req.MaxTokens
+			if maxTok < 4096 && isReasoningModel(model) {
+				maxTok += reasoningReserveTokens
+			}
+			payload["max_tokens"] = maxTok
 		}
 		if req.Temperature > 0 {
 			payload["temperature"] = req.Temperature
+		}
+		if isGroqLowEffortModel(p.cfg.Name, model) {
+			payload["reasoning_effort"] = "low"
 		}
 		if wantStream {
 			payload["stream"] = true
@@ -505,7 +611,7 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if wantStream && strings.Contains(ct, "text/event-stream") {
 		respOwned = false
-		return p.readSSEResponse(resp, model, start, req.OnStream)
+		return p.readSSEResponse(ctx, resp, model, start, req.OnStream)
 	}
 
 	respOwned = false
@@ -517,7 +623,7 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 	if err != nil {
 		return GenerateResponse{}, err
 	}
-	if wantStream {
+	if hasCallback {
 		if out.Thinking != "" {
 			req.OnStream(StreamChunk{Kind: "thinking", Text: out.Thinking})
 		}
@@ -528,14 +634,88 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 	return out, nil
 }
 
+func extractContentText(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil {
+		return s
+	}
+	var parts []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(trimmed, &parts) == nil {
+		var sb strings.Builder
+		for _, pt := range parts {
+			sb.WriteString(pt.Text)
+		}
+		return sb.String()
+	}
+	var strParts []string
+	if json.Unmarshal(trimmed, &strParts) == nil {
+		return strings.Join(strParts, "")
+	}
+	return ""
+}
+
+func extractSSEError(raw json.RawMessage) (msg string, code string, ok bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", "", false
+	}
+	var s string
+	if json.Unmarshal(trimmed, &s) == nil && strings.TrimSpace(s) != "" {
+		return strings.TrimSpace(s), "", true
+	}
+	var obj struct {
+		Message string `json:"message"`
+		Type    string `json:"type"`
+		Code    any    `json:"code"`
+	}
+	if json.Unmarshal(trimmed, &obj) == nil {
+		m := strings.TrimSpace(obj.Message)
+		t := strings.TrimSpace(obj.Type)
+		c := ""
+		if obj.Code != nil {
+			c = fmt.Sprintf("%v", obj.Code)
+		}
+		if m == "" {
+			m = string(trimmed)
+		}
+		if c == "" {
+			c = t
+		}
+		return m, c, true
+	}
+	return string(trimmed), "", true
+}
+
+func (p *OpenAICompat) classifyStreamError(msg, code string) error {
+	combined := strings.ToLower(msg + " " + code)
+	switch {
+	case strings.Contains(combined, "freetiererror") || strings.Contains(combined, "only be used from within opencode"):
+		return domain.NewError(domain.ErrKindAuthRequired, p.cfg.Name+".Generate", msg, domain.ErrAuthRequired)
+	case strings.Contains(combined, "402") || strings.Contains(combined, "insufficient credit") || strings.Contains(combined, "payment required"):
+		return domain.NewError(domain.ErrKindRateLimited, p.cfg.Name+".Generate", "http 402 payment/credits required: "+msg, domain.ErrRateLimited)
+	case strings.Contains(combined, "429") || strings.Contains(combined, "rate_limit") || strings.Contains(combined, "rate limit") || strings.Contains(combined, "freeusagelimiterror") || strings.Contains(combined, "quota"):
+		return domain.NewError(domain.ErrKindRateLimited, p.cfg.Name+".Generate", msg, domain.ErrRateLimited)
+	case strings.Contains(combined, "401") || strings.Contains(combined, "403") || strings.Contains(combined, "unauthorized") || strings.Contains(combined, "invalid api key"):
+		return domain.NewError(domain.ErrKindAuthRequired, p.cfg.Name+".Generate", msg, domain.ErrAuthRequired)
+	default:
+		return domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "stream error: "+msg, domain.ErrTransport)
+	}
+}
+
 func (p *OpenAICompat) parseChatCompletionJSON(respBody []byte, fallbackModel string, start time.Time, rl RateLimitSnapshot) (GenerateResponse, error) {
 	var parsed struct {
 		Model   string `json:"model"`
 		Choices []struct {
 			Message struct {
-				Content          string `json:"content"`
-				ReasoningContent string `json:"reasoning_content"`
-				Reasoning        string `json:"reasoning"`
+				Content          json.RawMessage `json:"content"`
+				ReasoningContent string          `json:"reasoning_content"`
+				Reasoning        string          `json:"reasoning"`
 			} `json:"message"`
 		} `json:"choices"`
 		Usage struct {
@@ -558,7 +738,7 @@ func (p *OpenAICompat) parseChatCompletionJSON(respBody []byte, fallbackModel st
 	if extraThink == "" {
 		extraThink = strings.TrimSpace(msg.Reasoning)
 	}
-	inlineThink, cleanText := extractThinkTags(msg.Content)
+	inlineThink, cleanText := extractThinkTags(extractContentText(msg.Content))
 	thinking := joinThinking(extraThink, inlineThink)
 	return GenerateResponse{
 		Text:       cleanText,
@@ -572,8 +752,49 @@ func (p *OpenAICompat) parseChatCompletionJSON(respBody []byte, fallbackModel st
 	}, nil
 }
 
-func (p *OpenAICompat) readSSEResponse(resp *http.Response, fallbackModel string, start time.Time, onStream func(StreamChunk)) (GenerateResponse, error) {
+func (p *OpenAICompat) readSSEResponse(ctx context.Context, resp *http.Response, fallbackModel string, start time.Time, onStream func(StreamChunk)) (GenerateResponse, error) {
+	idleTimeout := p.cfg.StreamIdleTimeout
+	if idleTimeout <= 0 {
+		idleTimeout = defaultStreamIdlePeriod
+	}
+	ping := make(chan struct{}, 1)
+	done := make(chan struct{})
+	var timedOut atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		timer := time.NewTimer(idleTimeout)
+		defer timer.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-ctx.Done():
+				if cErr := resp.Body.Close(); cErr != nil {
+					return
+				}
+				return
+			case <-ping:
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(idleTimeout)
+			case <-timer.C:
+				timedOut.Store(true)
+				if cErr := resp.Body.Close(); cErr != nil {
+					return
+				}
+				return
+			}
+		}
+	}()
 	defer func() {
+		close(done)
+		wg.Wait()
 		if err := resp.Body.Close(); err != nil {
 			return
 		}
@@ -606,6 +827,10 @@ func (p *OpenAICompat) readSSEResponse(resp *http.Response, fallbackModel string
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), maxStreamScannerBytes)
 	for sc.Scan() {
+		select {
+		case ping <- struct{}{}:
+		default:
+		}
 		line := sc.Text()
 		bytesRead += int64(len(line)) + 1
 		if bytesRead > maxResponseBytes {
@@ -623,12 +848,13 @@ func (p *OpenAICompat) readSSEResponse(resp *http.Response, fallbackModel string
 			break
 		}
 		var chunk struct {
-			Model   string `json:"model"`
+			Model   string          `json:"model"`
+			Error   json.RawMessage `json:"error"`
 			Choices []struct {
 				Delta struct {
-					Content          string `json:"content"`
-					ReasoningContent string `json:"reasoning_content"`
-					Reasoning        string `json:"reasoning"`
+					Content          json.RawMessage `json:"content"`
+					ReasoningContent string          `json:"reasoning_content"`
+					Reasoning        string          `json:"reasoning"`
 				} `json:"delta"`
 			} `json:"choices"`
 			Usage *struct {
@@ -638,6 +864,9 @@ func (p *OpenAICompat) readSSEResponse(resp *http.Response, fallbackModel string
 		}
 		if json.Unmarshal([]byte(payload), &chunk) != nil {
 			continue
+		}
+		if msg, code, isErr := extractSSEError(chunk.Error); isErr {
+			return GenerateResponse{}, p.classifyStreamError(msg, code)
 		}
 		if chunk.Model != "" {
 			usedModel = chunk.Model
@@ -661,15 +890,24 @@ func (p *OpenAICompat) readSSEResponse(resp *http.Response, fallbackModel string
 					onStream(StreamChunk{Kind: "thinking", Text: reason})
 				}
 			}
-			if ch.Delta.Content != "" {
-				splitter.Write(ch.Delta.Content)
+			if content := extractContentText(ch.Delta.Content); content != "" {
+				splitter.Write(content)
 			}
 		}
+	}
+	if timedOut.Load() {
+		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", fmt.Sprintf("stream stalled (idle timeout %s)", idleTimeout), domain.ErrTransport)
+	}
+	if ctx.Err() != nil {
+		return GenerateResponse{}, fmt.Errorf("%s.Generate canceled: %w", p.cfg.Name, ctx.Err())
 	}
 	if err := sc.Err(); err != nil {
 		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "stream read failed", err)
 	}
 	splitter.Flush()
+	if strings.TrimSpace(textBuf.String()) == "" {
+		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "provider returned empty response", domain.ErrTransport)
+	}
 
 	return GenerateResponse{
 		Text:       textBuf.String(),
@@ -849,6 +1087,10 @@ func (p *OpenAICompat) FetchOpenRouterKeyStatus(ctx context.Context) (remainingC
 }
 
 func (p *OpenAICompat) applyAuth(req *http.Request) {
+	req.Header.Set("User-Agent", "JobMate/0.1")
+	if p.cfg.Dialect == DialectOpenRouter {
+		req.Header.Set("X-Title", "JobMate")
+	}
 	if p.cfg.APIKey != "" {
 		req.Header.Set("Authorization", "Bearer "+p.cfg.APIKey)
 	}
@@ -868,26 +1110,53 @@ func readAndClose(resp *http.Response) ([]byte, error) {
 
 func classifyHTTPError(op string, resp *http.Response, body []byte) error {
 	snippet := strings.TrimSpace(string(body))
-	if len(snippet) > 200 {
-		snippet = snippet[:200]
+	if len(snippet) > 240 {
+		snippet = snippet[:240]
 	}
+	lower := strings.ToLower(snippet)
 	switch resp.StatusCode {
 	case http.StatusPaymentRequired:
 		return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http 402 payment/credits required: %s", snippet), domain.ErrRateLimited)
+	case http.StatusRequestEntityTooLarge:
+		snap := parseRateLimitHeaders(resp.Header)
+		return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http 413 payload/TPM limit exceeded: %s", snippet), domain.ErrRateLimited).WithRetryAfter(snap.RetryAfter)
 	case http.StatusTooManyRequests:
 		snap := parseRateLimitHeaders(resp.Header)
 		return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http 429: %s", snippet), domain.ErrRateLimited).WithRetryAfter(snap.RetryAfter)
 	case http.StatusUnauthorized:
 		return domain.NewError(domain.ErrKindAuthRequired, op, fmt.Sprintf("http 401: %s", snippet), domain.ErrAuthRequired)
 	case http.StatusForbidden:
-		lower := strings.ToLower(snippet)
+		if strings.Contains(lower, "freetiererror") || strings.Contains(lower, "only be used from within opencode") {
+			return domain.NewError(domain.ErrKindAuthRequired, op, fmt.Sprintf("http 403 opencode client restriction: %s", snippet), domain.ErrAuthRequired)
+		}
 		if strings.Contains(lower, "region") || strings.Contains(lower, "country") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "terms") || strings.Contains(lower, "territory") || strings.Contains(lower, "not available in your") {
 			return domain.NewError(domain.ErrKindRegionRefused, op, fmt.Sprintf("http 403 region/tos refusal: %s", snippet), domain.ErrRegionRefused)
 		}
 		return domain.NewError(domain.ErrKindAuthRequired, op, fmt.Sprintf("http 403 forbidden: %s", snippet), domain.ErrAuthRequired)
 	default:
+		if strings.Contains(lower, "freetiererror") || strings.Contains(lower, "only be used from within opencode") {
+			return domain.NewError(domain.ErrKindAuthRequired, op, fmt.Sprintf("http %d opencode client restriction: %s", resp.StatusCode, snippet), domain.ErrAuthRequired)
+		}
+		if strings.Contains(lower, "freeusagelimiterror") || strings.Contains(lower, "rate_limit_error") {
+			snap := parseRateLimitHeaders(resp.Header)
+			return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http %d rate limited: %s", resp.StatusCode, snippet), domain.ErrRateLimited).WithRetryAfter(snap.RetryAfter)
+		}
 		return domain.NewError(domain.ErrKindTransport, op, fmt.Sprintf("http %d: %s", resp.StatusCode, snippet), domain.ErrTransport)
 	}
+}
+
+func parseResetDuration(raw string) time.Duration {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	if d, err := time.ParseDuration(trimmed); err == nil && d > 0 {
+		if d > netguard.DefaultMaxRetryAfter {
+			return netguard.DefaultMaxRetryAfter
+		}
+		return d
+	}
+	return netguard.ParseRetryAfter(trimmed, time.Now().UTC(), netguard.DefaultMaxRetryAfter)
 }
 
 func parseRateLimitHeaders(h http.Header) RateLimitSnapshot {
@@ -903,8 +1172,22 @@ func parseRateLimitHeaders(h http.Header) RateLimitSnapshot {
 		}
 	}
 	if v := h.Get("retry-after"); v != "" {
-		if d := netguard.ParseRetryAfter(v, time.Now().UTC(), netguard.DefaultMaxRetryAfter); d > 0 {
+		if d := parseResetDuration(v); d > 0 {
 			snap.RetryAfter = d
+		}
+	}
+	if snap.RetryAfter == 0 {
+		reqExhausted := snap.RemainingRequests != nil && *snap.RemainingRequests <= 0
+		tokExhausted := snap.RemainingTokens != nil && *snap.RemainingTokens <= 0
+		if reqExhausted {
+			if d := parseResetDuration(h.Get("x-ratelimit-reset-requests")); d > snap.RetryAfter {
+				snap.RetryAfter = d
+			}
+		}
+		if tokExhausted {
+			if d := parseResetDuration(h.Get("x-ratelimit-reset-tokens")); d > snap.RetryAfter {
+				snap.RetryAfter = d
+			}
 		}
 	}
 	return snap

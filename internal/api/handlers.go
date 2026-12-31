@@ -16,6 +16,7 @@ import (
 
 	"github.com/pya-h/JobMate/internal/app"
 	"github.com/pya-h/JobMate/internal/domain"
+	"github.com/pya-h/JobMate/internal/workspace"
 )
 
 func isMaxBytesErr(err error) bool {
@@ -72,19 +73,90 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
 	return v, true
 }
 
-func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	s.runMu.Lock()
 	activeRun := s.activeRun
 	s.runMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":              true,
-		"auth_required":   s.cfg.AuthToken != "",
-		"default_user":    s.cfg.DefaultUserSlug,
-		"allow_full_auto": s.cfg.AllowFullAuto,
-		"is_loopback":     IsLoopbackHost(s.cfg.Host),
-		"log_level":       s.svc.LogLevel(),
-		"active_run":      activeRun,
-		"time":            time.Now().UTC(),
+		"ok":                true,
+		"auth_required":     s.cfg.AuthToken != "",
+		"default_user":      s.cfg.DefaultUserSlug,
+		"allow_full_auto":   s.cfg.AllowFullAuto,
+		"is_loopback":       IsLoopbackHost(s.cfg.Host),
+		"log_level":         s.svc.LogLevel(),
+		"active_run":        activeRun,
+		"active_operations": s.listOps(s.userSlug(r)),
+		"time":              time.Now().UTC(),
+	})
+}
+
+func (s *Server) handleListWorkspaces(w http.ResponseWriter, _ *http.Request) {
+	list, err := s.svc.ListWorkspaces()
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"workspaces":   list,
+		"default_user": s.cfg.DefaultUserSlug,
+	})
+}
+
+func (s *Server) handleListOperations(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, http.StatusOK, map[string]any{
+		"operations": s.listOps(s.userSlug(r)),
+	})
+}
+
+func (s *Server) handleCancelOperation(w http.ResponseWriter, r *http.Request) {
+	body, ok := decodeJSONBody[struct {
+		OpID      string `json:"op_id"`
+		Operation string `json:"operation"`
+		All       bool   `json:"all"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	user := s.userSlug(r)
+	cancelled := s.cancelOps(user, strings.TrimSpace(body.OpID), strings.TrimSpace(body.Operation), body.All)
+	for _, op := range cancelled {
+		s.hub.Emit(app.Event{
+			Kind:      app.EventWarning,
+			Stage:     op.Stage,
+			Message:   fmt.Sprintf("%s cancelled by user", op.Operation),
+			UserSlug:  user,
+			Timestamp: time.Now().UTC(),
+			Data:      map[string]any{"phase": "cancelled", "operation": op.Operation, "op_id": op.ID},
+		})
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"cancelled":       len(cancelled) > 0,
+		"cancelled_count": len(cancelled),
+		"operations":      cancelled,
+	})
+}
+
+func (s *Server) handleAgentStop(w http.ResponseWriter, r *http.Request) {
+	user := s.userSlug(r)
+	cancelled := s.cancelOps(user, "", "", true)
+	s.runMu.Lock()
+	runCancel := s.runCancel
+	s.runMu.Unlock()
+	if runCancel != nil {
+		runCancel()
+	}
+	s.hub.Emit(app.Event{
+		Kind:      app.EventAgentError,
+		Stage:     "agent",
+		Message:   "Stopped by user",
+		UserSlug:  user,
+		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"error_kind": "cancelled", "error": "Stopped by user", "stopped_ops": len(cancelled)},
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"stopped":         true,
+		"cancelled_count": len(cancelled),
+		"operations":      cancelled,
 	})
 }
 
@@ -315,26 +387,44 @@ func (s *Server) handleGetLogRun(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) startAsyncOp(w http.ResponseWriter, r *http.Request, op, stage, user string, timeout time.Duration, fn func(context.Context) error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
+	opID := s.registerOp(op, stage, user, cancel)
 	s.runWG.Add(1)
 	go func() {
 		defer s.runWG.Done()
+		defer s.unregisterOp(opID)
 		defer cancel()
 		if err := fn(ctx); err != nil {
+			phase := "error"
+			msg := fmt.Sprintf("%s failed: %v", op, err)
+			if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+				phase = "cancelled"
+				msg = fmt.Sprintf("%s cancelled by user", op)
+			}
 			s.hub.Emit(app.Event{
 				Kind:      app.EventWarning,
 				Stage:     stage,
-				Message:   fmt.Sprintf("%s failed: %v", op, err),
+				Message:   msg,
 				UserSlug:  user,
 				Timestamp: time.Now().UTC(),
-				Data:      map[string]any{"phase": "error", "operation": op, "error": err.Error()},
+				Data:      map[string]any{"phase": phase, "operation": op, "op_id": opID, "error": err.Error()},
 			})
 		}
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]any{
 		"started":   true,
+		"op_id":     opID,
 		"operation": op,
 		"user_slug": user,
 	})
+}
+
+func (s *Server) withTrackedOp(parent context.Context, op, stage, user string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(parent)
+	opID := s.registerOp(op, stage, user, cancel)
+	return ctx, func() {
+		s.unregisterOp(opID)
+		cancel()
+	}
 }
 
 func (s *Server) handleAIStats(w http.ResponseWriter, r *http.Request) {
@@ -347,7 +437,9 @@ func (s *Server) handleAIStats(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleTestProviders(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.TestProviders(r.Context(), s.userSlug(r))
+	ctx, done := s.withTrackedOp(r.Context(), "providers_test", "providers", s.userSlug(r))
+	defer done()
+	res, err := s.svc.TestProviders(ctx, s.userSlug(r))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -356,7 +448,9 @@ func (s *Server) handleTestProviders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleBenchProviders(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.BenchProviders(r.Context(), s.userSlug(r))
+	ctx, done := s.withTrackedOp(r.Context(), "providers_bench", "providers", s.userSlug(r))
+	defer done()
+	res, err := s.svc.BenchProviders(ctx, s.userSlug(r))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -365,7 +459,22 @@ func (s *Server) handleBenchProviders(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleInit(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.InitWorkspace(r.Context(), s.userSlug(r))
+	body, ok := decodeJSONBody[struct {
+		Name string `json:"name"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	target := s.userSlug(r)
+	if strings.TrimSpace(body.Name) != "" {
+		validated, err := workspace.ValidateUserSlug(body.Name)
+		if err != nil {
+			writeDomainError(w, err)
+			return
+		}
+		target = validated
+	}
+	res, err := s.svc.InitWorkspace(r.Context(), target)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -383,7 +492,26 @@ func (s *Server) handleKBInit(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKBCollect(w http.ResponseWriter, r *http.Request) {
-	sum, err := s.svc.CollectKB(r.Context(), s.userSlug(r))
+	body, ok := decodeJSONBody[struct {
+		Async bool `json:"async"`
+	}](w, r)
+	if !ok {
+		return
+	}
+	user := s.userSlug(r)
+	if body.Async {
+		s.startAsyncOp(w, r, "collect", "collect", user, 12*time.Minute, func(ctx context.Context) error {
+			_, err := s.svc.CollectKB(ctx, user)
+			if err != nil {
+				return fmt.Errorf("collect kb: %w", err)
+			}
+			return nil
+		})
+		return
+	}
+	ctx, done := s.withTrackedOp(r.Context(), "collect", "collect", user)
+	defer done()
+	sum, err := s.svc.CollectKB(ctx, user)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -537,7 +665,9 @@ func (s *Server) handleKBRemoveStaged(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleKBCommitStaged(w http.ResponseWriter, r *http.Request) {
-	moved, sum, err := s.svc.CommitStagedKB(r.Context(), s.userSlug(r))
+	ctx, done := s.withTrackedOp(r.Context(), "collect", "collect", s.userSlug(r))
+	defer done()
+	moved, sum, err := s.svc.CommitStagedKB(ctx, s.userSlug(r))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -604,7 +734,9 @@ func (s *Server) handleKBUploadZip(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	written, sum, err := s.svc.UploadKBZip(r.Context(), s.userSlug(r), tmpPath)
+	ctx, done := s.withTrackedOp(r.Context(), "collect", "collect", s.userSlug(r))
+	defer done()
+	written, sum, err := s.svc.UploadKBZip(ctx, s.userSlug(r), tmpPath)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1202,7 +1334,9 @@ func (s *Server) handleResearchCompany(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_company", "company name is required")
 		return
 	}
-	res, err := s.svc.ResearchCompany(r.Context(), s.userSlug(r), strings.TrimSpace(body.Company), app.ResearchOptions{
+	ctx, done := s.withTrackedOp(r.Context(), "research", "research", s.userSlug(r))
+	defer done()
+	res, err := s.svc.ResearchCompany(ctx, s.userSlug(r), strings.TrimSpace(body.Company), app.ResearchOptions{
 		ForceRefresh:  body.ForceRefresh,
 		AmbiguousElig: body.AmbiguousElig,
 	})
@@ -1227,7 +1361,9 @@ func (s *Server) handleInspectForm(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_url", "form url is required")
 		return
 	}
-	res, err := s.svc.InspectForm(r.Context(), s.userSlug(r), strings.TrimSpace(body.URL), app.FormInspectOptions{
+	ctx, done := s.withTrackedOp(r.Context(), "form_inspect", "form_inspect", s.userSlug(r))
+	defer done()
+	res, err := s.svc.InspectForm(ctx, s.userSlug(r), strings.TrimSpace(body.URL), app.FormInspectOptions{
 		ForceRefresh: body.ForceRefresh,
 		CanaryOnly:   body.CanaryOnly,
 		NoBrowser:    body.NoBrowser,
@@ -1252,7 +1388,9 @@ func (s *Server) handleProcessJob(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_url", "job url is required")
 		return
 	}
-	res, err := s.svc.ProcessJobURL(r.Context(), s.userSlug(r), body.URL, app.JobOptions{
+	ctx, done := s.withTrackedOp(r.Context(), "job", "job", s.userSlug(r))
+	defer done()
+	res, err := s.svc.ProcessJobURL(ctx, s.userSlug(r), body.URL, app.JobOptions{
 		OfflineLinks:      body.OfflineLinks,
 		DeterministicOnly: body.Deterministic,
 	})
@@ -1319,12 +1457,14 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 		baseCtx = context.WithoutCancel(baseCtx)
 	}
 	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Minute)
+	opID := s.registerOp("run", "run", user, cancel)
 	s.activeRun = true
 	s.runCancel = cancel
 	s.runWG.Add(1)
 	s.runMu.Unlock()
 
 	releaseRun := func() {
+		s.unregisterOp(opID)
 		cancel()
 		s.runMu.Lock()
 		s.activeRun = false
@@ -1337,16 +1477,23 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 		go func() {
 			defer releaseRun()
 			if _, err := s.svc.RunBatch(ctx, user, opts); err != nil {
+				phase := "error"
+				msg := fmt.Sprintf("batch run failed: %v", err)
+				if errors.Is(err, context.Canceled) || ctx.Err() == context.Canceled {
+					phase = "cancelled"
+					msg = "batch run cancelled by user"
+				}
 				s.hub.Emit(app.Event{
 					Kind:      app.EventWarning,
 					Stage:     "run",
-					Message:   fmt.Sprintf("batch run failed: %v", err),
+					Message:   msg,
 					UserSlug:  user,
 					Timestamp: time.Now().UTC(),
+					Data:      map[string]any{"phase": phase, "operation": "run", "op_id": opID, "error": err.Error()},
 				})
 			}
 		}()
-		writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "apply_mode": mode, "user_slug": user})
+		writeJSON(w, http.StatusAccepted, map[string]any{"started": true, "op_id": opID, "apply_mode": mode, "user_slug": user})
 		return
 	}
 

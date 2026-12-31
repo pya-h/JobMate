@@ -787,11 +787,38 @@ func (s *Service) persistEvaluations(ctx context.Context, ws workspace.Paths, st
 	if err := os.MkdirAll(ws.StateDir, 0o700); err != nil {
 		return fmt.Errorf("create state dir: %w", err)
 	}
-	data, err := json.MarshalIndent(evals, "", "  ")
+	evalPath := filepath.Join(ws.StateDir, "evaluations.json")
+	merged := make(map[string]domain.EvaluationResult, len(evals))
+	if raw, rErr := os.ReadFile(evalPath); rErr == nil {
+		var existing []domain.EvaluationResult
+		if json.Unmarshal(raw, &existing) == nil {
+			for _, ex := range existing {
+				if ex.JobID != "" {
+					merged[ex.JobID] = ex
+				}
+			}
+		}
+	}
+	for _, ev := range evals {
+		if ev.JobID != "" {
+			merged[ev.JobID] = ev
+		}
+	}
+	out := make([]domain.EvaluationResult, 0, len(merged))
+	for _, ev := range merged {
+		out = append(out, ev)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ScoreTotal != out[j].ScoreTotal {
+			return out[i].ScoreTotal > out[j].ScoreTotal
+		}
+		return out[i].JobID < out[j].JobID
+	})
+	data, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return fmt.Errorf("marshal evaluations.json: %w", err)
 	}
-	if err := atomicWriteFile(filepath.Join(ws.StateDir, "evaluations.json"), data, 0o600); err != nil {
+	if err := atomicWriteFile(evalPath, data, 0o600); err != nil {
 		return fmt.Errorf("write evaluations.json: %w", err)
 	}
 	return nil

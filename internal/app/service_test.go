@@ -73,7 +73,9 @@ func TestStatusDistinguishesEmptyWorkspaceAndDBFailure(t *testing.T) {
 		WorkspacesRoot:     root,
 		Getenv:             func(string) string { return "" },
 		DisableAIProviders: true,
+		DisableWebSearch:   true,
 	})
+	defer svcNoDB.Close()
 	stEmpty, err := svcNoDB.GetStatus(ctx, "default")
 	if err != nil {
 		t.Fatalf("GetStatus empty: %v", err)
@@ -86,10 +88,13 @@ func TestStatusDistinguishesEmptyWorkspaceAndDBFailure(t *testing.T) {
 	}
 
 	svcBadDB := app.NewService(app.Options{
-		WorkspacesRoot: root,
-		Store:          &fakeStore{pingErr: domain.NewError(domain.ErrKindTransport, "ping", "refused", errors.New("connection refused"))},
-		Getenv:         func(string) string { return "" },
+		WorkspacesRoot:     root,
+		Store:              &fakeStore{pingErr: domain.NewError(domain.ErrKindTransport, "ping", "refused", errors.New("connection refused"))},
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
+		DisableWebSearch:   true,
 	})
+	defer svcBadDB.Close()
 	stBad, err := svcBadDB.GetStatus(ctx, "default")
 	if err != nil {
 		t.Fatalf("GetStatus bad DB: %v", err)
@@ -103,10 +108,13 @@ func TestStatusDistinguishesEmptyWorkspaceAndDBFailure(t *testing.T) {
 
 	goodStore := &fakeStore{}
 	svcOK := app.NewService(app.Options{
-		WorkspacesRoot: root,
-		Store:          goodStore,
-		Getenv:         func(string) string { return "" },
+		WorkspacesRoot:     root,
+		Store:              goodStore,
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
+		DisableWebSearch:   true,
 	})
+	defer svcOK.Close()
 	initRes, err := svcOK.InitWorkspace(ctx, "alice")
 	if err != nil {
 		t.Fatalf("InitWorkspace: %v", err)

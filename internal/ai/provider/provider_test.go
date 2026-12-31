@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/domain"
@@ -270,5 +271,121 @@ func TestIsChatModelCloudflareAndHTTP402(t *testing.T) {
 
 	if _, err := cf.Generate(context.Background(), provider.GenerateRequest{Model: models[0].ID, Prompt: "hi"}); !domain.IsKind(err, domain.ErrKindRateLimited) || !strings.Contains(err.Error(), "http 402") {
 		t.Fatalf("expected http 402 RateLimited error, got %v", err)
+	}
+}
+
+func TestOpenCodeFreeModelsFreeTierErrorAndSSEHardening(t *testing.T) {
+	var sawSchema bool
+	var sawReasoningEffort string
+	var sawMaxTokens float64
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/zen/v1/models":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"data":[{"id":"claude-sonnet-4-5"},{"id":"glm-4.7-free"},{"id":"big-pickle"},{"id":"paid-x","pricing":{"prompt":"0.01","completion":"0.02"}},{"id":"zero-y","pricing":{"prompt":"0","completion":"0"}}]}`))
+		case "/zen/v1/chat/completions":
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			_, sawSchema = body["response_format"]
+			if re, ok := body["reasoning_effort"].(string); ok {
+				sawReasoningEffort = re
+			}
+			if mt, ok := body["max_tokens"].(float64); ok {
+				sawMaxTokens = mt
+			}
+			switch body["model"] {
+			case "client-wall":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"type":"error","error":{"type":"FreeTierError","message":"OpenCode's free tier can only be used from within OpenCode"}}`))
+			case "sse-error":
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: {\"error\":{\"type\":\"FreeUsageLimitError\",\"message\":\"Free usage limit reached\"}}\n\n"))
+			case "parts-ok":
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = w.Write([]byte("data: {\"model\":\"parts-ok\",\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"hi \"},{\"type\":\"text\",\"text\":\"there\"}]}}]}\n\n"))
+				_, _ = w.Write([]byte("data: [DONE]\n\n"))
+			case "stall":
+				w.Header().Set("Content-Type", "text/event-stream")
+				if f, ok := w.(http.Flusher); ok {
+					_, _ = w.Write([]byte(": keep-alive\n\n"))
+					f.Flush()
+				}
+				select {
+				case <-time.After(2 * time.Second):
+				case <-r.Context().Done():
+				}
+			case "groq-413":
+				w.Header().Set("x-ratelimit-remaining-tokens", "0")
+				w.Header().Set("x-ratelimit-reset-tokens", "7.5s")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(`{"error":{"message":"Request too large"}}`))
+			default:
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"model":"ok","choices":[{"message":{"content":"ok"}}]}`))
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	oc := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		Name:              "opencode",
+		BaseURL:           srv.URL + "/zen/v1",
+		Dialect:           provider.DialectOpenCode,
+		StreamIdleTimeout: 80 * time.Millisecond,
+	})
+	defer oc.CloseIdleConnections()
+
+	models, err := oc.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("opencode ListModels: %v", err)
+	}
+	freeMap := make(map[string]bool, len(models))
+	for _, m := range models {
+		freeMap[m.ID] = m.IsFree
+	}
+	if freeMap["claude-sonnet-4-5"] || freeMap["paid-x"] {
+		t.Fatalf("expected paid models marked non-free, got %+v", freeMap)
+	}
+	if !freeMap["glm-4.7-free"] || !freeMap["big-pickle"] || !freeMap["zero-y"] {
+		t.Fatalf("expected free models marked free, got %+v", freeMap)
+	}
+
+	if _, err := oc.Generate(context.Background(), provider.GenerateRequest{
+		Model:      "parts-ok",
+		Prompt:     "hi",
+		JSONSchema: []byte(`{"type":"object"}`),
+	}); err != nil {
+		t.Fatalf("parts-ok failed: %v", err)
+	}
+	if sawSchema {
+		t.Fatal("expected opencode dialect to skip strict response_format")
+	}
+
+	if _, err := oc.Generate(context.Background(), provider.GenerateRequest{Model: "client-wall", Prompt: "hi"}); !domain.IsKind(err, domain.ErrKindAuthRequired) {
+		t.Fatalf("expected FreeTierError -> AuthRequired, got %v", err)
+	}
+	if _, err := oc.Generate(context.Background(), provider.GenerateRequest{Model: "sse-error", Prompt: "hi"}); !domain.IsKind(err, domain.ErrKindRateLimited) {
+		t.Fatalf("expected mid-stream FreeUsageLimitError -> RateLimited, got %v", err)
+	}
+	if _, err := oc.Generate(context.Background(), provider.GenerateRequest{Model: "stall", Prompt: "hi"}); !domain.IsKind(err, domain.ErrKindTransport) || !strings.Contains(err.Error(), "idle timeout") {
+		t.Fatalf("expected idle timeout transport error, got %v", err)
+	}
+
+	groq := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		Name:    "groq",
+		BaseURL: srv.URL + "/zen/v1",
+	})
+	defer groq.CloseIdleConnections()
+	if _, err := groq.Generate(context.Background(), provider.GenerateRequest{Model: "openai/gpt-oss-20b", Prompt: "hi", MaxTokens: 500}); err != nil {
+		t.Fatalf("groq reasoning payload failed: %v", err)
+	}
+	if sawReasoningEffort != "low" || sawMaxTokens != 1524 {
+		t.Fatalf("expected reasoning_effort=low and max_tokens=1524, got effort=%q max_tokens=%v", sawReasoningEffort, sawMaxTokens)
+	}
+	_, err = groq.Generate(context.Background(), provider.GenerateRequest{Model: "groq-413", Prompt: "hi"})
+	if !domain.IsKind(err, domain.ErrKindRateLimited) || domain.RetryAfter(err) < 7*time.Second {
+		t.Fatalf("expected http 413 RateLimited with ~7.5s RetryAfter, got %v (retry=%v)", err, domain.RetryAfter(err))
 	}
 }

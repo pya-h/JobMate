@@ -62,10 +62,14 @@
       </nav>
 
       <div class="sidebar-footer">
-        <label class="field-label" for="user-slug-input">Workspace User</label>
+        <label class="field-label" for="workspace-select">Workspace User</label>
+        <select id="workspace-select" class="select select-sm" aria-label="Select workspace">
+          <option value="default">default</option>
+        </select>
         <div class="inline-row">
-          <input id="user-slug-input" class="input input-sm" type="text" value="default" placeholder="default">
+          <input id="user-slug-input" class="input input-sm" type="text" value="default" placeholder="new-workspace">
           <button id="user-apply-btn" class="btn btn-sm" type="button">Switch</button>
+          <button id="btn-new-workspace" class="btn btn-sm btn-primary" type="button" title="Initialize a new independent workspace">+ Init</button>
         </div>
         <div class="sse-status" id="sse-status">
           <span class="status-dot off" id="sse-dot"></span>
@@ -132,6 +136,7 @@
               <div class="btn-group">
                 <button class="btn btn-sm" id="btn-init-ws" type="button">Init Workspace</button>
                 <button class="btn btn-sm" id="btn-init-kb" type="button">Init KB</button>
+                <button class="btn btn-sm btn-danger hidden" id="btn-cancel-collect" type="button">Cancel</button>
                 <button class="btn btn-sm btn-primary" id="btn-collect-kb" type="button">Collect</button>
                 <button class="btn btn-sm" id="btn-lint-kb" type="button">Lint</button>
                 <button class="btn btn-sm" id="btn-import-kb" type="button">Import CSV/JSON</button>
@@ -226,7 +231,10 @@
           <div class="card">
             <div class="card-head">
               <h2>Proud Projects &amp; Complex Problems</h2>
-              <button class="btn btn-primary" id="btn-mine-now" type="button">Mine Now</button>
+              <div class="btn-group">
+                <button class="btn btn-sm btn-danger hidden" id="btn-cancel-mine" type="button">Cancel Mining</button>
+                <button class="btn btn-primary" id="btn-mine-now" type="button">Mine Now</button>
+              </div>
             </div>
             <div id="mine-progress" class="inline-progress hidden" aria-live="polite">
               <div class="inline-progress-meta">
@@ -272,6 +280,7 @@
             <div class="card-head">
               <h2>AI Providers &amp; Quota Status</h2>
               <div class="btn-group">
+                <button class="btn btn-sm btn-danger hidden" id="btn-cancel-providers" type="button">Cancel</button>
                 <button class="btn btn-sm" id="btn-test-providers" type="button">Test</button>
                 <button class="btn btn-sm" id="btn-bench-providers" type="button">Bench</button>
                 <button class="btn btn-sm" id="btn-reset-quotas" type="button" title="Clear cooldowns and disabled flags">Reset Quotas</button>
@@ -536,6 +545,7 @@
             <h2>Discovery Actions</h2>
             <div class="btn-group">
               <label class="checkbox-label small"><input type="checkbox" id="discover-force-poll"> Force Poll All</label>
+              <button class="btn btn-sm btn-danger hidden" id="btn-cancel-discover" type="button">Cancel</button>
               <button class="btn btn-primary" id="btn-run-discover" type="button">Discover</button>
               <button class="btn" id="btn-run-discover-web" type="button">Discover Web Sources</button>
               <button class="btn" id="btn-run-evaluate" type="button">Evaluate</button>
@@ -621,6 +631,7 @@
             <input id="single-job-url" class="input" type="url" placeholder="https://boards.greenhouse.io/company/jobs/123456">
             <label class="checkbox-label"><input type="checkbox" id="single-job-deterministic"> Deterministic only</label>
             <label class="checkbox-label"><input type="checkbox" id="single-job-offline" checked> Offline links</label>
+            <button class="btn btn-sm btn-danger hidden" id="btn-cancel-single-job" type="button">Cancel</button>
             <button class="btn btn-primary" id="btn-process-single-job" type="button">Process URL</button>
           </div>
           <div class="divider"></div>
@@ -676,6 +687,7 @@
             <div class="inline-row">
               <input id="osint-company-input" class="input input-sm" type="text" placeholder="Company name (e.g. Acme Cloud)">
               <label class="checkbox-label small"><input type="checkbox" id="osint-force-refresh"> Refresh</label>
+              <button class="btn btn-sm btn-danger hidden" id="btn-cancel-inspector" type="button">Cancel</button>
               <button class="btn btn-sm btn-primary" id="btn-research-company" type="button">Research</button>
             </div>
             <div class="inline-row">
@@ -945,6 +957,7 @@
             <div class="agent-active-row">
               <span class="badge info" id="agent-active-model-pill">auto</span>
               <span class="muted small" id="agent-active-task">Idle</span>
+              <button id="btn-agent-stop" class="btn btn-sm btn-danger hidden" type="button" title="Stop active agent operations">Stop</button>
             </div>
             <div id="agent-telemetry-bar" class="agent-telemetry-bar muted small"></div>
           </div>
@@ -969,6 +982,10 @@
         <div class="inline-row">
           <span class="status-dot off" id="agent-modal-dot"></span>
           <h2 id="agent-modal-title">Agent Live Monitor</h2>
+          <div class="segmented" id="agent-modal-tabs" role="tablist" aria-label="Agent log filter">
+            <button type="button" role="tab" data-agent-tab="working" aria-selected="true" class="active">Working (0)</button>
+            <button type="button" role="tab" data-agent-tab="all" aria-selected="false">All (0)</button>
+          </div>
         </div>
         <div class="btn-group">
           <button id="agent-modal-dock-btn" class="btn btn-sm" type="button">Dock to Sidebar</button>

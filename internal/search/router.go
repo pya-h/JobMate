@@ -120,6 +120,13 @@ func (r *Router) Name() string {
 	return "router"
 }
 
+// Close releases idle keep-alive connections held by the router's HTTP client.
+func (r *Router) Close() {
+	if r != nil && r.httpClient != nil {
+		r.httpClient.CloseIdleConnections()
+	}
+}
+
 // ResetDisabled clears cooldowns and disabled flags on all search backends.
 func (r *Router) ResetDisabled() {
 	r.mu.Lock()

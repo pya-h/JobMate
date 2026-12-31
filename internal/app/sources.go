@@ -519,7 +519,7 @@ func (s *Service) discoverWebSourcesUnlocked(
 	if searchProv == nil {
 		searchProv = s.resolveSearchProvider(cfg)
 	}
-	if searchProv == nil && !opts.PruneOnly && cfg.AI.Mode != domain.AIModeOfflineLocalOnly && !s.disableAIProviders {
+	if searchProv == nil && !opts.PruneOnly && cfg.AI.Mode != domain.AIModeOfflineLocalOnly && !s.disableAIProviders && !s.disableWebSearch {
 		// Fall back to keyless search backends (Jina Search / HN Algolia) on explicit web-source refresh.
 		searchProv = s.buildSearchRouter(cfg)
 	}
@@ -1311,6 +1311,9 @@ func (s *Service) persistSources(ctx context.Context, ws workspace.Paths, st por
 }
 
 func (s *Service) resolveSearchProvider(cfg config.Config) discoverweb.SearchProvider {
+	if s.disableWebSearch {
+		return nil
+	}
 	if cfg.AI.Mode == domain.AIModeOfflineLocalOnly && strings.TrimSpace(cfg.Search.SearXNGURL) == "" {
 		return nil
 	}

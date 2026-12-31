@@ -20,10 +20,15 @@
     discoverLogCollapsed: true,
     discoverLogUnread: 0,
     agentPoppedOut: false,
+    agentModalTab: "working",
     agentCards: new Map(),
     agentCardOrder: [],
     agentRunningCount: 0,
     health: { allow_full_auto: false, is_loopback: true, log_level: "info" },
+    activeOps: new Set(),
+    opAborts: new Map(),
+    workspaces: [],
+    kbFilesExpanded: false,
     wsTab: (() => { try { return sessionStorage.getItem("jobmate_ws_tab") || "kb"; } catch { return "kb"; } })(),
     logsCategory: "",
     logsRunID: "",
@@ -256,7 +261,7 @@
       try {
         await fn(ev);
       } catch (err) {
-        if (err && err.message !== "Unauthorized") toast(err.message || String(err), true);
+        if (err && err.name !== "AbortError" && err.message !== "Unauthorized") toast(err.message || String(err), true);
       } finally {
         if (trigger) {
           trigger.disabled = false;
@@ -706,6 +711,183 @@
     }
   }
 
+  function syncOperationButtons() {
+    const ops = state.activeOps;
+    const hasCollect = ops.has("collect");
+    const hasMining = ops.has("mining") || ops.has("portfolio_mine");
+    const hasDiscover = ops.has("discover") || ops.has("discover_web") || ops.has("evaluate");
+    const hasRun = ops.has("run") || state.activeRun;
+    const hasJob = ops.has("job");
+    const hasInspector = ops.has("research") || ops.has("form_inspect");
+    const hasProviders = ops.has("providers_test") || ops.has("providers_bench");
+
+    $("btn-cancel-collect")?.classList.toggle("hidden", !hasCollect);
+    $("btn-cancel-mine")?.classList.toggle("hidden", !hasMining);
+    $("btn-cancel-discover")?.classList.toggle("hidden", !hasDiscover);
+    $("btn-cancel-run")?.classList.toggle("hidden", !hasRun);
+    $("btn-cancel-single-job")?.classList.toggle("hidden", !hasJob);
+    $("btn-cancel-inspector")?.classList.toggle("hidden", !hasInspector);
+    $("btn-cancel-providers")?.classList.toggle("hidden", !hasProviders);
+
+    const anyActive = state.agentRunningCount > 0 || hasCollect || hasMining || hasDiscover || hasRun || hasJob || hasInspector || hasProviders;
+    $("btn-agent-stop")?.classList.toggle("hidden", !anyActive);
+  }
+
+  function applyAgentModalFilter() {
+    const tabs = $("agent-modal-tabs");
+    const list = $("agent-stream-list");
+    let total = 0;
+    let working = 0;
+    for (const key of state.agentCardOrder) {
+      const entry = state.agentCards.get(key);
+      if (!entry || !entry.card) continue;
+      total += 1;
+      const isErr = entry.card.classList.contains("error");
+      if (!isErr) working += 1;
+      const hide = state.agentPoppedOut && state.agentModalTab === "working" && isErr;
+      entry.card.classList.toggle("agent-card-filtered", hide);
+    }
+    if (tabs) {
+      tabs.querySelectorAll("button[data-agent-tab]").forEach((btn) => {
+        const isWorking = btn.dataset.agentTab === "working";
+        btn.textContent = isWorking ? `Working (${working})` : `All (${total})`;
+        const active = btn.dataset.agentTab === state.agentModalTab;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-selected", String(active));
+      });
+    }
+    if (list) {
+      const prevHint = list.querySelector(".agent-modal-empty-hint");
+      if (state.agentPoppedOut && state.agentModalTab === "working" && working === 0 && total > 0) {
+        if (!prevHint) {
+          list.appendChild(el("div", {
+            class: "agent-modal-empty-hint muted small",
+            text: "No successful model responses yet — switch to All to inspect errors.",
+          }));
+        }
+      } else if (prevHint) {
+        prevHint.remove();
+      }
+    }
+  }
+
+  async function cancelOperation(opName, label = "operation") {
+    for (const k of [opName, ...opName.split(",")]) {
+      const key = k.trim();
+      const ctrl = state.opAborts.get(key);
+      if (ctrl) {
+        ctrl.abort();
+        state.opAborts.delete(key);
+      }
+      state.activeOps.delete(key);
+    }
+    if (opName === "run") state.activeRun = false;
+    syncOperationButtons();
+    try {
+      const names = opName.split(",").map((s) => s.trim()).filter(Boolean);
+      let cancelledAny = false;
+      for (const n of names) {
+        const res = await apiFetch("/api/v1/operations/cancel", { method: "POST", json: { operation: n } });
+        if (res && res.cancelled) cancelledAny = true;
+      }
+      toast(cancelledAny ? `Cancelled ${label}` : `Stop requested for ${label}`);
+    } catch (err) {
+      if (err && err.name !== "AbortError" && err.message !== "Unauthorized") toast(err.message, true);
+    }
+  }
+
+  async function loadWorkspacesList() {
+    const sel = $("workspace-select");
+    if (!sel) return;
+    try {
+      const res = await apiFetch("/api/v1/workspaces");
+      const list = Array.isArray(res?.workspaces) ? res.workspaces : [];
+      state.workspaces = list;
+      clear(sel);
+      const seen = new Set();
+      for (const ws of list) {
+        if (!ws || !ws.slug) continue;
+        seen.add(ws.slug);
+        sel.appendChild(el("option", { value: ws.slug, text: ws.is_default ? `${ws.slug} (default)` : ws.slug }));
+      }
+      if (state.user && !seen.has(state.user)) {
+        sel.appendChild(el("option", { value: state.user, text: `${state.user} (new)` }));
+      }
+      sel.value = state.user;
+    } catch {}
+  }
+
+  function switchWorkspaceUser(nextUser) {
+    const val = (nextUser || "").trim() || "default";
+    state.user = val;
+    if ($("user-slug-input")) $("user-slug-input").value = val;
+    if ($("workspace-select")) {
+      const exists = Array.from($("workspace-select").options).some((o) => o.value === val);
+      if (!exists) $("workspace-select").appendChild(el("option", { value: val, text: `${val} (new)` }));
+      $("workspace-select").value = val;
+    }
+    state.workspaceSeq += 1;
+    state.deliverablesSeq += 1;
+    state.discoverSeq += 1;
+    state.logsRunsSeq += 1;
+    state.logsDetailSeq += 1;
+    state.activeOps.clear();
+    state.activeRun = false;
+    for (const ctrl of state.opAborts.values()) ctrl.abort();
+    state.opAborts.clear();
+    clearLogsPollTimer();
+    resetWorkspaceUserState();
+    resetInspector();
+    state.sseEvents = [];
+    state.sseUnread = 0;
+    renderSSELog();
+    state.discoverLogEvents = [];
+    state.discoverLogUnread = 0;
+    renderDiscoverLog();
+    state.agentCards.clear();
+    state.agentCardOrder = [];
+    state.agentRunningCount = 0;
+    const asl = $("agent-stream-list");
+    if (asl) {
+      clear(asl);
+      asl.appendChild(el("div", { class: "muted small", text: "Agent thoughts, streaming output, token stats, and errors appear here in real time." }));
+    }
+    applyAgentModalFilter();
+    syncOperationButtons();
+    state.lastWhy = null;
+    renderWhyPanel();
+    state.logsCategory = "";
+    state.logsRunID = "";
+    state.logsLastEntries = [];
+    for (const id of [
+      "kb-lint-output", "add-fact-result", "mine-result",
+      "providers-output", "db-backup-output", "discover-output", "inspector-tool-output", "run-output",
+    ]) {
+      const node = $(id);
+      if (node) {
+        clear(node);
+        node.classList.add("hidden");
+      }
+    }
+    clear($("staged-kb-list"));
+    clear($("pending-questions-list"));
+    clear($("projects-list"));
+    clear($("problems-list"));
+    clear($("kb-files-list"));
+    clear($("providers-tbody"));
+    clear($("sources-tbody"));
+    clear($("jobs-tbody"));
+    clear($("bundles-list"));
+    clear($("logs-categories-list"));
+    clear($("logs-runs-list"));
+    clear($("logs-entries-list"));
+    connectSSE();
+    refreshCurrentView();
+    loadAgentModels();
+    loadWorkspacesList();
+    toast(`Switched workspace to ${state.user}`);
+  }
+
   function updateAgentStatusUI(text, running = false, isErr = false) {
     const dotCls = isErr ? "status-dot off" : (running ? "status-dot on" : "status-dot off");
     for (const id of ["topbar-agent-dot", "agent-rail-dot", "agent-modal-dot"]) {
@@ -716,6 +898,7 @@
     if (pillLbl) pillLbl.textContent = `Agent: ${text}`;
     const taskEl = $("agent-active-task");
     if (taskEl) taskEl.textContent = text;
+    syncOperationButtons();
   }
 
   function setAgentRailCollapsed(collapsed) {
@@ -736,6 +919,8 @@
     target.appendChild(body);
     $("agent-modal").classList.remove("hidden");
     state.agentPoppedOut = true;
+    state.agentModalTab = "working";
+    applyAgentModalFilter();
     $("agent-modal-close-btn")?.focus();
   }
 
@@ -749,6 +934,7 @@
     if (body && dock) dock.appendChild(body);
     $("agent-modal").classList.add("hidden");
     state.agentPoppedOut = false;
+    applyAgentModalFilter();
     if (expandSidebar) setAgentRailCollapsed(false);
     if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
       try { state.lastFocusEl.focus(); } catch {}
@@ -848,6 +1034,7 @@
         entry.title.textContent = modelLabel;
         $("agent-active-model-pill").textContent = modelLabel;
       }
+      applyAgentModalFilter();
       updateAgentStatusUI(modelLabel || d.task || "running", true, false);
       return;
     }
@@ -892,18 +1079,21 @@
         entry.outPre.textContent = entry.output;
         entry.outPre.classList.remove("hidden");
       }
+      applyAgentModalFilter();
       updateAgentStatusUI(state.agentRunningCount > 0 ? "running" : "idle", state.agentRunningCount > 0, false);
       return;
     }
     if (ev.kind === "agent_error") {
       state.agentRunningCount = Math.max(0, state.agentRunningCount - 1);
       const entry = ensureAgentCard(callID, d);
-      entry.card.className = "agent-card error";
-      entry.badge.className = "badge err";
-      entry.badge.textContent = "error";
+      const isCancelled = String(d.error_kind || "").toLowerCase() === "cancelled";
+      entry.card.className = isCancelled ? "agent-card" : "agent-card error";
+      entry.badge.className = isCancelled ? "badge warn" : "badge err";
+      entry.badge.textContent = isCancelled ? "stopped" : "error";
       entry.errDiv.textContent = d.error || ev.message || "Agent call failed";
       entry.errDiv.classList.remove("hidden");
-      updateAgentStatusUI("error", false, true);
+      applyAgentModalFilter();
+      updateAgentStatusUI(isCancelled ? "stopped" : "error", false, !isCancelled);
     }
   }
 
@@ -1122,69 +1312,112 @@
               continue;
             }
             const d = ev.data || {};
-            if (ev.stage === "discover" || ev.stage === "evaluate") {
+            if (ev.stage === "discover" || ev.stage === "discover_web" || ev.stage === "evaluate") {
               appendDiscoverLog(ev);
-              if (d.phase === "done" || d.phase === "error") {
+              const opKey = d.operation || ev.stage;
+              if (d.phase === "done" || d.phase === "error" || d.phase === "cancelled") {
+                state.activeOps.delete("discover");
+                state.activeOps.delete("discover_web");
+                state.activeOps.delete("evaluate");
+                syncOperationButtons();
                 setInlineProgress("discover", ev.message || `${ev.stage} complete`, d.total || 1, d.total || 1, true, false);
                 if (d.phase === "done") {
                   toast(ev.message || `${ev.stage} finished`);
-                  const op = d.operation || ev.stage;
-                  const title = op === "evaluate"
+                  const title = opKey === "evaluate"
                     ? "Evaluation Complete"
-                    : (op === "discover_web" ? "Web Source Discovery Complete" : "Discovery Complete");
+                    : (opKey === "discover_web" ? "Web Source Discovery Complete" : "Discovery Complete");
                   const actions = [];
-                  if (op === "discover") {
+                  if (opKey === "discover") {
                     actions.push({ label: "Evaluate Now", primary: true, onClick: () => $("btn-run-evaluate")?.click() });
-                  } else if (op === "evaluate") {
+                  } else if (opKey === "evaluate") {
                     actions.push({ label: "View Digest", primary: true, onClick: () => $("btn-view-digest")?.click() });
                   }
                   actions.push({ label: "Scroll to Candidates", onClick: () => $("discover-candidates-section")?.scrollIntoView({ behavior: "smooth", block: "start" }) });
                   renderDiscoverActionResult(title, { ...d, message: ev.message }, actions);
+                } else if (d.phase === "cancelled") {
+                  toast(ev.message || `${ev.stage} cancelled`);
+                  renderDiscoverActionResult(`${ev.stage} Cancelled`, { ok: false, message: ev.message });
                 } else {
                   toast(ev.message || `${ev.stage} failed`, true);
                   renderDiscoverActionResult(`${ev.stage} Failed`, { ok: false, error: d.error || ev.message });
                 }
                 if (state.view === "discover") loadDiscoverView().catch(() => {});
               } else if (typeof d.total === "number" && d.total > 0) {
+                state.activeOps.add(opKey);
+                syncOperationButtons();
                 setInlineProgress("discover", ev.message || "Working...", d.current || 0, d.total, true, false);
               } else if (d.phase === "start") {
+                state.activeOps.add(opKey);
+                syncOperationButtons();
                 setInlineProgress("discover", ev.message || "Starting...", 0, 0, true, true);
               }
             }
             if (ev.stage === "mining") {
-              if (typeof d.total === "number" && d.total > 0) {
-                setInlineProgress("mine", ev.message || "Mining...", d.current || 0, d.total, true, false);
-              } else if (d.phase !== "done" && d.phase !== "error") {
-                setInlineProgress("mine", ev.message || "Mining...", 0, 0, true, true);
-              }
-              if (d.phase === "done" || d.phase === "error") {
+              if (d.phase === "done" || d.phase === "error" || d.phase === "cancelled") {
+                state.activeOps.delete("mining");
+                state.activeOps.delete("portfolio_mine");
+                syncOperationButtons();
                 setInlineProgress("mine", "", 0, 0, false, false);
                 toast(ev.message || "Mining finished", d.phase === "error");
                 if (state.view === "workspace") loadWorkspaceView().catch(() => {});
+              } else if (typeof d.total === "number" && d.total > 0) {
+                state.activeOps.add("mining");
+                syncOperationButtons();
+                setInlineProgress("mine", ev.message || "Mining...", d.current || 0, d.total, true, false);
+              } else {
+                state.activeOps.add("mining");
+                syncOperationButtons();
+                setInlineProgress("mine", ev.message || "Mining...", 0, 0, true, true);
               }
             }
-            if (ev.stage === "kb" || ev.stage === "kb_finalize") {
-              if (typeof d.total === "number" && d.total > 0) {
+            if (ev.stage === "collect" || ev.stage === "kb" || ev.stage === "kb_finalize") {
+              if (d.phase === "done" || d.phase === "error" || d.phase === "cancelled") {
+                state.activeOps.delete("collect");
+                syncOperationButtons();
+                if (d.phase === "done") {
+                  setInlineProgress("kb", ev.message || "KB collection complete", d.total || 5, d.total || 5, true, false);
+                  const s = summarizeKBResult("KB Collection Complete", d);
+                  renderResultSummary($("kb-lint-output"), s.title || "KB Collection Complete", s.chips, s.lines, d, s.tone || "ok");
+                  toast("KB collection complete");
+                  if (state.view === "workspace") loadWorkspaceView().catch(() => {});
+                } else {
+                  setInlineProgress("kb", "", 0, 0, false, false);
+                  renderResultSummary(
+                    $("kb-lint-output"),
+                    d.phase === "cancelled" ? "KB Collection Cancelled" : "KB Collection Failed",
+                    [],
+                    [ev.message || d.error || "Stopped"],
+                    d,
+                    d.phase === "cancelled" ? "warn" : "err"
+                  );
+                  toast(ev.message || "KB collection stopped", d.phase === "error");
+                }
+              } else if (typeof d.total === "number" && d.total > 0) {
+                state.activeOps.add("collect");
+                syncOperationButtons();
                 setInlineProgress("kb", ev.message || "Processing KB...", d.current || 0, d.total, true, false);
-              }
-              if (d.phase === "done") {
-                setInlineProgress("kb", "", 0, 0, false, false);
+              } else {
+                state.activeOps.add("collect");
+                syncOperationButtons();
+                setInlineProgress("kb", ev.message || "Processing KB...", 0, 0, true, true);
               }
             }
             if (ev.stage === "run") {
-              if (d.phase === "done" || d.phase === "error" || ev.kind === "run_summary") {
+              if (d.phase === "done" || d.phase === "error" || d.phase === "cancelled" || ev.kind === "run_summary") {
                 state.activeRun = false;
-                $("btn-cancel-run")?.classList.add("hidden");
+                state.activeOps.delete("run");
+                syncOperationButtons();
                 setInlineProgress("run", ev.message || "Batch complete", d.total || 1, d.total || 1, true, false);
                 const isErr = d.phase === "error" || (ev.kind === "warning" && String(ev.message || "").includes("failed"));
                 renderRunOutcomeSummary(
-                  isErr ? "Batch Run Failed" : "Batch Run Complete",
+                  d.phase === "cancelled" ? "Batch Run Cancelled" : (isErr ? "Batch Run Failed" : "Batch Run Complete"),
                   { ...d, message: ev.message },
-                  isErr ? "err" : "ok"
+                  d.phase === "cancelled" ? "warn" : (isErr ? "err" : "ok")
                 );
               } else if (typeof d.total === "number" && d.total > 0) {
                 state.activeRun = true;
-                $("btn-cancel-run")?.classList.remove("hidden");
+                state.activeOps.add("run");
+                syncOperationButtons();
                 setInlineProgress("run", ev.message || "Running batch...", d.current || 0, d.total, true, false);
               }
             }
@@ -1591,9 +1824,23 @@
       box.appendChild(el("span", { class: "muted small", text: q ? "No KB files match that filter." : "No KB documents yet. Upload files or initialize starter templates." }));
       return;
     }
-    for (const f of filtered) {
+    const maxCollapsed = 6;
+    const shouldClamp = !q && !state.kbFilesExpanded && filtered.length > maxCollapsed;
+    const shown = shouldClamp ? filtered.slice(0, maxCollapsed) : filtered;
+    for (const f of shown) {
       const kbSize = f.size_bytes >= 1024 ? `${(f.size_bytes / 1024).toFixed(1)} KB` : `${f.size_bytes} B`;
       box.appendChild(el("span", { class: "chip", text: `${f.path} (${kbSize})` }));
+    }
+    if (!q && filtered.length > maxCollapsed) {
+      box.appendChild(el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: state.kbFilesExpanded ? "Show fewer" : `Show all ${filtered.length} files`,
+        onclick: () => {
+          state.kbFilesExpanded = !state.kbFilesExpanded;
+          renderKBFiles(state.allKBFiles);
+        },
+      }));
     }
   }
 
@@ -3217,65 +3464,24 @@
     document.querySelectorAll(".nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     $("refresh-all-btn").addEventListener("click", refreshCurrentView);
     $("user-apply-btn").addEventListener("click", () => {
-      const val = $("user-slug-input").value.trim() || "default";
-      state.user = val;
-      state.workspaceSeq += 1;
-      state.deliverablesSeq += 1;
-      state.discoverSeq += 1;
-      state.logsRunsSeq += 1;
-      state.logsDetailSeq += 1;
-      clearLogsPollTimer();
-      resetWorkspaceUserState();
-      resetInspector();
-      state.sseEvents = [];
-      state.sseUnread = 0;
-      renderSSELog();
-      state.discoverLogEvents = [];
-      state.discoverLogUnread = 0;
-      renderDiscoverLog();
-      state.agentCards.clear();
-      state.agentCardOrder = [];
-      const asl = $("agent-stream-list");
-      if (asl) {
-        clear(asl);
-        asl.appendChild(el("div", { class: "muted small", text: "Agent thoughts, streaming output, token stats, and errors appear here in real time." }));
-      }
-      state.lastWhy = null;
-      renderWhyPanel();
-      state.logsCategory = "";
-      state.logsRunID = "";
-      state.logsLastEntries = [];
-      for (const id of [
-        "kb-lint-output", "add-fact-result", "mine-result",
-        "providers-output", "db-backup-output", "discover-output", "inspector-tool-output", "run-output",
-      ]) {
-        const node = $(id);
-        if (node) {
-          clear(node);
-          node.classList.add("hidden");
-        }
-      }
-      clear($("staged-kb-list"));
-      clear($("pending-questions-list"));
-      clear($("projects-list"));
-      clear($("problems-list"));
-      clear($("sources-tbody"));
-      clear($("jobs-tbody"));
-      clear($("bundles-list"));
-      clear($("kb-files-list"));
-      clear($("ai-stats-strip"));
-      clear($("logs-categories-list"));
-      clear($("logs-runs-list"));
-      clear($("logs-entries-list"));
-      if ($("logs-run-meta")) $("logs-run-meta").textContent = "Select an operation and run to inspect step-by-step entries.";
-      $("discover-log-badge")?.classList.add("hidden");
-      $("sse-unread-badge")?.classList.add("hidden");
-      $("digest-panel").classList.add("hidden");
-      toast(`Switched workspace to ${val}`);
-      connectSSE();
-      refreshCurrentView();
-      loadAgentModels();
+      switchWorkspaceUser($("user-slug-input").value);
     });
+    $("workspace-select")?.addEventListener("change", (e) => {
+      const next = e.target.value;
+      if (next && next !== state.user) switchWorkspaceUser(next);
+    });
+    $("btn-new-workspace")?.addEventListener("click", uiAction(async () => {
+      const raw = ($("user-slug-input")?.value || "").trim();
+      if (!raw) {
+        $("user-slug-input")?.focus();
+        toast("Enter a new workspace name first", true);
+        return;
+      }
+      const res = await apiFetch("/api/v1/init", { method: "POST", json: { name: raw } });
+      await loadWorkspacesList();
+      switchWorkspaceUser(res.user_slug || raw);
+      toast(`Initialized workspace "${res.user_slug || raw}"`);
+    }));
     $("logout-token-btn").addEventListener("click", () => {
       if (state.sseAbort) {
         state.sseAbort.abort();
@@ -3316,6 +3522,7 @@
       const s = summarizeKBResult("Workspace Initialized", res);
       renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("Workspace initialized");
+      await loadWorkspacesList();
       await loadWorkspaceView();
     }));
     $("btn-init-kb").addEventListener("click", uiAction(async () => {
@@ -3325,12 +3532,14 @@
       toast("KB starter templates created");
     }));
     $("btn-collect-kb").addEventListener("click", uiAction(async () => {
-      const res = await apiFetch("/api/v1/kb/collect", { method: "POST" });
-      const s = summarizeKBResult("KB Collection Complete", res);
-      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
-      toast("KB collected");
-      await loadWorkspaceView();
+      setInlineProgress("kb", "Starting knowledge base collection...", 0, 5, true, false);
+      state.activeOps.add("collect");
+      syncOperationButtons();
+      const res = await apiFetch("/api/v1/kb/collect", { method: "POST", json: { async: true } });
+      renderResultSummary($("kb-lint-output"), "KB Collection Started", res.started ? ["Running in background"] : [], [], res, "info");
+      toast("KB collection started");
     }));
+    $("btn-cancel-collect")?.addEventListener("click", () => cancelOperation("collect", "KB collection"));
     $("btn-lint-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/lint");
       const s = summarizeKBResult("KB Lint Report", res);
@@ -3435,10 +3644,13 @@
     }));
     $("btn-mine-now").addEventListener("click", uiAction(async () => {
       setInlineProgress("mine", "Starting repository mining...", 0, 0, true, true);
+      state.activeOps.add("mining");
+      syncOperationButtons();
       const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: true, problems: true, async: true } });
       renderResultSummary($("mine-result"), "Portfolio Mining Started", res.started ? ["Running in background"] : [], [], res, "info");
       toast("Portfolio mining started");
     }));
+    $("btn-cancel-mine")?.addEventListener("click", () => cancelOperation("mining,portfolio_mine", "portfolio mining"));
     $("project-form").addEventListener("submit", uiAction(async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -3469,13 +3681,34 @@
       await loadWorkspaceView();
     }));
     $("btn-test-providers").addEventListener("click", uiAction(async () => {
-      const res = await apiFetch("/api/v1/providers/test", { method: "POST" });
-      renderProvidersResult("Provider Health Check", res, "test");
+      const ctrl = new AbortController();
+      state.opAborts.set("providers_test", ctrl);
+      state.activeOps.add("providers_test");
+      syncOperationButtons();
+      try {
+        const res = await apiFetch("/api/v1/providers/test", { method: "POST", signal: ctrl.signal });
+        renderProvidersResult("Provider Health Check", res, "test");
+      } finally {
+        state.opAborts.delete("providers_test");
+        state.activeOps.delete("providers_test");
+        syncOperationButtons();
+      }
     }));
     $("btn-bench-providers").addEventListener("click", uiAction(async () => {
-      const res = await apiFetch("/api/v1/providers/bench", { method: "POST" });
-      renderProvidersResult("Provider Benchmark Suite", res, "bench");
+      const ctrl = new AbortController();
+      state.opAborts.set("providers_bench", ctrl);
+      state.activeOps.add("providers_bench");
+      syncOperationButtons();
+      try {
+        const res = await apiFetch("/api/v1/providers/bench", { method: "POST", signal: ctrl.signal });
+        renderProvidersResult("Provider Benchmark Suite", res, "bench");
+      } finally {
+        state.opAborts.delete("providers_bench");
+        state.activeOps.delete("providers_bench");
+        syncOperationButtons();
+      }
     }));
+    $("btn-cancel-providers")?.addEventListener("click", () => cancelOperation("providers_test,providers_bench", "provider check"));
     $("btn-reset-quotas")?.addEventListener("click", uiAction(async () => {
       await apiFetch("/api/v1/providers/reset-quota", { method: "POST", json: { provider: "" } });
       toast("Cleared AI provider cooldowns and disable flags");
@@ -3575,6 +3808,8 @@
     };
     $("btn-run-discover").addEventListener("click", uiAction(async () => {
       setInlineProgress("discover", "Starting discovery...", 0, 0, true, true);
+      state.activeOps.add("discover");
+      syncOperationButtons();
       const force = $("discover-force-poll")?.checked || false;
       const res = await apiFetch("/api/v1/discover", { method: "POST", json: { force, async: true } });
       renderDiscoverActionResult(force ? "Force Discovery Started" : "Discovery Started", res);
@@ -3582,6 +3817,8 @@
     }));
     $("btn-run-discover-web").addEventListener("click", uiAction(async () => {
       setInlineProgress("discover", "Starting web source discovery...", 0, 0, true, true);
+      state.activeOps.add("discover_web");
+      syncOperationButtons();
       const res = await apiFetch("/api/v1/sources/discover-web", { method: "POST", json: { force: true, async: true } });
       renderDiscoverActionResult("Web Source Discovery Started", res);
       toast("Web source discovery started");
@@ -3596,10 +3833,13 @@
     }));
     $("btn-run-evaluate").addEventListener("click", uiAction(async () => {
       setInlineProgress("discover", "Starting evaluation...", 0, 0, true, true);
+      state.activeOps.add("evaluate");
+      syncOperationButtons();
       const res = await apiFetch("/api/v1/evaluate", { method: "POST", json: { async: true } });
       renderDiscoverActionResult("Evaluation Started", res);
       toast("Evaluation started");
     }));
+    $("btn-cancel-discover")?.addEventListener("click", () => cancelOperation("discover,discover_web,evaluate", "discovery"));
     $("btn-discover-log-toggle").addEventListener("click", () => {
       state.discoverLogCollapsed = !state.discoverLogCollapsed;
       $("discover-log-box").classList.toggle("hidden", state.discoverLogCollapsed);
@@ -3628,35 +3868,76 @@
     $("btn-research-company").addEventListener("click", uiAction(async () => {
       const company = $("osint-company-input").value.trim();
       if (!company) return toast("Enter a company name", true);
-      const res = await apiFetch("/api/v1/research", {
-        method: "POST",
-        json: { company, force_refresh: $("osint-force-refresh").checked },
-      });
-      renderResearchResult(res);
-      toast(`Researched ${company}`);
+      const ctrl = new AbortController();
+      state.opAborts.set("research", ctrl);
+      state.activeOps.add("research");
+      syncOperationButtons();
+      try {
+        const res = await apiFetch("/api/v1/research", {
+          method: "POST",
+          json: { company, force_refresh: $("osint-force-refresh").checked },
+          signal: ctrl.signal,
+        });
+        renderResearchResult(res);
+        toast(`Researched ${company}`);
+      } finally {
+        state.opAborts.delete("research");
+        state.activeOps.delete("research");
+        syncOperationButtons();
+      }
     }));
     $("btn-inspect-form").addEventListener("click", uiAction(async () => {
       const url = $("form-inspect-url").value.trim();
       if (!url) return toast("Enter a form URL", true);
-      const res = await apiFetch("/api/v1/form/inspect", {
-        method: "POST",
-        json: { url, canary_only: $("form-canary-only").checked },
-      });
-      renderFormInspectResult(res);
-      toast("Form inspected");
+      const ctrl = new AbortController();
+      state.opAborts.set("form_inspect", ctrl);
+      state.activeOps.add("form_inspect");
+      syncOperationButtons();
+      try {
+        const res = await apiFetch("/api/v1/form/inspect", {
+          method: "POST",
+          json: { url, canary_only: $("form-canary-only").checked },
+          signal: ctrl.signal,
+        });
+        renderFormInspectResult(res);
+        toast("Form inspected");
+      } finally {
+        state.opAborts.delete("form_inspect");
+        state.activeOps.delete("form_inspect");
+        syncOperationButtons();
+      }
     }));
-    $("btn-process-single-job").addEventListener("click", uiAction(() => {
+    $("btn-cancel-inspector")?.addEventListener("click", () => cancelOperation("research,form_inspect", "inspection"));
+    $("btn-process-single-job").addEventListener("click", uiAction(async () => {
       const url = $("single-job-url").value.trim();
       if (!url) {
         toast("Enter a job URL", true);
         return;
       }
-      return runDiscoverAction("/api/v1/job", {
-        url,
-        deterministic: $("single-job-deterministic").checked,
-        offline_links: $("single-job-offline").checked,
-      }, "Single job bundle ready");
+      const ctrl = new AbortController();
+      state.opAborts.set("job", ctrl);
+      state.activeOps.add("job");
+      syncOperationButtons();
+      try {
+        const res = await apiFetch("/api/v1/job", {
+          method: "POST",
+          json: {
+            url,
+            deterministic: $("single-job-deterministic").checked,
+            offline_links: $("single-job-offline").checked,
+          },
+          signal: ctrl.signal,
+        });
+        renderDiscoverActionResult("Single job bundle ready", res);
+        toast("Single job bundle ready");
+        await loadDiscoverView();
+      } finally {
+        state.opAborts.delete("job");
+        state.activeOps.delete("job");
+        syncOperationButtons();
+      }
     }));
+    $("btn-cancel-single-job")?.addEventListener("click", () => cancelOperation("job", "single job processing"));
     $("btn-add-source").addEventListener("click", uiAction(async () => {
       const url = $("add-source-url").value.trim();
       if (!url) return;
@@ -3697,12 +3978,13 @@
     $("run-apply-mode").addEventListener("change", syncRunApplyModeHint);
     $("btn-start-run").addEventListener("click", uiAction(async () => {
       setInlineProgress("run", "Starting batch run...", 0, 0, true, true);
+      state.activeRun = true;
+      state.activeOps.add("run");
+      syncOperationButtons();
       const res = await apiFetch("/api/v1/run", {
         method: "POST",
         json: { apply_mode: $("run-apply-mode").value, unattended: true, async: true },
       });
-      state.activeRun = true;
-      $("btn-cancel-run")?.classList.remove("hidden");
       toast("Run started (" + res.apply_mode + ")");
     }));
     document.querySelectorAll("#sse-filter-chips button").forEach((b) => {
@@ -3819,6 +4101,34 @@
       const list = $("agent-stream-list");
       clear(list);
       list.appendChild(el("div", { class: "muted small", text: "Agent thoughts, streaming output, token stats, and errors appear here in real time." }));
+      applyAgentModalFilter();
+    });
+    $("btn-agent-stop")?.addEventListener("click", uiAction(async () => {
+      for (const ctrl of state.opAborts.values()) ctrl.abort();
+      state.opAborts.clear();
+      state.activeOps.clear();
+      state.activeRun = false;
+      state.agentRunningCount = 0;
+      for (const key of state.agentCardOrder) {
+        const entry = state.agentCards.get(key);
+        if (entry && entry.card && entry.card.classList.contains("running")) {
+          entry.card.className = "agent-card";
+          entry.badge.className = "badge warn";
+          entry.badge.textContent = "stopped";
+        }
+      }
+      applyAgentModalFilter();
+      updateAgentStatusUI("stopped", false, false);
+      try {
+        await apiFetch("/api/v1/agent/stop", { method: "POST" });
+      } catch {}
+      toast("Stopped active agent operations");
+    }));
+    document.querySelectorAll("#agent-modal-tabs button[data-agent-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.agentModalTab = btn.dataset.agentTab || "working";
+        applyAgentModalFilter();
+      });
     });
     document.querySelectorAll("#agent-scope-group button[data-scope]").forEach((btn) => {
       btn.addEventListener("click", uiAction(async () => {
@@ -4085,7 +4395,12 @@
         log_level: h.log_level || "info",
       };
       state.activeRun = Boolean(h.active_run);
-      $("btn-cancel-run")?.classList.toggle("hidden", !state.activeRun);
+      state.activeOps.clear();
+      if (state.activeRun) state.activeOps.add("run");
+      for (const op of (h.active_operations || [])) {
+        if (op && (op.operation || op.stage)) state.activeOps.add(op.operation || op.stage);
+      }
+      syncOperationButtons();
       if ($("logs-level-badge")) $("logs-level-badge").textContent = `JOBMATE_LOG_LEVEL: ${state.health.log_level}`;
       if (h.default_user) {
         state.user = h.default_user;
@@ -4101,6 +4416,7 @@
       switchWorkspaceTab(state.wsTab, true);
       switchView(state.view, true);
       connectSSE();
+      loadWorkspacesList();
       try {
         const wsRes = await apiFetch("/api/v1/workspace/settings");
         const ws = wsRes?.settings || {};

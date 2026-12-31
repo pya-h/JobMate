@@ -3,6 +3,7 @@ package router
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -24,26 +25,29 @@ import (
 )
 
 const (
-	defaultCooldown        = 60 * time.Second
-	modelBadStatusCooldown = 5 * time.Minute
-	modelDiscoveryRetryTTL = 30 * time.Second
-	promptCacheTTL         = 24 * time.Hour
-	localProbeTimeout      = 350 * time.Millisecond
-	localReachableTTL      = 30 * time.Second
-	localUnreachableTTL    = 15 * time.Second
-	maxMemCacheEntries     = 512
-	memCacheEvictBatch     = 128
-	streamFlushInterval    = 80 * time.Millisecond
-	streamFlushBytes       = 64
-	maxEventTextPreview    = 1200
-	defaultBatchSize       = 3
-	minBatchSize           = 2
-	maxBatchSize           = 5
-	maxSingleAttempts      = 8
-	maxModelsPerProvider   = 2
-	DefaultNanoBatch       = 25
-	minNanoBatchItems      = 1
-	maxNanoBatchItems      = 30
+	defaultCooldown          = 60 * time.Second
+	modelBadStatusCooldown   = 5 * time.Minute
+	modelDiscoveryRetryTTL   = 30 * time.Second
+	promptCacheTTL           = 24 * time.Hour
+	localProbeTimeout        = 350 * time.Millisecond
+	localReachableTTL        = 30 * time.Second
+	localUnreachableTTL      = 15 * time.Second
+	maxMemCacheEntries       = 512
+	memCacheEvictBatch       = 128
+	streamFlushInterval      = 80 * time.Millisecond
+	streamFlushBytes         = 64
+	maxEventTextPreview      = 1200
+	defaultBatchSize         = 3
+	minBatchSize             = 2
+	maxBatchSize             = 5
+	maxSingleAttempts        = 8
+	maxModelsPerProvider     = 2
+	defaultPerAttemptTimeout = 150 * time.Second
+	defaultMaxRateLimitWait  = 25 * time.Second
+	maxRateLimitWaitRounds   = 2
+	DefaultNanoBatch         = 25
+	minNanoBatchItems        = 1
+	maxNanoBatchItems        = 30
 )
 
 // AgentEvent reports live LLM call lifecycle, thinking chunks, output deltas,
@@ -124,6 +128,7 @@ type SharedState struct {
 	modelDisabled  map[string]string
 	modelCooldowns map[string]time.Time
 	probeCache     map[string]probeEntry
+	buckets        map[string]*TokenBucket
 	cacheHits      atomic.Int64
 	Tracker        *bench.ThompsonTracker
 }
@@ -136,8 +141,24 @@ func NewSharedState(seed uint64) *SharedState {
 		modelDisabled:  make(map[string]string),
 		modelCooldowns: make(map[string]time.Time),
 		probeCache:     make(map[string]probeEntry),
+		buckets:        make(map[string]*TokenBucket),
 		Tracker:        bench.NewThompsonTracker(seed),
 	}
+}
+
+func (ss *SharedState) bucketFor(p provider.Provider, now time.Time) *TokenBucket {
+	name := strings.ToLower(strings.TrimSpace(p.Name()))
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.buckets == nil {
+		ss.buckets = make(map[string]*TokenBucket)
+	}
+	b, ok := ss.buckets[name]
+	if !ok {
+		b = NewTokenBucket(LimitsForProvider(name, p.IsLocal()), now)
+		ss.buckets[name] = b
+	}
+	return b
 }
 
 func (ss *SharedState) CacheHits() int64 {
@@ -159,9 +180,11 @@ func (ss *SharedState) ResetProvider(name string) {
 		clear(ss.modelDisabled)
 		clear(ss.modelCooldowns)
 		clear(ss.probeCache)
+		clear(ss.buckets)
 		return
 	}
 	lower := strings.ToLower(strings.TrimSpace(name))
+	delete(ss.buckets, lower)
 	prefix := lower + ":"
 	for k := range ss.disabled {
 		if strings.EqualFold(k, lower) {
@@ -271,6 +294,9 @@ type Options struct {
 	RedactPIIForCloud      bool
 	MaxRequestsPerRun      int
 	DailyCloudTokenBudget  int64
+	PerAttemptTimeout      time.Duration
+	MaxRateLimitWait       time.Duration
+	Sleep                  func(context.Context, time.Duration) error
 	Redactor               *redact.Redactor
 	Tracker                *bench.ThompsonTracker
 	Shared                 *SharedState
@@ -308,6 +334,7 @@ type Router struct {
 	memCache    map[string]provider.GenerateResponse
 	cacheOrder  []string
 	probeCache  map[string]probeEntry
+	buckets     map[string]*TokenBucket
 	hydrated    bool
 	reqCount    int
 	cloudTok    int64
@@ -370,12 +397,73 @@ func New(opts Options, providers ...provider.Provider) *Router {
 		order:      make([]string, 0, len(providers)),
 		memCache:   make(map[string]provider.GenerateResponse),
 		probeCache: make(map[string]probeEntry),
+		buckets:    make(map[string]*TokenBucket),
 		now:        nowFn,
 	}
 	for _, p := range providers {
 		r.Register(p)
 	}
 	return r
+}
+
+func (r *Router) bucketFor(p provider.Provider, now time.Time) *TokenBucket {
+	if r.opts.Shared != nil {
+		return r.opts.Shared.bucketFor(p, now)
+	}
+	name := strings.ToLower(strings.TrimSpace(p.Name()))
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.buckets == nil {
+		r.buckets = make(map[string]*TokenBucket)
+	}
+	b, ok := r.buckets[name]
+	if !ok {
+		b = NewTokenBucket(LimitsForProvider(name, p.IsLocal()), now)
+		r.buckets[name] = b
+	}
+	return b
+}
+
+func (r *Router) effectiveAttemptTimeout() time.Duration {
+	if r.opts.PerAttemptTimeout > 0 {
+		return r.opts.PerAttemptTimeout
+	}
+	return defaultPerAttemptTimeout
+}
+
+func (r *Router) effectiveMaxRateLimitWait() time.Duration {
+	if r.opts.MaxRateLimitWait < 0 {
+		return 0
+	}
+	if r.opts.MaxRateLimitWait > 0 {
+		return r.opts.MaxRateLimitWait
+	}
+	return defaultMaxRateLimitWait
+}
+
+func (r *Router) canWaitRateLimit() bool {
+	if r.effectiveMaxRateLimitWait() <= 0 {
+		return false
+	}
+	// Never sleep wall-clock time under a fake clock unless a Sleep hook was injected.
+	if r.opts.Now != nil && r.opts.Sleep == nil {
+		return false
+	}
+	return true
+}
+
+func (r *Router) sleep(ctx context.Context, d time.Duration) error {
+	if r.opts.Sleep != nil {
+		return r.opts.Sleep(ctx, d)
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return fmt.Errorf("rate-limit wait canceled: %w", ctx.Err())
+	case <-timer.C:
+		return nil
+	}
 }
 
 func (r *Router) effectiveBatchSize() int {
@@ -653,58 +741,157 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 		return cached, nil
 	}
 
-	candidates := r.selectRankedCandidates(ctx, req)
-	if len(candidates) == 0 {
-		err := domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "no eligible AI providers available", domain.ErrValidationFailed)
-		logRun.Warn("ai", "no eligible AI providers available", map[string]any{
-			"task":           req.Task,
-			"tier":           string(req.Tier),
-			"mode":           string(r.opts.Mode),
-			"model_scope":    string(r.opts.ModelScope),
-			"execution_mode": string(r.opts.ExecutionMode),
-		})
-		r.emitAgentEvent(AgentEvent{
-			CallID:    callID,
-			Kind:      "error",
-			Task:      req.Task,
-			Tier:      string(req.Tier),
-			Mode:      string(r.opts.Mode),
-			ErrorKind: string(domain.ErrKindValidationFailed),
-			Error:     err.Error(),
-		})
-		return provider.GenerateResponse{}, err
+	if err := ctx.Err(); err != nil {
+		return provider.GenerateResponse{}, fmt.Errorf("router canceled: %w", err)
 	}
-
 	forceCheap := req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial
-	useBatch := r.opts.ExecutionMode == domain.AIExecutionBatch &&
-		r.opts.Mode != domain.AIModePinned &&
-		!forceCheap &&
-		req.Model == "" &&
-		len(candidates) >= 2
-	if useBatch {
-		resp, err := r.generateBatch(ctx, callID, req, candidates, promptHash)
-		if err != nil {
+	freeOnly := r.opts.ModelScope == domain.AIModelScopeFree || forceCheap
+	estTokens := EstimateRequestTokens(req)
+	canWait := r.canWaitRateLimit()
+	maxWait := r.effectiveMaxRateLimitWait()
+	var lastErr error
+
+	for round := 0; round <= maxRateLimitWaitRounds; round++ {
+		if err := ctx.Err(); err != nil {
+			return provider.GenerateResponse{}, fmt.Errorf("router canceled: %w", err)
+		}
+		candidates := r.selectRankedCandidates(ctx, req)
+		if len(candidates) == 0 {
+			if canWait && round < maxRateLimitWaitRounds {
+				if wait := r.shortestCooldownWait(r.now(), freeOnly, req.Tier); wait > 0 && wait <= maxWait {
+					logRun.Info("ai", fmt.Sprintf("all providers cooling down; waiting %s before retry", wait.Round(time.Second)), map[string]any{"task": req.Task, "round": round + 1})
+					r.emitAgentEvent(AgentEvent{
+						CallID: callID,
+						Kind:   "thinking",
+						Task:   req.Task,
+						Tier:   string(req.Tier),
+						Mode:   string(r.opts.Mode),
+						Text:   fmt.Sprintf("All providers temporarily rate-limited; waiting %s before retrying...", wait.Round(time.Second)),
+					})
+					if sErr := r.sleep(ctx, wait); sErr != nil {
+						return provider.GenerateResponse{}, sErr
+					}
+					continue
+				}
+			}
+			if lastErr != nil {
+				return provider.GenerateResponse{}, fmt.Errorf("all AI providers failed: %w", lastErr)
+			}
+			err := domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "no eligible AI providers available", domain.ErrValidationFailed)
+			logRun.Warn("ai", "no eligible AI providers available", map[string]any{
+				"task":           req.Task,
+				"tier":           string(req.Tier),
+				"mode":           string(r.opts.Mode),
+				"model_scope":    string(r.opts.ModelScope),
+				"execution_mode": string(r.opts.ExecutionMode),
+			})
+			r.emitAgentEvent(AgentEvent{
+				CallID:    callID,
+				Kind:      "error",
+				Task:      req.Task,
+				Tier:      string(req.Tier),
+				Mode:      string(r.opts.Mode),
+				ErrorKind: string(domain.ErrKindValidationFailed),
+				Error:     err.Error(),
+			})
 			return provider.GenerateResponse{}, err
 		}
-		r.storeCache(ctx, promptHash, resp)
-		return resp, nil
-	}
 
-	attemptLimit := len(candidates)
-	if attemptLimit > maxSingleAttempts {
-		attemptLimit = maxSingleAttempts
-	}
-	var lastErr error
-	for idx := 0; idx < attemptLimit; idx++ {
-		cand := candidates[idx]
-		willFallback := idx < attemptLimit-1
-		resp, err := r.dispatchCandidate(ctx, callID, req, cand, promptHash, willFallback)
-		if err != nil {
-			lastErr = err
-			continue
+		useBatch := r.opts.ExecutionMode == domain.AIExecutionBatch &&
+			r.opts.Mode != domain.AIModePinned &&
+			!forceCheap &&
+			req.Model == "" &&
+			len(candidates) >= 2
+		if useBatch {
+			resp, err := r.generateBatch(ctx, callID, req, candidates, promptHash, freeOnly)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+					return provider.GenerateResponse{}, err
+				}
+				lastErr = err
+				if canWait && round < maxRateLimitWaitRounds {
+					if wait := r.shortestCooldownWait(r.now(), freeOnly, req.Tier); wait > 0 && wait <= maxWait {
+						r.emitAgentEvent(AgentEvent{
+							CallID: callID,
+							Kind:   "thinking",
+							Task:   req.Task,
+							Tier:   string(req.Tier),
+							Mode:   string(r.opts.Mode),
+							Text:   fmt.Sprintf("Batch rate-limited; waiting %s before retrying...", wait.Round(time.Second)),
+						})
+						if sErr := r.sleep(ctx, wait); sErr != nil {
+							return provider.GenerateResponse{}, sErr
+						}
+						continue
+					}
+				}
+				return provider.GenerateResponse{}, err
+			}
+			r.storeCache(ctx, promptHash, resp)
+			return resp, nil
 		}
-		r.storeCache(ctx, promptHash, resp)
-		return resp, nil
+
+		attemptLimit := len(candidates)
+		if attemptLimit > maxSingleAttempts {
+			attemptLimit = maxSingleAttempts
+		}
+		var shortestBucketWait time.Duration
+		dispatchedAny := false
+		for idx := 0; idx < attemptLimit; idx++ {
+			if err := ctx.Err(); err != nil {
+				return provider.GenerateResponse{}, fmt.Errorf("router canceled: %w", err)
+			}
+			cand := candidates[idx]
+			bucket := r.bucketFor(cand.prov, r.now())
+			wait, reason, ok := bucket.TryReserve(r.now(), estTokens)
+			if !ok {
+				if wait > 0 && (shortestBucketWait == 0 || wait < shortestBucketWait) {
+					shortestBucketWait = wait
+				}
+				logRun.Debug("ai", "skipping provider due to proactive rate limit", map[string]any{
+					"provider": cand.prov.Name(),
+					"reason":   reason,
+					"wait_ms":  wait.Milliseconds(),
+					"est_tok":  estTokens,
+				})
+				continue
+			}
+			dispatchedAny = true
+			willFallback := idx < attemptLimit-1
+			resp, err := r.dispatchCandidate(ctx, callID, req, cand, promptHash, willFallback, bucket, estTokens)
+			if err != nil {
+				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+					return provider.GenerateResponse{}, fmt.Errorf("router canceled: %w", ctx.Err())
+				}
+				lastErr = err
+				continue
+			}
+			r.storeCache(ctx, promptHash, resp)
+			return resp, nil
+		}
+
+		if !canWait || round >= maxRateLimitWaitRounds {
+			break
+		}
+		wait := shortestBucketWait
+		if cdWait := r.shortestCooldownWait(r.now(), freeOnly, req.Tier); cdWait > 0 && (wait == 0 || cdWait < wait) {
+			wait = cdWait
+		}
+		if wait <= 0 || wait > maxWait || (!dispatchedAny && wait > maxWait) {
+			break
+		}
+		logRun.Info("ai", fmt.Sprintf("all providers temporarily rate-limited; waiting %s before retry", wait.Round(time.Second)), map[string]any{"task": req.Task, "round": round + 1})
+		r.emitAgentEvent(AgentEvent{
+			CallID: callID,
+			Kind:   "thinking",
+			Task:   req.Task,
+			Tier:   string(req.Tier),
+			Mode:   string(r.opts.Mode),
+			Text:   fmt.Sprintf("All providers temporarily rate-limited; waiting %s before retrying...", wait.Round(time.Second)),
+		})
+		if sErr := r.sleep(ctx, wait); sErr != nil {
+			return provider.GenerateResponse{}, sErr
+		}
 	}
 
 	if lastErr == nil {
@@ -713,12 +900,46 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 	return provider.GenerateResponse{}, fmt.Errorf("all AI providers failed: %w", lastErr)
 }
 
-func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provider.GenerateRequest, cand modelCandidate, promptHash string, willFallback bool) (provider.GenerateResponse, error) {
+func (r *Router) shortestCooldownWait(now time.Time, freeOnly bool, tier domain.TaskTier) time.Duration {
+	isPinnedExplicit := r.opts.Mode == domain.AIModePinned && (tier != domain.TierNano || !r.opts.ForceCheapForTrivial)
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	var best time.Duration
+	for _, name := range r.order {
+		st, ok := r.states[name]
+		if !ok || st == nil || st.disabledReason != "" {
+			continue
+		}
+		p := st.prov
+		if r.opts.Mode == domain.AIModeOfflineLocalOnly && !p.IsLocal() {
+			continue
+		}
+		if !r.opts.AllowTrainingProviders && p.TrainsOnFreeTier() {
+			continue
+		}
+		if isPinnedExplicit && r.opts.PinnedProvider != "" && p.Name() != r.opts.PinnedProvider {
+			continue
+		}
+		if freeOnly && !isPinnedExplicit && p.CostTier() == "paid" {
+			continue
+		}
+		if !st.cooldownUntil.IsZero() && now.Before(st.cooldownUntil) {
+			rem := st.cooldownUntil.Sub(now)
+			if best == 0 || rem < best {
+				best = rem
+			}
+		}
+	}
+	return best
+}
+
+func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provider.GenerateRequest, cand modelCandidate, promptHash string, willFallback bool, bucket *TokenBucket, estTokens int) (provider.GenerateResponse, error) {
 	logRun := applog.FromContext(ctx)
 	p := cand.prov
 
 	// Reserve cloud request slot before dispatching to prevent concurrent budget overrun.
 	if err := r.reserveBudget(p.IsLocal()); err != nil {
+		bucket.Refund(r.now(), estTokens, true)
 		logRun.Warn("ai", "budget blocked provider candidate", map[string]any{"provider": p.Name(), "error": err.Error()})
 		return provider.GenerateResponse{}, err
 	}
@@ -788,12 +1009,31 @@ func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provi
 		}
 	}
 
-	resp, err := p.Generate(ctx, dispatchReq)
+	attemptCtx, attemptCancel := context.WithTimeout(ctx, r.effectiveAttemptTimeout())
+	defer attemptCancel()
+	resp, err := p.Generate(attemptCtx, dispatchReq)
 	if flusher != nil {
 		flusher.Flush()
 	}
 	if err != nil {
 		r.refundBudget(p.IsLocal())
+		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
+			bucket.Refund(r.now(), estTokens, true)
+			r.emitAgentEvent(AgentEvent{
+				CallID:    callID,
+				Kind:      "error",
+				Task:      req.Task,
+				Tier:      string(req.Tier),
+				Mode:      string(r.opts.Mode),
+				Provider:  p.Name(),
+				Model:     modelLabel,
+				ErrorKind: "cancelled",
+				Error:     "Stopped by user",
+			})
+			return provider.GenerateResponse{}, fmt.Errorf("%s:%s canceled: %w", p.Name(), modelLabel, ctx.Err())
+		}
+		refundReq := domain.IsKind(err, domain.ErrKindRateLimited) || domain.IsKind(err, domain.ErrKindAuthRequired) || domain.IsKind(err, domain.ErrKindRegionRefused)
+		bucket.Refund(r.now(), estTokens, refundReq)
 		if r.opts.Tracker != nil {
 			r.opts.Tracker.Observe(p.Name()+":"+modelLabel, false)
 			r.opts.Tracker.Observe(p.Name()+":auto", false)
@@ -823,6 +1063,8 @@ func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provi
 		r.handleFailure(ctx, p, dispatchReq.Model, promptHash, req.Tier, err)
 		return provider.GenerateResponse{}, fmt.Errorf("%s:%s generate: %w", p.Name(), modelLabel, err)
 	}
+
+	bucket.RecordActual(r.now(), resp.TokensIn+resp.TokensOut, estTokens)
 
 	if len(piiMap) > 0 {
 		resp.Text = redact.Restore(resp.Text, piiMap)
@@ -857,7 +1099,7 @@ func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provi
 	return resp, nil
 }
 
-func selectBatchSlice(candidates []modelCandidate, k int) (batch, backups []modelCandidate) {
+func selectBatchSlice(candidates []modelCandidate, k int, onePerProvider bool) (batch, backups []modelCandidate) {
 	if k <= 0 || k > len(candidates) {
 		k = len(candidates)
 	}
@@ -865,7 +1107,7 @@ func selectBatchSlice(candidates []modelCandidate, k int) (batch, backups []mode
 	seenProv := make(map[string]bool, k)
 	batch = make([]modelCandidate, 0, k)
 
-	// Pass 1: maximize provider diversity.
+	// Pass 1: maximize provider diversity (at most one model per provider).
 	for i, c := range candidates {
 		if len(batch) >= k {
 			break
@@ -876,27 +1118,34 @@ func selectBatchSlice(candidates []modelCandidate, k int) (batch, backups []mode
 			batch = append(batch, c)
 		}
 	}
-	// Pass 2: fill remaining slots with distinct (provider, model) pairs.
-	for i, c := range candidates {
-		if len(batch) >= k {
-			break
-		}
-		if !picked[i] {
-			picked[i] = true
-			batch = append(batch, c)
+	// Pass 2 (All mode only): fill remaining slots with distinct (provider, model) pairs.
+	if !onePerProvider {
+		for i, c := range candidates {
+			if len(batch) >= k {
+				break
+			}
+			if !picked[i] {
+				picked[i] = true
+				batch = append(batch, c)
+			}
 		}
 	}
 	for i, c := range candidates {
-		if !picked[i] {
-			backups = append(backups, c)
+		if picked[i] {
+			continue
 		}
+		if onePerProvider && seenProv[c.prov.Name()] {
+			continue
+		}
+		backups = append(backups, c)
 	}
 	return batch, backups
 }
 
-func (r *Router) generateBatch(ctx context.Context, callID string, req provider.GenerateRequest, candidates []modelCandidate, promptHash string) (provider.GenerateResponse, error) {
+func (r *Router) generateBatch(ctx context.Context, callID string, req provider.GenerateRequest, candidates []modelCandidate, promptHash string, onePerProvider bool) (provider.GenerateResponse, error) {
 	k := r.effectiveBatchSize()
-	batch, backups := selectBatchSlice(candidates, k)
+	batch, backups := selectBatchSlice(candidates, k, onePerProvider)
+	estTokens := EstimateRequestTokens(req)
 
 	type slotResult struct {
 		cand modelCandidate
@@ -931,13 +1180,30 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 		go func(idx int, initial modelCandidate) {
 			defer wg.Done()
 			subCallID := fmt.Sprintf("%s-b%d", callID, idx+1)
-			resp, err := r.dispatchCandidate(ctx, subCallID, batchReq, initial, promptHash, len(backups) > 0)
-			if err != nil {
+			bucket := r.bucketFor(initial.prov, r.now())
+			if _, _, ok := bucket.TryReserve(r.now(), estTokens); !ok {
+				if alt, hasAlt := popBackup(); hasAlt {
+					altBucket := r.bucketFor(alt.prov, r.now())
+					if _, _, aok := altBucket.TryReserve(r.now(), estTokens); aok {
+						altCallID := fmt.Sprintf("%s-b%d-r", callID, idx+1)
+						resp, err := r.dispatchCandidate(ctx, altCallID, batchReq, alt, promptHash, false, altBucket, estTokens)
+						results[idx] = slotResult{cand: alt, resp: resp, err: err}
+						return
+					}
+				}
+				results[idx] = slotResult{cand: initial, err: domain.NewError(domain.ErrKindRateLimited, "router.Batch", "rate limit window full", domain.ErrRateLimited)}
+				return
+			}
+			resp, err := r.dispatchCandidate(ctx, subCallID, batchReq, initial, promptHash, len(backups) > 0, bucket, estTokens)
+			if err != nil && ctx.Err() == nil {
 				if alt, ok := popBackup(); ok {
-					altCallID := fmt.Sprintf("%s-b%d-r", callID, idx+1)
-					resp, err = r.dispatchCandidate(ctx, altCallID, batchReq, alt, promptHash, false)
-					results[idx] = slotResult{cand: alt, resp: resp, err: err}
-					return
+					altBucket := r.bucketFor(alt.prov, r.now())
+					if _, _, aok := altBucket.TryReserve(r.now(), estTokens); aok {
+						altCallID := fmt.Sprintf("%s-b%d-r", callID, idx+1)
+						resp, err = r.dispatchCandidate(ctx, altCallID, batchReq, alt, promptHash, false, altBucket, estTokens)
+						results[idx] = slotResult{cand: alt, resp: resp, err: err}
+						return
+					}
 				}
 			}
 			results[idx] = slotResult{cand: initial, resp: resp, err: err}
@@ -945,6 +1211,9 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 	}
 	wg.Wait()
 
+	if err := ctx.Err(); err != nil {
+		return provider.GenerateResponse{}, fmt.Errorf("batch canceled: %w", err)
+	}
 	valid := make([]slotResult, 0, len(results))
 	var lastErr error
 	for _, sr := range results {
@@ -987,7 +1256,12 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 
 	synthCand := valid[0].cand
 	synthCallID := callID + "-synth"
-	synthResp, sErr := r.dispatchCandidate(ctx, synthCallID, synthReq, synthCand, promptHash, true)
+	synthEst := EstimateRequestTokens(synthReq)
+	synthBucket := r.bucketFor(synthCand.prov, r.now())
+	if _, _, ok := synthBucket.TryReserve(r.now(), synthEst); !ok {
+		return valid[0].resp, nil
+	}
+	synthResp, sErr := r.dispatchCandidate(ctx, synthCallID, synthReq, synthCand, promptHash, true, synthBucket, synthEst)
 	if sErr != nil {
 		// Fall back gracefully to the highest-ranked valid batch response.
 		applog.FromContext(ctx).Warn("ai", "batch synthesis failed, returning highest-ranked draft", map[string]any{
@@ -1232,6 +1506,10 @@ func (r *Router) selectRankedCandidates(ctx context.Context, req provider.Genera
 			return perProv[i].score > perProv[j].score
 		})
 		limit := maxModelsPerProvider
+		if freeOnly {
+			// Free mode uses at most one model per provider to protect shared rate/usage limits.
+			limit = 1
+		}
 		if limit > len(perProv) {
 			limit = len(perProv)
 		}
@@ -1467,8 +1745,10 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 			st.modelCooldowns[model] = cooldown
 			modelSpecificCooldown = true
 		}
-		if model == "" || len(st.models) <= 1 || (st.rpmRemaining != nil && *st.rpmRemaining <= 0) {
+		freeMode := r.opts.ModelScope == domain.AIModelScopeFree || (tier == domain.TierNano && r.opts.ForceCheapForTrivial)
+		if model == "" || len(st.models) <= 1 || freeMode || HasSharedFreeLimit(p.Name()) || (st.rpmRemaining != nil && *st.rpmRemaining <= 0) {
 			st.cooldownUntil = cooldown
+			modelSpecificCooldown = false
 		}
 	case domain.IsKind(err, domain.ErrKindTransport) && model != "" && (strings.Contains(errMsg, "http 404") || strings.Contains(errMsg, "http 400")):
 		cooldown = now.Add(modelBadStatusCooldown)

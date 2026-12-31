@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +19,73 @@ import (
 	"github.com/pya-h/JobMate/internal/ports"
 	"github.com/pya-h/JobMate/internal/workspace"
 )
+
+type WorkspaceSummary struct {
+	Slug         string    `json:"slug"`
+	Dir          string    `json:"dir"`
+	ConfigExists bool      `json:"config_exists"`
+	KBExists     bool      `json:"kb_exists"`
+	IsDefault    bool      `json:"is_default"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
+}
+
+// ListWorkspaces returns all valid user workspace directories under workspacesRoot.
+func (s *Service) ListWorkspaces() ([]WorkspaceSummary, error) {
+	root := s.getWorkspacesRoot()
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, fmt.Errorf("resolve workspaces root: %w", err)
+	}
+	entries, err := os.ReadDir(absRoot)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []WorkspaceSummary{}, nil
+		}
+		return nil, fmt.Errorf("read workspaces root: %w", err)
+	}
+	out := make([]WorkspaceSummary, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		slug, vErr := workspace.ValidateUserSlug(entry.Name())
+		if vErr != nil || slug != entry.Name() {
+			continue
+		}
+		ws, rErr := workspace.Resolve(absRoot, slug)
+		if rErr != nil {
+			continue
+		}
+		sum := WorkspaceSummary{
+			Slug:      slug,
+			Dir:       ws.UserDir,
+			IsDefault: slug == workspace.DefaultUserSlug,
+		}
+		if info, sErr := os.Stat(ws.ConfigFile); sErr == nil {
+			sum.ConfigExists = true
+			sum.UpdatedAt = info.ModTime().UTC()
+		}
+		if info, sErr := os.Stat(ws.KBDir); sErr == nil && info.IsDir() {
+			sum.KBExists = true
+			if info.ModTime().UTC().After(sum.UpdatedAt) {
+				sum.UpdatedAt = info.ModTime().UTC()
+			}
+		}
+		if sum.UpdatedAt.IsZero() {
+			if info, iErr := entry.Info(); iErr == nil {
+				sum.UpdatedAt = info.ModTime().UTC()
+			}
+		}
+		out = append(out, sum)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].IsDefault != out[j].IsDefault {
+			return out[i].IsDefault
+		}
+		return out[i].Slug < out[j].Slug
+	})
+	return out, nil
+}
 
 type DBHealthState string
 
@@ -93,6 +161,9 @@ type Options struct {
 	// phases (portfolio analysis, KB finalize) become no-ops. Tests set this to
 	// stay hermetic; production leaves it false.
 	DisableAIProviders bool
+	// DisableWebSearch disables outbound web search and OSINT lookups so tests
+	// remain completely hermetic without opening keep-alive connections.
+	DisableWebSearch bool
 }
 
 type Service struct {
@@ -106,6 +177,7 @@ type Service struct {
 	seams              ComputeSeams
 	catalog            CommandCatalog
 	disableAIProviders bool
+	disableWebSearch   bool
 	searchCache        *cachedSearchRouter
 
 	poolMu         sync.Mutex
@@ -149,12 +221,13 @@ func NewService(opts Options) *Service {
 		seams:              opts.Seams,
 		catalog:            opts.Catalog,
 		disableAIProviders: opts.DisableAIProviders,
+		disableWebSearch:   opts.DisableWebSearch,
 		aiShared:           make(map[string]*router.SharedState),
 		auditCache:         make(map[string]cachedAuditEntry),
 	}
 }
 
-// Close releases the shared PostgreSQL pool cached by openStoreIfAvailable.
+// Close releases the shared PostgreSQL pool and idle HTTP connections cached by the service.
 func (s *Service) Close() {
 	s.poolMu.Lock()
 	st := s.cachedStore
@@ -165,6 +238,13 @@ func (s *Service) Close() {
 	s.poolMu.Unlock()
 	if st != nil {
 		st.Close()
+	}
+	s.mu.Lock()
+	sc := s.searchCache
+	s.searchCache = nil
+	s.mu.Unlock()
+	if sc != nil && sc.router != nil {
+		sc.router.Close()
 	}
 }
 

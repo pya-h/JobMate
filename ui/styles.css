@@ -501,7 +501,7 @@ code {
   border-color: var(--border-strong);
 }
 
-.card-grid { display: grid; gap: 16px; min-width: 0; }
+.card-grid { display: grid; gap: 16px; min-width: 0; align-items: start; }
 .two-col { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .discover-split { grid-template-columns: minmax(0, 1.45fr) minmax(300px, 1fr); }
 .bundle-split { grid-template-columns: 330px minmax(0, 1fr); align-items: start; }
@@ -1987,6 +1987,21 @@ input[type="checkbox"] {
   overflow: hidden;
 }
 
+.agent-card.agent-card-filtered {
+  display: none !important;
+}
+
+.agent-modal-empty-hint {
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  border: 1px dashed var(--border);
+  text-align: center;
+}
+
+#agent-modal-tabs button {
+  white-space: nowrap;
+}
+
 /* ---------- process logs explorer ---------- */
 
 .logs-explorer {
@@ -2193,6 +2208,10 @@ input[type="checkbox"] {
 .gap-mini-btn.warn { color: var(--err); }
 
 /* ---------- collapsible cards & quick filter chips ---------- */
+
+.card[data-collapsible] {
+  align-self: start;
+}
 
 .card-collapse-btn {
   width: 28px;

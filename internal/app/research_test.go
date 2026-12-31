@@ -45,7 +45,9 @@ func TestInspectFormCachesCaptureAndReusesIt(t *testing.T) {
 		WorkspacesRoot:     root,
 		Getenv:             func(string) string { return "" },
 		DisableAIProviders: true,
+		DisableWebSearch:   true,
 	})
+	defer svc.Close()
 
 	first, err := svc.InspectForm(context.Background(), "tester", srv.URL, FormInspectOptions{
 		JobID:      "job-cache-1",
@@ -107,7 +109,8 @@ func TestCouncilWrappersRedactPII(t *testing.T) {
 	cfg := config.Default()
 	cfg.Privacy.RedactPIIForCloud = true
 	id := domain.Identity{FullName: "Jordan Test", Email: "jordan@example.test"}
-	svc := NewService(Options{WorkspacesRoot: t.TempDir(), Getenv: func(string) string { return "" }})
+	svc := NewService(Options{WorkspacesRoot: t.TempDir(), Getenv: func(string) string { return "" }, DisableAIProviders: true, DisableWebSearch: true})
+	defer svc.Close()
 
 	p1 := &capturingCloudProv{name: "cloud-a", reply: "ELIGIBLE: yes"}
 	p2 := &capturingCloudProv{name: "cloud-b", reply: "ELIGIBLE: no"}

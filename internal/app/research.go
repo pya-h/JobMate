@@ -316,6 +316,9 @@ func (s *Service) resetSearchRouterDisabled() {
 }
 
 func (s *Service) buildSearchRouter(cfg config.Config) *search.Router {
+	if s.disableWebSearch {
+		return search.NewRouter(search.Options{})
+	}
 	offlineLocal := cfg.AI.Mode == domain.AIModeOfflineLocalOnly
 	searx := strings.TrimSpace(cfg.Search.SearXNGURL)
 	serper := strings.TrimSpace(s.getenv(cfg.Search.SerperAPIKeyEnv))

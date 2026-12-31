@@ -26,16 +26,15 @@ import (
 // an unbounded token sink during collection.
 const (
 	kbFinalizeMaxFileBatches = 6
-	kbFinalizeFileBatchChars = 16000
+	kbFinalizeFileBatchChars = 12000
 	kbFinalizeMaxQuestions   = 10
 	kbFinalizeMaxProjects    = 16
 	kbFinalizeMaxParseIssues = 10
-	// kbFinalizeCallTimeout bounds a single AI call; the provider HTTP client
-	// already caps attempts, but the router can retry, so the phase enforces
-	// its own deadline to keep collection responsive.
-	kbFinalizeCallTimeout = 90 * time.Second
+	// kbFinalizeCallTimeout bounds a single AI call across router fallbacks;
+	// individual provider attempts are governed by per-attempt and stream-idle timeouts.
+	kbFinalizeCallTimeout = 4 * time.Minute
 	// kbFinalizeTotalTimeout caps the whole finalize phase (all calls).
-	kbFinalizeTotalTimeout = 5 * time.Minute
+	kbFinalizeTotalTimeout = 10 * time.Minute
 	kbFinalizeStateFile    = "kb_finalize_state.json"
 )
 
@@ -257,6 +256,10 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 	}
 	totalSteps := len(batches) + 1
 	for i, batch := range batches {
+		if ctx.Err() != nil {
+			errs = append(errs, ctx.Err())
+			break
+		}
 		label := kbBatchLabel(batch)
 		s.emitEvent(Event{
 			Kind:      EventProgress,
@@ -293,6 +296,9 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 
 	// Pass 2: analyze and finalize the parsed data itself, now carrying the
 	// identity recovered from the raw files.
+	if ctx.Err() != nil {
+		return false, fmt.Errorf("kb finalize canceled: %w", ctx.Err())
+	}
 	s.emitEvent(Event{
 		Kind:      EventProgress,
 		Stage:     "collect",

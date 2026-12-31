@@ -911,3 +911,70 @@ LinkedIn:
 		t.Fatalf("expected Ada Lovelace in synced profile.md, got:\n%s", text)
 	}
 }
+
+func TestUpsertAutoMinedMergesAdditively(t *testing.T) {
+	kbDir := t.TempDir()
+	p1 := domain.ProudProject{
+		Title:                  "StreamEngine",
+		RepoURL:                "https://github.com/alice/stream",
+		Summary:                "Low-latency stream ingestion service written in Go with bounded worker pools.",
+		Stack:                  []string{"Go", "PostgreSQL"},
+		ArchitectureHighlights: []string{"Lock-free ring buffer"},
+		ImpactMetrics:          []string{"Cut p99 latency by 40%"},
+		Status:                 domain.ItemAutoMined,
+	}
+	if _, _, err := kb.UpsertProudProjectFile(kbDir, p1); err != nil {
+		t.Fatalf("first upsert project: %v", err)
+	}
+	p2 := domain.ProudProject{
+		Title:                  "StreamEngine",
+		RepoURL:                "https://github.com/alice/stream",
+		Summary:                "Stream service.",
+		Stack:                  []string{"go", "Kafka"},
+		ArchitectureHighlights: []string{"Backpressure controller"},
+		ImpactMetrics:          []string{"Sustained 50k msg/s"},
+		Status:                 domain.ItemAutoMined,
+	}
+	savedProj, changed, err := kb.UpsertProudProjectFile(kbDir, p2)
+	if err != nil || !changed {
+		t.Fatalf("second upsert project: changed=%t err=%v", changed, err)
+	}
+	if len(savedProj.Stack) != 3 || len(savedProj.ArchitectureHighlights) != 2 || len(savedProj.ImpactMetrics) != 2 {
+		t.Fatalf("expected additive merged slices, got %+v", savedProj)
+	}
+	if !strings.Contains(savedProj.Summary, "bounded worker pools") {
+		t.Fatalf("expected richer prior summary preserved, got %q", savedProj.Summary)
+	}
+
+	s1 := domain.SolvedProblem{
+		Title:                "Lost Wakeup",
+		ProjectRef:           "alice/stream",
+		CommitSHA:            "deadbeef1234",
+		Symptom:              "Workers hung with queued tasks.",
+		RootCause:            "Signal fired outside mutex.",
+		SolutionAndTradeoffs: "Moved Broadcast inside critical section.",
+		Tags:                 []string{"concurrency"},
+		Status:               domain.ItemAutoMined,
+	}
+	if _, _, err := kb.UpsertSolvedProblemFile(kbDir, s1); err != nil {
+		t.Fatalf("first upsert problem: %v", err)
+	}
+	s2 := domain.SolvedProblem{
+		Title:      "Lost Wakeup",
+		ProjectRef: "alice/stream",
+		CommitSHA:  "deadbeef1234",
+		Impact:     "Zero hangs across 30-day soak test.",
+		Tags:       []string{"mutex", "CONCURRENCY"},
+		Status:     domain.ItemAutoMined,
+	}
+	savedProb, changed, err := kb.UpsertSolvedProblemFile(kbDir, s2)
+	if err != nil || !changed {
+		t.Fatalf("second upsert problem: changed=%t err=%v", changed, err)
+	}
+	if savedProb.Symptom == "" || savedProb.RootCause == "" || savedProb.SolutionAndTradeoffs == "" || savedProb.Impact == "" {
+		t.Fatalf("expected prior fields preserved and new impact added, got %+v", savedProb)
+	}
+	if len(savedProb.Tags) != 2 {
+		t.Fatalf("expected deduplicated merged tags [concurrency mutex], got %v", savedProb.Tags)
+	}
+}

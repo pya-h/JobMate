@@ -685,3 +685,67 @@ func TestSecurityHostCSPPayloadAndUnknownFields(t *testing.T) {
 		t.Fatalf("expected 400 for escaping pack file_path, got %d %s", packRec.Code, packRec.Body.String())
 	}
 }
+
+func TestWorkspacesOperationsCancelAgentStopAndAsyncCollect(t *testing.T) {
+	root := t.TempDir()
+	svc := newTestService(t, root)
+	srv, err := NewServer(svc, ServerConfig{Host: DefaultHost, Port: DefaultPort, DefaultUserSlug: "default"}, ui.Assets)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Initialize named independent workspace via JSON body.
+	initReq := loopbackRequest(http.MethodPost, "/api/v1/init", bytes.NewBufferString(`{"name":"work-profile"}`))
+	initReq.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, initReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("named init failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// List workspaces returns work-profile.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, loopbackRequest(http.MethodGet, "/api/v1/workspaces", nil))
+	var wsResp struct {
+		Workspaces []app.WorkspaceSummary `json:"workspaces"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &wsResp) != nil || len(wsResp.Workspaces) != 1 || wsResp.Workspaces[0].Slug != "work-profile" {
+		t.Fatalf("unexpected workspaces response: %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Async KB collect returns 202 with op_id.
+	colReq := loopbackRequest(http.MethodPost, "/api/v1/kb/collect?user=work-profile", bytes.NewBufferString(`{"async":true}`))
+	colReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, colReq)
+	var colResp map[string]any
+	if rec.Code != http.StatusAccepted || json.Unmarshal(rec.Body.Bytes(), &colResp) != nil || colResp["op_id"] == "" || colResp["op_id"] == nil {
+		t.Fatalf("expected 202 with op_id from async collect, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// List operations + cancel endpoint + agent stop endpoint respond cleanly.
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, loopbackRequest(http.MethodGet, "/api/v1/operations?user=work-profile", nil))
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"operations"`) {
+		t.Fatalf("unexpected operations response: %d %s", rec.Code, rec.Body.String())
+	}
+
+	cancelReq := loopbackRequest(http.MethodPost, "/api/v1/operations/cancel?user=work-profile", bytes.NewBufferString(`{"all":true}`))
+	cancelReq.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, cancelReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("cancel operations failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	stopReq := loopbackRequest(http.MethodPost, "/api/v1/agent/stop?user=work-profile", nil)
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, stopReq)
+	var stopResp struct {
+		Stopped bool `json:"stopped"`
+	}
+	if rec.Code != http.StatusOK || json.Unmarshal(rec.Body.Bytes(), &stopResp) != nil || !stopResp.Stopped {
+		t.Fatalf("agent stop failed: %d %s", rec.Code, rec.Body.String())
+	}
+}

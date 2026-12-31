@@ -441,20 +441,36 @@ func TestFreeVsAllModelScopeAndPerModelCooldown(t *testing.T) {
 		},
 	}
 
-	// Free mode must exclude paid provider and paid OpenRouter model, and fall back from 429'd free 70b to free 32b.
+	pBackupFree := &catalogMockProv{
+		mockProv: mockProv{
+			name: "groq", costTier: "cloud_free",
+			fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+				return provider.GenerateResponse{Text: "groq:" + req.Model, Provider: "groq", Model: req.Model}, nil
+			},
+		},
+		models: []provider.ModelInfo{
+			{ID: "llama-3.1-8b-instant", Provider: "groq", IsFree: true, ContextWindow: 32768},
+		},
+	}
+
+	// Free mode must pick at most one model per provider: after OpenRouter hits 429,
+	// it must NOT hammer OpenRouter's second free model and must fail over to Groq.
 	rtFree := router.New(router.Options{
 		Mode:                   domain.AIModeAuto,
 		ModelScope:             domain.AIModelScopeFree,
 		ExecutionMode:          domain.AIExecutionSingle,
 		AutoDiscoverFreeModels: true,
 		Now:                    func() time.Time { return now },
-	}, pPaid, pMixed)
+	}, pPaid, pMixed, pBackupFree)
 	resp, err := rtFree.Generate(ctx, provider.GenerateRequest{Tier: domain.TierDeep, Prompt: "hard task"})
 	if err != nil {
 		t.Fatalf("free Generate: %v", err)
 	}
-	if resp.Provider != "openrouter" || resp.Model != "qwen/qwen2.5-coder-32b-instruct:free" {
-		t.Fatalf("expected fallback to second free model, got %s:%s", resp.Provider, resp.Model)
+	if resp.Provider != "groq" || resp.Model != "llama-3.1-8b-instant" {
+		t.Fatalf("expected failover to distinct free provider groq, got %s:%s", resp.Provider, resp.Model)
+	}
+	if pMixed.calls != 1 {
+		t.Fatalf("expected at most 1 call to openrouter in free mode, got %d", pMixed.calls)
 	}
 	if pPaid.calls != 0 {
 		t.Fatalf("paid provider must never be called in free mode, calls=%d", pPaid.calls)
@@ -577,5 +593,125 @@ func TestSharedStatePromptCacheDoesNotCollideAcrossSingleProviderRouters(t *test
 	}
 	if resA.Text != "reply-a" || resB.Text != "reply-b" {
 		t.Fatalf("cache collision across single-provider routers: A=%q B=%q", resA.Text, resB.Text)
+	}
+}
+
+func TestFreeModeBatchStrictOneModelPerProvider(t *testing.T) {
+	ctx := context.Background()
+	now := testkit.FixedUTC
+	p1 := &catalogMockProv{
+		mockProv: mockProv{
+			name: "p1", costTier: "cloud_free",
+			fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+				return provider.GenerateResponse{Text: "only-p1", Provider: "p1", Model: req.Model}, nil
+			},
+		},
+		models: []provider.ModelInfo{
+			{ID: "p1-70b-free", Provider: "p1", IsFree: true, ContextWindow: 128000},
+			{ID: "p1-32b-free", Provider: "p1", IsFree: true, ContextWindow: 64000},
+			{ID: "p1-8b-free", Provider: "p1", IsFree: true, ContextWindow: 32000},
+		},
+	}
+
+	rt := router.New(router.Options{
+		Mode:                   domain.AIModeAuto,
+		ModelScope:             domain.AIModelScopeFree,
+		ExecutionMode:          domain.AIExecutionBatch,
+		BatchSize:              3,
+		AutoDiscoverFreeModels: true,
+		Now:                    func() time.Time { return now },
+	}, p1)
+	resp, err := rt.Generate(ctx, provider.GenerateRequest{Tier: domain.TierDeep, Prompt: "single provider free batch"})
+	if err != nil {
+		t.Fatalf("Generate: %v", err)
+	}
+	if resp.Text != "only-p1" || p1.calls != 1 {
+		t.Fatalf("expected exactly 1 call to p1 in free mode even with batch=3, got text=%q calls=%d", resp.Text, p1.calls)
+	}
+}
+
+func TestRateLimitWaitAndRetryAndCancel(t *testing.T) {
+	now := testkit.FixedUTC
+	attempts := 0
+	p := &mockProv{
+		name: "groq", costTier: "cloud_free",
+		fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+			attempts++
+			if attempts == 1 {
+				return provider.GenerateResponse{}, domain.NewError(domain.ErrKindRateLimited, "groq", "429", domain.ErrRateLimited).WithRetryAfter(3 * time.Second)
+			}
+			return provider.GenerateResponse{Text: "recovered", Provider: "groq", Model: req.Model}, nil
+		},
+	}
+	slept := make([]time.Duration, 0, 1)
+	rt := router.New(router.Options{
+		Mode:             domain.AIModeAuto,
+		ModelScope:       domain.AIModelScopeFree,
+		MaxRateLimitWait: 10 * time.Second,
+		Now:              func() time.Time { return now },
+		Sleep: func(_ context.Context, d time.Duration) error {
+			slept = append(slept, d)
+			now = now.Add(d)
+			return nil
+		},
+	}, p)
+	resp, err := rt.Generate(context.Background(), provider.GenerateRequest{Tier: domain.TierStandard, Prompt: "wait test"})
+	if err != nil {
+		t.Fatalf("expected recovery after rate-limit wait, got %v", err)
+	}
+	if resp.Text != "recovered" || attempts != 2 || len(slept) != 1 || slept[0] != 3*time.Second {
+		t.Fatalf("unexpected recovery state: text=%q attempts=%d slept=%v", resp.Text, attempts, slept)
+	}
+
+	// Cancel during wait aborts immediately.
+	cctx, cancel := context.WithCancel(context.Background())
+	p2 := &mockProv{
+		name: "openrouter", costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{}, domain.NewError(domain.ErrKindRateLimited, "or", "429", domain.ErrRateLimited).WithRetryAfter(5 * time.Second)
+		},
+	}
+	rtCancel := router.New(router.Options{
+		Mode:             domain.AIModeAuto,
+		ModelScope:       domain.AIModelScopeFree,
+		MaxRateLimitWait: 10 * time.Second,
+		Now:              func() time.Time { return now },
+		Sleep: func(ctx context.Context, _ time.Duration) error {
+			cancel()
+			return ctx.Err()
+		},
+	}, p2)
+	if _, err := rtCancel.Generate(cctx, provider.GenerateRequest{Tier: domain.TierStandard, Prompt: "cancel test"}); err == nil {
+		t.Fatal("expected cancellation error during rate-limit wait")
+	}
+}
+
+func TestGroqOversizedRequestSkippedProactively(t *testing.T) {
+	now := testkit.FixedUTC
+	pGroq := &mockProv{
+		name: "groq", costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			t.Fatal("groq must be skipped proactively when estimated tokens exceed 8000 TPM")
+			return provider.GenerateResponse{}, nil
+		},
+	}
+	pCF := &mockProv{
+		name: "cloudflare", costTier: "cloud_free",
+		fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "cf-ok", Provider: "cloudflare", Model: req.Model}, nil
+		},
+	}
+	rt := router.New(router.Options{
+		Mode:       domain.AIModeAuto,
+		ModelScope: domain.AIModelScopeFree,
+		Now:        func() time.Time { return now },
+	}, pGroq, pCF)
+	bigPrompt := strings.Repeat("a", 36000) // ~9000 tokens > Groq 8000 TPM
+	resp, err := rt.Generate(context.Background(), provider.GenerateRequest{Tier: domain.TierStandard, Prompt: bigPrompt})
+	if err != nil {
+		t.Fatalf("expected failover to cloudflare, got %v", err)
+	}
+	if resp.Provider != "cloudflare" || pGroq.calls != 0 {
+		t.Fatalf("unexpected provider=%s groqCalls=%d", resp.Provider, pGroq.calls)
 	}
 }

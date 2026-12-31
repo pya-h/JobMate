@@ -95,7 +95,9 @@ func TestProcessJobURLAndAuditEndToEnd(t *testing.T) {
 		Seams:              app.ComputeSeams{KBChunkParser: compute.NewKBChunkParser()},
 		Getenv:             func(string) string { return "" },
 		DisableAIProviders: true,
+		DisableWebSearch:   true,
 	})
+	defer svc.Close()
 	if _, err := svc.InitWorkspace(context.Background(), "dev"); err != nil {
 		t.Fatalf("InitWorkspace: %v", err)
 	}
@@ -192,7 +194,9 @@ func TestProcessJobURLSnowballsATSCapturesFormAndReturnsProvenance(t *testing.T)
 		Seams:              app.ComputeSeams{KBChunkParser: compute.NewKBChunkParser()},
 		Getenv:             func(string) string { return "" },
 		DisableAIProviders: true,
+		DisableWebSearch:   true,
 	})
+	defer svc.Close()
 	if _, err := svc.InitWorkspace(context.Background(), "snow"); err != nil {
 		t.Fatalf("InitWorkspace: %v", err)
 	}

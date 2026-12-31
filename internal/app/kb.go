@@ -180,11 +180,37 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 	}
 
 	logRun.Info("compile", "compiling knowledge base documents", map[string]any{"kb_dir": ws.KBDir})
+	s.emitEvent(Event{
+		Kind:      EventProgress,
+		Stage:     "collect",
+		Message:   "Scanning and compiling KB documents...",
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"phase": "start", "current": 0, "total": 5},
+	})
 	res, err := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser)
 	if err != nil {
 		logRun.Error("compile", "kb compile failed", err, nil)
 		return CollectSummary{}, fmt.Errorf("compile kb: %w", err)
 	}
+	if err := ctx.Err(); err != nil {
+		return CollectSummary{}, fmt.Errorf("collect canceled: %w", err)
+	}
+	s.emitEvent(Event{
+		Kind:      EventProgress,
+		Stage:     "collect",
+		Message:   fmt.Sprintf("Compiled %d file(s) (%d chunks, %d reparsed)", res.FilesScanned, res.ChunksTotal, res.ChunksReparsed),
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+		Data: map[string]any{
+			"phase":           "compile",
+			"current":         1,
+			"total":           5,
+			"files_scanned":   res.FilesScanned,
+			"chunks_total":    res.ChunksTotal,
+			"chunks_reparsed": res.ChunksReparsed,
+		},
+	})
 	logRun.Info("compile", "compiled KB", map[string]any{
 		"files_scanned":   res.FilesScanned,
 		"files_rehashed":  res.FilesRehashed,
@@ -199,7 +225,13 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 	// AI final-analysis phase runs only on explicit collection/upload passes,
 	// never during incremental post-mutation syncs like add-fact or project edits.
 	if runAIFinalize {
+		if err := ctx.Err(); err != nil {
+			return CollectSummary{}, fmt.Errorf("collect canceled: %w", err)
+		}
 		applied, aErr := s.finalizeKBWithAI(ctx, ws, cfg, st, userID, res)
+		if ctx.Err() != nil {
+			return CollectSummary{}, fmt.Errorf("collect canceled: %w", ctx.Err())
+		}
 		if aErr != nil {
 			logRun.Warn("ai_finalize", "ai kb finalize incomplete", map[string]any{"error": aErr.Error()})
 			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("ai kb finalize incomplete: %v", aErr))
@@ -246,6 +278,17 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 	needsDBSync := !res.WarmLoad || readTrimmedFile(markerPath) != compiledHash
 
 	if needsDBSync {
+		if err := ctx.Err(); err != nil {
+			return summary, fmt.Errorf("collect canceled: %w", err)
+		}
+		s.emitEvent(Event{
+			Kind:      EventProgress,
+			Stage:     "collect",
+			Message:   "Syncing profile, answer bank, and portfolio...",
+			UserSlug:  ws.UserSlug,
+			Timestamp: time.Now().UTC(),
+			Data:      map[string]any{"phase": "sync", "current": 4, "total": 5},
+		})
 		owned := false
 		if st == nil && !dbChecked {
 			var dbErr error
@@ -330,11 +373,22 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 	}
 
 	if allowAutoMine && !res.WarmLoad && miner.HasLinks(res.Compiled.Identity.Links) {
+		if err := ctx.Err(); err != nil {
+			return summary, fmt.Errorf("collect canceled: %w", err)
+		}
 		mst, mErr := miner.LoadState(ws.StateDir)
 		if mErr != nil {
 			logRun.Warn("auto_mine", "load miner state failed; skipping auto-mine", map[string]any{"error": mErr.Error()})
 		} else if mst.LinksHash != miner.LinksHash(res.Compiled.Identity.Links) {
 			logRun.Info("auto_mine", "identity links changed; starting portfolio mining", nil)
+			s.emitEvent(Event{
+				Kind:      EventProgress,
+				Stage:     "collect",
+				Message:   "Identity links changed; mining portfolio repositories...",
+				UserSlug:  ws.UserSlug,
+				Timestamp: time.Now().UTC(),
+				Data:      map[string]any{"phase": "auto_mine", "current": 4, "total": 5},
+			})
 			if _, mineErr := s.minePortfolioInternal(ctx, ws.UserSlug, true, true, st, userID); mineErr != nil {
 				logRun.Warn("auto_mine", "auto-mine skipped", map[string]any{"error": mineErr.Error()})
 				s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("auto-mine skipped: %v", mineErr))
@@ -349,6 +403,20 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 		Message:   fmt.Sprintf("compiled %d files (%d reused, %d reparsed, warm=%v) in %dms", summary.FilesScanned, summary.ChunksReused, summary.ChunksReparsed, summary.WarmLoad, summary.DurationMs),
 		UserSlug:  ws.UserSlug,
 		Timestamp: time.Now().UTC(),
+		Data: map[string]any{
+			"phase":              "done",
+			"operation":          "collect",
+			"current":            5,
+			"total":              5,
+			"files_scanned":      summary.FilesScanned,
+			"files_rehashed":     summary.FilesRehashed,
+			"chunks_total":       summary.ChunksTotal,
+			"chunks_reused":      summary.ChunksReused,
+			"chunks_reparsed":    summary.ChunksReparsed,
+			"warm_load":          summary.WarmLoad,
+			"answer_bank_synced": summary.AnswerBankSync,
+			"duration_ms":        summary.DurationMs,
+		},
 	})
 	return summary, nil
 }
