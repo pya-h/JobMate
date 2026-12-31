@@ -130,10 +130,24 @@ func (p *OpenAICompat) modelsEndpoint() string {
 		return base + "/api/tags"
 	case DialectGitHubModels:
 		return "https://models.github.ai/catalog/models"
-	case DialectOpenAICompat, DialectOpenRouter, DialectCloudflare:
+	case DialectCloudflare:
+		if p.cfg.AccountID != "" {
+			return fmt.Sprintf("https://api.cloudflare.com/client/v4/accounts/%s/ai/models/search?task=Text+Generation", p.cfg.AccountID)
+		}
+		if strings.Contains(p.cfg.BaseURL, "/ai/v1") {
+			return strings.Replace(p.cfg.BaseURL, "/ai/v1", "/ai/models/search?task=Text+Generation", 1)
+		}
+		return p.cfg.BaseURL + "/models"
+	case DialectOpenAICompat, DialectOpenRouter:
 		return p.cfg.BaseURL + "/models"
 	}
 	return p.cfg.BaseURL + "/models"
+}
+
+var defaultCloudflareFreeModels = []string{
+	"@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+	"@cf/qwen/qwen2.5-coder-32b-instruct",
+	"@cf/meta/llama-3.1-8b-instruct",
 }
 
 func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
@@ -155,18 +169,35 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 		return nil, readErr
 	}
 	if resp.StatusCode >= 400 {
-		return nil, classifyHTTPError(p.cfg.Name+".ListModels", resp, body)
+		httpErr := classifyHTTPError(p.cfg.Name+".ListModels", resp, body)
+		// Only fall back to curated Cloudflare models when the failure is not an auth/region refusal.
+		if p.cfg.Dialect == DialectCloudflare &&
+			!domain.IsKind(httpErr, domain.ErrKindAuthRequired) &&
+			!domain.IsKind(httpErr, domain.ErrKindRegionRefused) {
+			models := p.cloudflareFallbackModels()
+			p.mu.Lock()
+			p.cachedModels = append([]ModelInfo(nil), models...)
+			p.modelsLoaded = true
+			p.modelsRetryAfterAt = time.Time{}
+			p.mu.Unlock()
+			return models, nil
+		}
+		return nil, httpErr
 	}
 
 	models := parseModelsBody(p.cfg.Name, p.cfg.Dialect, p.cfg.CostTier, body)
+	if p.cfg.Dialect == DialectCloudflare && len(models) == 0 {
+		models = p.cloudflareFallbackModels()
+	}
 	seen := make(map[string]bool, len(models))
 	for _, m := range models {
 		seen[m.ID] = true
 	}
-	extraFree := p.cfg.Local || p.cfg.CostTier == "local_free"
 	for _, extra := range p.cfg.ExtraModels {
 		if extra != "" && !seen[extra] {
 			seen[extra] = true
+			extraFree := p.cfg.Local || p.cfg.CostTier == "local_free" ||
+				(p.cfg.CostTier != "paid" && (p.cfg.Dialect != DialectOpenRouter || strings.HasSuffix(extra, ":free") || extra == "openrouter/free"))
 			models = append(models, ModelInfo{ID: extra, Provider: p.cfg.Name, IsFree: extraFree})
 		}
 	}
@@ -176,6 +207,25 @@ func (p *OpenAICompat) ListModels(ctx context.Context) ([]ModelInfo, error) {
 	p.modelsRetryAfterAt = time.Time{}
 	p.mu.Unlock()
 	return models, nil
+}
+
+func (p *OpenAICompat) cloudflareFallbackModels() []ModelInfo {
+	isFree := p.cfg.CostTier != "paid"
+	out := make([]ModelInfo, 0, len(defaultCloudflareFreeModels)+len(p.cfg.ExtraModels))
+	seen := make(map[string]bool, len(defaultCloudflareFreeModels))
+	for _, id := range defaultCloudflareFreeModels {
+		if !seen[id] {
+			seen[id] = true
+			out = append(out, ModelInfo{ID: id, Provider: p.cfg.Name, IsFree: isFree})
+		}
+	}
+	for _, extra := range p.cfg.ExtraModels {
+		if extra != "" && !seen[extra] {
+			seen[extra] = true
+			out = append(out, ModelInfo{ID: extra, Provider: p.cfg.Name, IsFree: isFree})
+		}
+	}
+	return out
 }
 
 func (p *OpenAICompat) resolveDefaultModel(ctx context.Context) string {
@@ -239,7 +289,7 @@ func parseModelsBody(provName string, dialect Dialect, costTier string, body []b
 		}
 		if json.Unmarshal(body, &doc) == nil {
 			for _, m := range doc.Models {
-				if m.Name != "" {
+				if m.Name != "" && IsChatModel(m.Name) {
 					out = append(out, ModelInfo{ID: m.Name, Provider: provName, IsFree: true})
 				}
 			}
@@ -250,12 +300,42 @@ func parseModelsBody(provName string, dialect Dialect, costTier string, body []b
 		}
 		if json.Unmarshal(body, &items) == nil {
 			for _, m := range items {
-				if m.ID != "" {
+				if m.ID != "" && IsChatModel(m.ID) {
 					out = append(out, ModelInfo{ID: m.ID, Provider: provName, IsFree: true})
 				}
 			}
 		}
-	case DialectOpenAICompat, DialectOpenRouter, DialectCloudflare:
+	case DialectCloudflare:
+		var cfDoc struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			Result []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"result"`
+		}
+		if json.Unmarshal(body, &cfDoc) == nil {
+			seen := make(map[string]bool)
+			isFree := costTier != "paid"
+			for _, m := range cfDoc.Data {
+				if m.ID != "" && IsChatModel(m.ID) && !seen[m.ID] {
+					seen[m.ID] = true
+					out = append(out, ModelInfo{ID: m.ID, Provider: provName, IsFree: isFree})
+				}
+			}
+			for _, m := range cfDoc.Result {
+				id := strings.TrimSpace(m.Name)
+				if id == "" {
+					id = strings.TrimSpace(m.ID)
+				}
+				if id != "" && IsChatModel(id) && !seen[id] {
+					seen[id] = true
+					out = append(out, ModelInfo{ID: id, Provider: provName, IsFree: isFree})
+				}
+			}
+		}
+	case DialectOpenAICompat, DialectOpenRouter:
 		var doc struct {
 			Data []struct {
 				ID            string `json:"id"`
@@ -268,12 +348,13 @@ func parseModelsBody(provName string, dialect Dialect, costTier string, body []b
 		}
 		if json.Unmarshal(body, &doc) == nil {
 			for _, m := range doc.Data {
-				if m.ID == "" {
+				if m.ID == "" || !IsChatModel(m.ID) {
 					continue
 				}
 				isFree := costTier != "paid" && dialect != DialectOpenRouter
 				if dialect == DialectOpenRouter {
-					isFree = strings.HasSuffix(m.ID, ":free") ||
+					isFree = m.ID == "openrouter/free" ||
+						strings.HasSuffix(m.ID, ":free") ||
 						(m.Pricing != nil && isZeroPrice(m.Pricing.Prompt) && isZeroPrice(m.Pricing.Completion))
 				}
 				out = append(out, ModelInfo{
@@ -791,6 +872,8 @@ func classifyHTTPError(op string, resp *http.Response, body []byte) error {
 		snippet = snippet[:200]
 	}
 	switch resp.StatusCode {
+	case http.StatusPaymentRequired:
+		return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http 402 payment/credits required: %s", snippet), domain.ErrRateLimited)
 	case http.StatusTooManyRequests:
 		snap := parseRateLimitHeaders(resp.Header)
 		return domain.NewError(domain.ErrKindRateLimited, op, fmt.Sprintf("http 429: %s", snippet), domain.ErrRateLimited).WithRetryAfter(snap.RetryAfter)

@@ -171,6 +171,20 @@ const (
 	AIModeOfflineLocalOnly AIMode = "offline_local_only"
 )
 
+type AIModelScope string
+
+const (
+	AIModelScopeFree AIModelScope = "free"
+	AIModelScopeAll  AIModelScope = "all"
+)
+
+type AIExecutionMode string
+
+const (
+	AIExecutionSingle AIExecutionMode = "single"
+	AIExecutionBatch  AIExecutionMode = "batch"
+)
+
 type CouncilTrigger string
 
 const (

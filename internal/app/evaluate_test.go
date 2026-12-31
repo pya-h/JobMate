@@ -16,7 +16,7 @@ import (
 
 func TestEvaluateWhyAndDigestOver220Jobs(t *testing.T) {
 	tmp := t.TempDir()
-	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }})
+	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }, DisableAIProviders: true})
 	if _, err := svc.InitWorkspace(context.Background(), "eval-user"); err != nil {
 		t.Fatalf("InitWorkspace: %v", err)
 	}

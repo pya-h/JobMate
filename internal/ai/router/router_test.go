@@ -218,9 +218,9 @@ func TestRetryAfterHydrationAndPinnedModelDownshift(t *testing.T) {
 				TokensUsedDay: 500,
 				ResetAt:       &futureReset,
 			},
-			"groq:free-m": {
+			"groq:groq-free": {
 				Provider:      "groq",
-				Model:         "free-m",
+				Model:         "groq-free",
 				RPDUsedToday:  2,
 				TokensUsedDay: 100,
 				CooldownUntil: &cdUntil,
@@ -392,5 +392,190 @@ func TestQuotaHydrationDisabledReasonRPMOrderingAndLazyDiscovery(t *testing.T) {
 	}
 	if reason, dis := rt.IsDisabled("blocked-hydrated"); !dis || reason != "region refused earlier" {
 		t.Fatalf("expected hydrated disabledReason, got dis=%v reason=%q", dis, reason)
+	}
+}
+
+type catalogMockProv struct {
+	mockProv
+	models  []provider.ModelInfo
+	baseURL string
+}
+
+func (c *catalogMockProv) ListModels(context.Context) ([]provider.ModelInfo, error) {
+	return c.models, nil
+}
+
+func (c *catalogMockProv) BaseURL() string {
+	return c.baseURL
+}
+
+func TestFreeVsAllModelScopeAndPerModelCooldown(t *testing.T) {
+	ctx := context.Background()
+	now := testkit.FixedUTC
+
+	pPaid := &catalogMockProv{
+		mockProv: mockProv{
+			name: "openai", costTier: "paid",
+			fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+				return provider.GenerateResponse{Text: "paid:" + req.Model, Provider: "openai", Model: req.Model}, nil
+			},
+		},
+		models: []provider.ModelInfo{
+			{ID: "gpt-4.1-pro", Provider: "openai", IsFree: false, ContextWindow: 128000},
+		},
+	}
+	pMixed := &catalogMockProv{
+		mockProv: mockProv{
+			name: "openrouter", costTier: "cloud_free",
+			fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+				if req.Model == "meta/llama-3.3-70b-instruct:free" {
+					return provider.GenerateResponse{}, domain.NewError(domain.ErrKindRateLimited, "mock", "429", domain.ErrRateLimited).WithRetryAfter(30 * time.Second)
+				}
+				return provider.GenerateResponse{Text: "or:" + req.Model, Provider: "openrouter", Model: req.Model}, nil
+			},
+		},
+		models: []provider.ModelInfo{
+			{ID: "anthropic/claude-opus-4", Provider: "openrouter", IsFree: false, ContextWindow: 200000},
+			{ID: "meta/llama-3.3-70b-instruct:free", Provider: "openrouter", IsFree: true, ContextWindow: 128000},
+			{ID: "qwen/qwen2.5-coder-32b-instruct:free", Provider: "openrouter", IsFree: true, ContextWindow: 32768},
+		},
+	}
+
+	// Free mode must exclude paid provider and paid OpenRouter model, and fall back from 429'd free 70b to free 32b.
+	rtFree := router.New(router.Options{
+		Mode:                   domain.AIModeAuto,
+		ModelScope:             domain.AIModelScopeFree,
+		ExecutionMode:          domain.AIExecutionSingle,
+		AutoDiscoverFreeModels: true,
+		Now:                    func() time.Time { return now },
+	}, pPaid, pMixed)
+	resp, err := rtFree.Generate(ctx, provider.GenerateRequest{Tier: domain.TierDeep, Prompt: "hard task"})
+	if err != nil {
+		t.Fatalf("free Generate: %v", err)
+	}
+	if resp.Provider != "openrouter" || resp.Model != "qwen/qwen2.5-coder-32b-instruct:free" {
+		t.Fatalf("expected fallback to second free model, got %s:%s", resp.Provider, resp.Model)
+	}
+	if pPaid.calls != 0 {
+		t.Fatalf("paid provider must never be called in free mode, calls=%d", pPaid.calls)
+	}
+
+	// All mode should pick the strongest model across all providers (paid allowed).
+	rtAll := router.New(router.Options{
+		Mode:                   domain.AIModeAuto,
+		ModelScope:             domain.AIModelScopeAll,
+		ExecutionMode:          domain.AIExecutionSingle,
+		AutoDiscoverFreeModels: true,
+		Now:                    func() time.Time { return now },
+	}, pPaid, pMixed)
+	respAll, err := rtAll.Generate(ctx, provider.GenerateRequest{Tier: domain.TierDeep, Prompt: "all-mode task"})
+	if err != nil {
+		t.Fatalf("all Generate: %v", err)
+	}
+	if respAll.Provider != "openai" || respAll.Model != "gpt-4.1-pro" {
+		t.Fatalf("expected best overall model in all mode, got %s:%s", respAll.Provider, respAll.Model)
+	}
+}
+
+func TestBatchModeSelectsSubsetWithDiversityAndSkipsUnreachableLocal(t *testing.T) {
+	ctx := context.Background()
+	now := testkit.FixedUTC
+
+	// Unreachable local loopback endpoint must be skipped without calling Generate.
+	pOfflineLocal := &catalogMockProv{
+		mockProv: mockProv{
+			name: "strata", local: true, costTier: "local_free",
+			fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+				t.Fatalf("unreachable local provider must not be called")
+				return provider.GenerateResponse{}, nil
+			},
+		},
+		baseURL: "http://127.0.0.1:1/v1",
+		models:  []provider.ModelInfo{{ID: "qwen-local", Provider: "strata", IsFree: true}},
+	}
+
+	makeCloud := func(name string) *catalogMockProv {
+		return &catalogMockProv{
+			mockProv: mockProv{
+				name: name, costTier: "cloud_free",
+				fn: func(req provider.GenerateRequest) (provider.GenerateResponse, error) {
+					if strings.Contains(req.Prompt, "Candidate A") {
+						return provider.GenerateResponse{Text: "SYNTH:" + name, Provider: name, Model: req.Model, TokensIn: 5, TokensOut: 5}, nil
+					}
+					return provider.GenerateResponse{Text: "draft from " + name, Provider: name, Model: req.Model, TokensIn: 3, TokensOut: 2}, nil
+				},
+			},
+			models: []provider.ModelInfo{
+				{ID: name + "-70b-free", Provider: name, IsFree: true, ContextWindow: 128000},
+				{ID: name + "-32b-free", Provider: name, IsFree: true, ContextWindow: 64000},
+			},
+		}
+	}
+
+	p1 := makeCloud("p1")
+	p2 := makeCloud("p2")
+	p3 := makeCloud("p3")
+	p4 := makeCloud("p4")
+	p5 := makeCloud("p5")
+
+	rt := router.New(router.Options{
+		Mode:                   domain.AIModeAuto,
+		ModelScope:             domain.AIModelScopeFree,
+		ExecutionMode:          domain.AIExecutionBatch,
+		BatchSize:              2,
+		AutoDiscoverFreeModels: true,
+		Now:                    func() time.Time { return now },
+	}, pOfflineLocal, p1, p2, p3, p4, p5)
+
+	resp, err := rt.Generate(ctx, provider.GenerateRequest{
+		Tier:   domain.TierDeep,
+		Prompt: "evaluate this role",
+	})
+	if err != nil {
+		t.Fatalf("batch Generate: %v", err)
+	}
+	if !strings.HasPrefix(resp.Text, "SYNTH:") {
+		t.Fatalf("expected synthesized batch answer, got %q", resp.Text)
+	}
+	if pOfflineLocal.calls != 0 {
+		t.Fatalf("offline local called %d times", pOfflineLocal.calls)
+	}
+	totalCalls := p1.calls + p2.calls + p3.calls + p4.calls + p5.calls
+	if totalCalls != 3 { // 2 batch drafts + 1 synthesis call
+		t.Fatalf("expected exactly 3 calls (2 batch + 1 synth), got %d (p1=%d p2=%d p3=%d p4=%d p5=%d)", totalCalls, p1.calls, p2.calls, p3.calls, p4.calls, p5.calls)
+	}
+	if p1.calls != 2 || p2.calls != 1 || p3.calls != 0 || p4.calls != 0 || p5.calls != 0 {
+		t.Fatalf("expected diverse top-2 batch subset (p1 synth+draft, p2 draft), got p1=%d p2=%d p3=%d p4=%d p5=%d", p1.calls, p2.calls, p3.calls, p4.calls, p5.calls)
+	}
+}
+
+func TestSharedStatePromptCacheDoesNotCollideAcrossSingleProviderRouters(t *testing.T) {
+	shared := router.NewSharedState(1)
+	pA := &mockProv{
+		name: "cloud-a", costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "reply-a", Provider: "cloud-a", Model: "a"}, nil
+		},
+	}
+	pB := &mockProv{
+		name: "cloud-b", costTier: "cloud_free",
+		fn: func(provider.GenerateRequest) (provider.GenerateResponse, error) {
+			return provider.GenerateResponse{Text: "reply-b", Provider: "cloud-b", Model: "b"}, nil
+		},
+	}
+	rA := router.New(router.Options{Shared: shared, Mode: domain.AIModeAuto}, pA)
+	rB := router.New(router.Options{Shared: shared, Mode: domain.AIModeAuto}, pB)
+
+	req := provider.GenerateRequest{Tier: domain.TierDeep, Prompt: "identical prompt"}
+	resA, err := rA.Generate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("rA.Generate: %v", err)
+	}
+	resB, err := rB.Generate(context.Background(), req)
+	if err != nil {
+		t.Fatalf("rB.Generate: %v", err)
+	}
+	if resA.Text != "reply-a" || resB.Text != "reply-b" {
+		t.Fatalf("cache collision across single-provider routers: A=%q B=%q", resA.Text, resB.Text)
 	}
 }

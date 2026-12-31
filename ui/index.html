@@ -159,8 +159,10 @@
           </div>
 
           <div class="card-grid two-col">
-            <div class="card">
-              <h3>File-by-File Staged Upload</h3>
+            <div class="card" data-collapsible="ws-staged-upload">
+              <div class="card-head">
+                <h3>File-by-File Staged Upload</h3>
+              </div>
               <div id="stage-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Drop KB files here">
                 <div class="dropzone-hint">Drop <code>.md</code>, <code>.html</code>, <code>.txt</code>, <code>.pdf</code>, <code>.csv</code>, or <code>.json</code> files here, or pick below</div>
                 <div class="inline-row">
@@ -172,8 +174,10 @@
               <ul class="item-list" id="staged-kb-list"></ul>
             </div>
 
-            <div class="card">
-              <h3>Zip Folder Upload</h3>
+            <div class="card" data-collapsible="ws-zip-upload">
+              <div class="card-head">
+                <h3>Zip Folder Upload</h3>
+              </div>
               <div id="zip-dropzone" class="dropzone" tabindex="0" role="region" aria-label="Drop KB ZIP archive here">
                 <div class="dropzone-hint">Drop a <code>.zip</code> KB archive here (zip-slip, symlink, and PDF header checks enforced)</div>
                 <div class="inline-row">
@@ -188,7 +192,7 @@
         <!-- Sub-tab: Identity & Memory -->
         <div class="ws-panel" id="ws-panel-identity" role="tabpanel" aria-labelledby="ws-tab-identity" data-ws-panel="identity">
           <div class="card-grid two-col">
-            <div class="card">
+            <div class="card" data-collapsible="ws-identity-summary">
               <div class="card-head">
                 <h2>Identity &amp; Knowledge Summary</h2>
                 <button class="btn btn-sm" id="btn-refresh-identity-summary" type="button">Refresh</button>
@@ -199,7 +203,7 @@
               </div>
             </div>
 
-            <div class="card">
+            <div class="card" data-collapsible="ws-add-fact">
               <div class="card-head">
                 <h2>Add Fact &amp; Pending Q&amp;A</h2>
               </div>
@@ -264,7 +268,7 @@
 
         <!-- Sub-tab: AI & Settings -->
         <div class="ws-panel" id="ws-panel-ai" role="tabpanel" aria-labelledby="ws-tab-ai" data-ws-panel="ai">
-          <div class="card">
+          <div class="card" data-collapsible="ws-providers">
             <div class="card-head">
               <h2>AI Providers &amp; Quota Status</h2>
               <div class="btn-group">
@@ -285,7 +289,7 @@
             <div id="providers-output" class="output-box muted hidden"></div>
           </div>
 
-          <div class="card">
+          <div class="card" data-collapsible="ws-settings">
             <div class="card-head">
               <div class="inline-row">
                 <h2>Workspace Settings</h2>
@@ -394,6 +398,29 @@
                     <option value="auto">auto</option>
                     <option value="pinned">pinned</option>
                     <option value="offline_local_only">offline_local_only</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-model-scope">Model Scope</label>
+                  <select id="ws-model-scope" class="select select-sm">
+                    <option value="free">free (Free Only)</option>
+                    <option value="all">all (All Models)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-exec-mode">Execution Mode</label>
+                  <select id="ws-exec-mode" class="select select-sm">
+                    <option value="single">single (Best Available)</option>
+                    <option value="batch">batch (Combine Top N)</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label class="field-label" for="ws-batch-size">Batch Size</label>
+                  <select id="ws-batch-size" class="select select-sm">
+                    <option value="2">2 models</option>
+                    <option value="3">3 models</option>
+                    <option value="4">4 models</option>
+                    <option value="5">5 models</option>
                   </select>
                 </div>
                 <div class="field-group">
@@ -506,12 +533,11 @@
       <section class="view" id="view-discover">
         <div class="card">
           <div class="card-head">
-            <h2>Discovery Actions &amp; Single URL</h2>
+            <h2>Discovery Actions</h2>
             <div class="btn-group">
               <label class="checkbox-label small"><input type="checkbox" id="discover-force-poll"> Force Poll All</label>
               <button class="btn btn-primary" id="btn-run-discover" type="button">Discover</button>
               <button class="btn" id="btn-run-discover-web" type="button">Discover Web Sources</button>
-              <button class="btn" id="btn-pull-packs" type="button">Pull Packs</button>
               <button class="btn" id="btn-run-evaluate" type="button">Evaluate</button>
               <button class="btn" id="btn-view-digest" type="button">View Digest</button>
             </div>
@@ -523,6 +549,8 @@
             </div>
             <div class="inline-progress-track"><div id="discover-progress-fill" class="inline-progress-fill"></div></div>
           </div>
+          <div id="discover-output" class="output-box muted hidden"></div>
+          <div id="digest-panel" class="digest-panel hidden"></div>
           <div class="collapsible-head">
             <button class="btn btn-sm" id="btn-discover-log-toggle" type="button" aria-expanded="false">
               <span>Live Discovery Log</span>
@@ -531,9 +559,63 @@
             <button class="btn btn-sm" id="btn-discover-log-clear" type="button">Clear</button>
           </div>
           <div id="discover-log-box" class="log-box hidden">No discovery events yet.</div>
-          <div class="inline-row">
-            <input id="pull-packs-url" class="input input-sm" type="url" placeholder="Pack URL (optional)">
-            <input id="pull-packs-file" class="input input-sm" type="text" placeholder="Pack file in state/packs/ (optional)">
+        </div>
+
+        <div class="card-grid discover-split" id="discover-candidates-section">
+          <div class="card">
+            <div class="card-head">
+              <h2>Candidates</h2>
+              <div class="inline-row wrap">
+                <input id="job-filter-query" class="input input-sm" type="search" placeholder="Search title, company...">
+                <select id="job-filter-elig" class="select select-sm">
+                  <option value="">All Eligibility</option>
+                  <option value="ELIGIBLE">ELIGIBLE</option>
+                  <option value="NEEDS_DEEP_RESEARCH">NEEDS_DEEP_RESEARCH</option>
+                  <option value="INELIGIBLE">INELIGIBLE</option>
+                </select>
+                <input id="job-filter-minscore" class="input input-sm narrow" type="number" step="1" min="0" max="100" placeholder="Min score">
+                <select id="job-sort-select" class="select select-sm" aria-label="Sort jobs">
+                  <option value="score">Sort: Score</option>
+                  <option value="freshness">Sort: Freshness</option>
+                  <option value="reposts">Sort: Reposts</option>
+                  <option value="company">Sort: Company</option>
+                </select>
+                <label class="checkbox-label small"><input type="checkbox" id="job-filter-scam"> Scam only</label>
+                <label class="checkbox-label small"><input type="checkbox" id="job-filter-agency"> Agency only</label>
+                <button class="btn btn-sm" id="btn-filter-jobs" type="button">Filter</button>
+              </div>
+            </div>
+            <div id="job-quick-filters" class="quick-filter-strip"></div>
+            <div id="jobs-empty-filter-banner" class="empty-filter-banner hidden">
+              <span class="small">No candidates match the active filters.</span>
+              <button class="btn btn-sm" id="btn-clear-job-filters" type="button">Clear Filters</button>
+            </div>
+            <div class="table-wrap">
+              <table class="data-table">
+                <thead>
+                  <tr><th>Role &amp; Company</th><th>Score</th><th>Eligibility</th><th>Flags</th><th>Actions</th></tr>
+                </thead>
+                <tbody id="jobs-tbody"></tbody>
+              </table>
+            </div>
+            <div class="inline-row space-between">
+              <span id="jobs-count-label" class="muted small"></span>
+              <button class="btn btn-sm hidden" id="btn-jobs-more" type="button">Load more</button>
+            </div>
+          </div>
+
+          <div class="card" data-collapsible="disc-why">
+            <div class="card-head">
+              <h2>Why Breakdown</h2>
+              <button class="btn btn-sm" id="btn-why-toggle-raw" type="button">Raw JSON</button>
+            </div>
+            <div id="why-panel" class="why-panel muted small">Select a job to inspect score components, matched skills, disqualifiers, and flags.</div>
+          </div>
+        </div>
+
+        <div class="card" data-collapsible="disc-single-url" data-collapsed-default="true">
+          <div class="card-head">
+            <h2>Single Job URL &amp; Registry Packs</h2>
           </div>
           <div class="inline-row">
             <input id="single-job-url" class="input" type="url" placeholder="https://boards.greenhouse.io/company/jobs/123456">
@@ -541,14 +623,21 @@
             <label class="checkbox-label"><input type="checkbox" id="single-job-offline" checked> Offline links</label>
             <button class="btn btn-primary" id="btn-process-single-job" type="button">Process URL</button>
           </div>
-          <div id="discover-output" class="output-box muted hidden"></div>
-          <div id="digest-panel" class="digest-panel hidden"></div>
+          <div class="divider"></div>
+          <div class="inline-row">
+            <input id="pull-packs-url" class="input input-sm" type="url" placeholder="Pack URL (optional)">
+            <input id="pull-packs-file" class="input input-sm" type="text" placeholder="Pack file in state/packs/ (optional)">
+            <button class="btn btn-sm" id="btn-pull-packs" type="button">Pull Packs</button>
+          </div>
         </div>
 
         <div class="card-grid two-col">
-          <div class="card">
+          <div class="card" data-collapsible="disc-sources" data-collapsed-default="true">
             <div class="card-head">
-              <h2>Sources Registry</h2>
+              <div class="inline-row">
+                <h2>Sources Registry</h2>
+                <span id="sources-head-badge" class="badge info hidden">0</span>
+              </div>
               <div class="inline-row">
                 <input id="add-source-url" class="input input-sm" type="url" placeholder="Add source URL...">
                 <input id="add-source-adapter" class="input input-sm" type="text" placeholder="Adapter (optional)">
@@ -580,7 +669,7 @@
             </div>
           </div>
 
-          <div class="card">
+          <div class="card" data-collapsible="disc-osint-form" data-collapsed-default="true">
             <div class="card-head">
               <h2>Company OSINT &amp; Form Inspector</h2>
             </div>
@@ -599,58 +688,11 @@
             </div>
           </div>
         </div>
-
-        <div class="card-grid discover-split">
-          <div class="card">
-            <div class="card-head">
-              <h2>Candidates</h2>
-              <div class="inline-row wrap">
-                <input id="job-filter-query" class="input input-sm" type="search" placeholder="Search title, company...">
-                <select id="job-filter-elig" class="select select-sm">
-                  <option value="">All Eligibility</option>
-                  <option value="ELIGIBLE">ELIGIBLE</option>
-                  <option value="NEEDS_DEEP_RESEARCH">NEEDS_DEEP_RESEARCH</option>
-                  <option value="INELIGIBLE">INELIGIBLE</option>
-                </select>
-                <input id="job-filter-minscore" class="input input-sm narrow" type="number" step="1" min="0" max="100" placeholder="Min score">
-                <select id="job-sort-select" class="select select-sm" aria-label="Sort jobs">
-                  <option value="score">Sort: Score</option>
-                  <option value="freshness">Sort: Freshness</option>
-                  <option value="reposts">Sort: Reposts</option>
-                  <option value="company">Sort: Company</option>
-                </select>
-                <label class="checkbox-label small"><input type="checkbox" id="job-filter-scam"> Scam only</label>
-                <label class="checkbox-label small"><input type="checkbox" id="job-filter-agency"> Agency only</label>
-                <button class="btn btn-sm" id="btn-filter-jobs" type="button">Filter</button>
-              </div>
-            </div>
-            <div class="table-wrap">
-              <table class="data-table">
-                <thead>
-                  <tr><th>Role &amp; Company</th><th>Score</th><th>Eligibility</th><th>Flags</th><th>Actions</th></tr>
-                </thead>
-                <tbody id="jobs-tbody"></tbody>
-              </table>
-            </div>
-            <div class="inline-row space-between">
-              <span id="jobs-count-label" class="muted small"></span>
-              <button class="btn btn-sm hidden" id="btn-jobs-more" type="button">Load more</button>
-            </div>
-          </div>
-
-          <div class="card">
-            <div class="card-head">
-              <h2>Why Breakdown</h2>
-              <button class="btn btn-sm" id="btn-why-toggle-raw" type="button">Raw JSON</button>
-            </div>
-            <div id="why-panel" class="why-panel muted small">Select a job to inspect score components, matched skills, disqualifiers, and flags.</div>
-          </div>
-        </div>
       </section>
 
       <!-- VIEW 3: RUN & DELIVERABLES -->
       <section class="view" id="view-deliverables">
-        <div class="card">
+        <div class="card" data-collapsible="deliv-runner">
           <div class="card-head">
             <h2>Batch Pipeline Runner</h2>
             <div class="inline-row wrap">
@@ -675,7 +717,10 @@
             </div>
           </div>
           <div id="preflight-strip" class="preflight-strip"></div>
-          <div id="run-apply-mode-hint" class="muted small hidden"></div>
+          <div id="run-apply-mode-hint-row" class="inline-row wrap hidden">
+            <div id="run-apply-mode-hint" class="muted small"></div>
+            <button id="btn-enable-full-auto-ws" class="btn btn-sm hidden" type="button">Enable full_auto in Workspace Settings</button>
+          </div>
           <div id="run-progress" class="inline-progress hidden" aria-live="polite">
             <div class="inline-progress-meta">
               <span id="run-progress-label">Running batch...</span>
@@ -683,6 +728,7 @@
             </div>
             <div class="inline-progress-track"><div id="run-progress-fill" class="inline-progress-fill"></div></div>
           </div>
+          <div id="run-output" class="output-box muted hidden"></div>
           <div id="sse-log" class="log-box hidden">Waiting for pipeline events...</div>
         </div>
 
@@ -808,12 +854,12 @@
         </div>
 
         <div class="card-grid two-col">
-          <div class="card">
+          <div class="card" data-collapsible="help-recipes">
             <div class="card-head"><h2>Workflow Recipes</h2></div>
             <div id="recipes-grid" class="stack-list"></div>
           </div>
 
-          <div class="card">
+          <div class="card" data-collapsible="help-shortcuts">
             <div class="card-head"><h2>Keyboard Shortcuts</h2></div>
             <div class="shortcuts-grid">
               <div class="shortcut-row"><span class="kbd">1</span><span class="small">Workspace, KB &amp; Memory</span></div>
@@ -863,6 +909,28 @@
                 <option value="pinned">pinned</option>
                 <option value="offline_local_only">offline_local_only</option>
               </select>
+            </div>
+            <div class="field-group">
+              <span class="field-label">Model Scope</span>
+              <div class="segmented" id="agent-scope-group" role="group" aria-label="Model scope">
+                <button type="button" data-scope="free" class="active">Free Only</button>
+                <button type="button" data-scope="all">All Models</button>
+              </div>
+            </div>
+            <div class="field-group">
+              <span class="field-label">Execution</span>
+              <div class="inline-row">
+                <div class="segmented" id="agent-exec-group" role="group" aria-label="Execution mode">
+                  <button type="button" data-exec="single" class="active">Single</button>
+                  <button type="button" data-exec="batch">Batch</button>
+                </div>
+                <select id="agent-batch-size" class="select select-sm narrow hidden" aria-label="Batch size" title="Number of models to combine in batch mode">
+                  <option value="2">2</option>
+                  <option value="3" selected>3</option>
+                  <option value="4">4</option>
+                  <option value="5">5</option>
+                </select>
+              </div>
             </div>
             <div class="field-group">
               <label class="field-label" for="agent-model-select">Provider / Model</label>

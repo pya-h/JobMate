@@ -24,8 +24,9 @@ func settingsBoolPtr(v bool) *bool       { return &v }
 
 func newSettingsTestService(root string) *app.Service {
 	return app.NewService(app.Options{
-		WorkspacesRoot: root,
-		Getenv:         func(string) string { return "" },
+		WorkspacesRoot:     root,
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
 	})
 }
 
@@ -51,6 +52,10 @@ func TestUpdateWorkspaceSettingsRejectsInvalidPatches(t *testing.T) {
 		{"bad apply mode", app.WorkspaceSettingsPatch{ApplyMode: settingsStringPtr("nonsense")}},
 		{"bad cover letter policy", app.WorkspaceSettingsPatch{CoverLetterPolicy: settingsStringPtr("sometimes")}},
 		{"bad ai mode", app.WorkspaceSettingsPatch{AIMode: settingsStringPtr("fastest")}},
+		{"bad model scope", app.WorkspaceSettingsPatch{ModelScope: settingsStringPtr("vip")}},
+		{"bad execution mode", app.WorkspaceSettingsPatch{ExecutionMode: settingsStringPtr("swarm")}},
+		{"bad batch size low", app.WorkspaceSettingsPatch{BatchSize: settingsIntPtr(1)}},
+		{"bad batch size high", app.WorkspaceSettingsPatch{BatchSize: settingsIntPtr(6)}},
 		{"pinned without model", app.WorkspaceSettingsPatch{AIMode: settingsStringPtr(string(domain.AIModePinned))}},
 		{"zero max candidates", app.WorkspaceSettingsPatch{MaxCandidatesPerRun: settingsIntPtr(0)}},
 		{"negative kb refresh", app.WorkspaceSettingsPatch{KBRefreshIntervalHours: settingsIntPtr(-1)}},
@@ -166,6 +171,9 @@ func TestUpdateWorkspaceSettingsInitializesPersistsAndAllowsZeroValues(t *testin
 	budget := int64(250000)
 	floor := 80000.0
 	adv, err := svc.UpdateWorkspaceSettings(context.Background(), "alice", app.WorkspaceSettingsPatch{
+		ModelScope:                  settingsStringPtr("all"),
+		ExecutionMode:               settingsStringPtr("batch"),
+		BatchSize:                   settingsIntPtr(4),
 		PerCompanyCooldownDays:      settingsIntPtr(21),
 		DailyCloudTokenBudget:       &budget,
 		PlanBTitles:                 []string{"Platform Engineer"},
@@ -181,7 +189,8 @@ func TestUpdateWorkspaceSettingsInitializesPersistsAndAllowsZeroValues(t *testin
 	if err != nil {
 		t.Fatalf("advanced UpdateWorkspaceSettings: %v", err)
 	}
-	if adv.PerCompanyCooldownDays != 21 || adv.DailyCloudTokenBudget != 250000 ||
+	if adv.ModelScope != "all" || adv.ExecutionMode != "batch" || adv.BatchSize != 4 ||
+		adv.PerCompanyCooldownDays != 21 || adv.DailyCloudTokenBudget != 250000 ||
 		len(adv.PlanBTitles) != 1 || len(adv.ExcludedTerms) != 2 || len(adv.AllowedRegions) != 2 ||
 		!adv.RequiresEOROrContractor || !adv.DeepCountryRestrictionCheck ||
 		adv.MinTimezoneOverlapHours != 4 || adv.CompMinFloor != 80000 ||

@@ -70,8 +70,9 @@ func TestStatusDistinguishesEmptyWorkspaceAndDBFailure(t *testing.T) {
 	ctx := context.Background()
 
 	svcNoDB := app.NewService(app.Options{
-		WorkspacesRoot: root,
-		Getenv:         func(string) string { return "" },
+		WorkspacesRoot:     root,
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
 	})
 	stEmpty, err := svcNoDB.GetStatus(ctx, "default")
 	if err != nil {

@@ -56,6 +56,10 @@
     lastDigest: null,
     lastStatus: null,
     lastAIStats: null,
+    modelScope: "free",
+    executionMode: "single",
+    batchSize: 3,
+    unfilteredJobsCounts: null,
     settingsDirty: false,
     answersDirty: false,
     activeRun: false,
@@ -343,7 +347,7 @@
     return "badge err";
   }
 
-  function renderResultSummary(container, title, chips = [], lines = [], rawObj = null, tone = "ok") {
+  function renderResultSummary(container, title, chips = [], lines = [], rawObj = null, tone = "ok", actions = []) {
     if (!container) return;
     clear(container);
     container.classList.remove("hidden");
@@ -362,6 +366,14 @@
     const cleanLines = (lines || []).filter(Boolean);
     if (cleanLines.length) {
       card.appendChild(el("div", { class: "result-summary-lines" }, cleanLines.map((ln) => el("div", { text: String(ln) }))));
+    }
+    if (Array.isArray(actions) && actions.length) {
+      card.appendChild(el("div", { class: "result-summary-actions" }, actions.map((a) => el("button", {
+        class: a.primary ? "btn btn-sm btn-primary" : "btn btn-sm",
+        type: "button",
+        text: a.label,
+        onclick: a.onClick,
+      }))));
     }
     if (rawObj !== null && rawObj !== undefined) {
       card.appendChild(el("details", { class: "raw-json-toggle" }, [
@@ -428,7 +440,7 @@
     renderResultSummary(out, title, [], [], res, "info");
   }
 
-  function renderDiscoverActionResult(title, res) {
+  function renderDiscoverActionResult(title, res, actions = []) {
     const out = $("discover-output");
     if (!out || !res || typeof res !== "object") return;
     const chips = [];
@@ -438,16 +450,35 @@
       chips.push("Running in background");
       tone = "info";
     }
+    if (typeof res.sources_polled === "number") chips.push(`${res.sources_polled} polled`);
+    if (typeof res.sources_skipped === "number" && res.sources_skipped > 0) chips.push(`${res.sources_skipped} skipped`);
+    if (typeof res.not_modified === "number" && res.not_modified > 0) chips.push(`${res.not_modified} unchanged`);
+    if (typeof res.raw_jobs_fetched === "number") chips.push(`${res.raw_jobs_fetched} fetched`);
+    if (typeof res.unique_jobs_saved === "number") chips.push(`${res.unique_jobs_saved} saved`);
+    if (typeof res.unique_saved === "number") chips.push(`${res.unique_saved} saved`);
+    if (typeof res.jobs_fetched === "number") chips.push(`${res.jobs_fetched} fetched`);
+    if (typeof res.duplicates_merged === "number" && res.duplicates_merged > 0) chips.push(`${res.duplicates_merged} deduped`);
+    if (typeof res.snowball_added === "number" && res.snowball_added > 0) chips.push(`${res.snowball_added} snowballed`);
     if (typeof res.jobs_found === "number") chips.push(`${res.jobs_found} found`);
     if (typeof res.new_jobs === "number") chips.push(`${res.new_jobs} new`);
-    if (typeof res.sources_polled === "number") chips.push(`${res.sources_polled} polled`);
     if (typeof res.candidates_found === "number") chips.push(`${res.candidates_found} candidates`);
+    if (typeof res.promoted_count === "number") chips.push(`${res.promoted_count} promoted`);
+    if (typeof res.rejected_count === "number") chips.push(`${res.rejected_count} rejected`);
+    if (typeof res.pruned_count === "number") chips.push(`${res.pruned_count} pruned`);
     if (Array.isArray(res.promoted)) chips.push(`${res.promoted.length} promoted`);
     if (Array.isArray(res.pruned)) chips.push(`${res.pruned.length} pruned`);
     if (typeof res.applied_packs === "number") chips.push(`${res.applied_packs} packs`);
+    if (typeof res.jobs_evaluated === "number") chips.push(`${res.jobs_evaluated} evaluated`);
     if (typeof res.eligible_count === "number") chips.push(`${res.eligible_count} eligible`);
+    if (typeof res.needs_research_count === "number") chips.push(`${res.needs_research_count} review`);
+    if (typeof res.ineligible_count === "number") chips.push(`${res.ineligible_count} ineligible`);
+    if (typeof res.scam_count === "number" && res.scam_count > 0) chips.push(`${res.scam_count} scam`);
+    if (typeof res.agency_count === "number" && res.agency_count > 0) chips.push(`${res.agency_count} agency`);
     if (res.slug) chips.push(`Bundle: ${res.slug}`);
     if (typeof res.ok === "boolean") tone = res.ok ? "ok" : "err";
+    if (Array.isArray(res.sample_jobs) && res.sample_jobs.length) {
+      lines.push("Sample jobs: " + res.sample_jobs.slice(0, 5).join(" • "));
+    }
     if (res.error) { tone = "err"; lines.push(`Error: ${res.error}`); }
     if (Array.isArray(res.errors) && res.errors.length) {
       tone = "warn";
@@ -458,7 +489,89 @@
       res.warnings.slice(0, 5).forEach((w) => lines.push(`Warning: ${w}`));
     }
     if (res.message) lines.push(res.message);
-    renderResultSummary(out, title, chips, lines, res, tone);
+    renderResultSummary(out, title, chips, lines, res, tone, actions);
+  }
+
+  function renderRunOutcomeSummary(title, data, tone = "ok") {
+    const out = $("run-output");
+    if (!out) return;
+    const chips = [];
+    const lines = [];
+    if (typeof data.applied === "number") chips.push(`Applied: ${data.applied}`);
+    if (typeof data.pending === "number") chips.push(`Pending: ${data.pending}`);
+    if (typeof data.awaiting_approval === "number" && data.awaiting_approval > 0) chips.push(`Awaiting approval: ${data.awaiting_approval}`);
+    if (typeof data.rejected_count === "number" && data.rejected_count > 0) chips.push(`Rejected: ${data.rejected_count}`);
+    if (data.blocker_breakdown && typeof data.blocker_breakdown === "object") {
+      for (const [k, v] of Object.entries(data.blocker_breakdown)) {
+        if (v > 0) lines.push(`${k}: ${v}`);
+      }
+    }
+    if (data.error) {
+      tone = "err";
+      lines.push(`Error: ${data.error}`);
+    } else if (data.message) {
+      lines.push(data.message);
+    }
+    const actions = [
+      { label: "View Pending", onClick: () => { state.bucket = "pending"; document.querySelectorAll("#bucket-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.bucket === "pending")); loadDeliverablesView().catch(() => {}); } },
+      { label: "View Applied", onClick: () => { state.bucket = "applied"; document.querySelectorAll("#bucket-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.bucket === "applied")); loadDeliverablesView().catch(() => {}); } },
+      { label: "View Reports", onClick: () => { state.bucket = "reports"; document.querySelectorAll("#bucket-tabs button").forEach((b) => b.classList.toggle("active", b.dataset.bucket === "reports")); loadDeliverablesView().catch(() => {}); } },
+    ];
+    renderResultSummary(out, title, chips, lines, data, tone, actions);
+  }
+
+  const COLLAPSE_KEY = "jobmate_collapsed_cards";
+  function readCollapsedCards() {
+    try { return JSON.parse(localStorage.getItem(COLLAPSE_KEY) || "{}") || {}; } catch { return {}; }
+  }
+  function saveCollapsedCards(map) {
+    try { localStorage.setItem(COLLAPSE_KEY, JSON.stringify(map)); } catch {}
+  }
+  function setCardCollapsed(card, collapsed, persist = true) {
+    if (!card) return;
+    card.classList.toggle("is-collapsed", collapsed);
+    const btn = card.querySelector(":scope > .card-head .card-collapse-btn");
+    if (btn) {
+      btn.setAttribute("aria-expanded", String(!collapsed));
+      btn.title = collapsed ? "Expand section" : "Collapse section";
+      btn.setAttribute("aria-label", collapsed ? "Expand section" : "Collapse section");
+    }
+    const id = card.dataset.collapsible;
+    if (persist && id) {
+      const saved = readCollapsedCards();
+      saved[id] = collapsed;
+      saveCollapsedCards(saved);
+    }
+  }
+  function initCollapsibleCards() {
+    const saved = readCollapsedCards();
+    const svgNS = "http://www.w3.org/2000/svg";
+    document.querySelectorAll(".card[data-collapsible]").forEach((card) => {
+      const head = card.querySelector(":scope > .card-head");
+      if (!head || head.querySelector(".card-collapse-btn")) return;
+      const id = card.dataset.collapsible;
+      const initial = Object.prototype.hasOwnProperty.call(saved, id)
+        ? Boolean(saved[id])
+        : card.dataset.collapsedDefault === "true";
+
+      const svg = document.createElementNS(svgNS, "svg");
+      svg.setAttribute("viewBox", "0 0 24 24");
+      svg.setAttribute("aria-hidden", "true");
+      const poly = document.createElementNS(svgNS, "polyline");
+      poly.setAttribute("points", "6 9 12 15 18 9");
+      svg.appendChild(poly);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "card-collapse-btn";
+      btn.appendChild(svg);
+      btn.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        setCardCollapsed(card, !card.classList.contains("is-collapsed"));
+      });
+      head.appendChild(btn);
+      setCardCollapsed(card, initial, false);
+    });
   }
 
   function badgeClass(val) {
@@ -708,9 +821,9 @@
     if (ev.kind === "agent_config") {
       const mode = d.ai_mode || "";
       const pinned = d.pinned_model || "";
-      const pillText = (mode === "pinned" && pinned) ? pinned : (mode || pinned || "auto");
-      const pill = $("agent-active-model-pill");
-      if (pill) pill.textContent = pillText;
+      if (d.model_scope) state.modelScope = d.model_scope;
+      if (d.execution_mode) state.executionMode = d.execution_mode;
+      if (typeof d.batch_size === "number" && d.batch_size >= 2) state.batchSize = d.batch_size;
       if (mode && $("agent-mode-select")) $("agent-mode-select").value = mode;
       if (typeof d.force_cheap_for_trivial === "boolean" && $("agent-keep-cheap")) {
         $("agent-keep-cheap").checked = d.force_cheap_for_trivial;
@@ -718,6 +831,10 @@
       if ($("ws-pinned-model") && typeof d.pinned_model === "string") {
         $("ws-pinned-model").value = pinned;
       }
+      if ($("ws-model-scope") && d.model_scope) $("ws-model-scope").value = d.model_scope;
+      if ($("ws-exec-mode") && d.execution_mode) $("ws-exec-mode").value = d.execution_mode;
+      if ($("ws-batch-size") && d.batch_size) $("ws-batch-size").value = String(d.batch_size);
+      syncAgentRoutingControls(mode, pinned);
       syncAgentModelSelectValue(pinned);
       return;
     }
@@ -823,25 +940,65 @@
 
   function syncRunApplyModeHint() {
     const sel = $("run-apply-mode");
+    const row = $("run-apply-mode-hint-row");
     const hint = $("run-apply-mode-hint");
+    const enableBtn = $("btn-enable-full-auto-ws");
     if (!sel || !hint) return;
     const isFull = sel.value === "full_auto";
     if (!isFull) {
+      row?.classList.add("hidden");
       hint.classList.add("hidden");
       hint.textContent = "";
+      enableBtn?.classList.add("hidden");
       return;
     }
+    row?.classList.remove("hidden");
+    hint.classList.remove("hidden");
     if (state.health.allow_full_auto) {
       hint.textContent = "full_auto enabled by server flag/env.";
-      hint.classList.remove("hidden");
+      enableBtn?.classList.add("hidden");
       return;
     }
     if (state.health.is_loopback) {
-      hint.textContent = "On loopback, full_auto requires Workspace Settings Apply Mode = full_auto (or --allow-full-auto / JOBMATE_ALLOW_FULL_AUTO=1).";
+      const optedIn = $("ws-apply-mode")?.value === "full_auto";
+      if (optedIn) {
+        hint.textContent = "full_auto enabled by loopback config.toml.";
+        enableBtn?.classList.add("hidden");
+      } else {
+        hint.textContent = "On loopback, full_auto requires Workspace Settings Apply Mode = full_auto (or --allow-full-auto / JOBMATE_ALLOW_FULL_AUTO=1).";
+        enableBtn?.classList.remove("hidden");
+      }
     } else {
       hint.textContent = "full_auto on non-loopback requires --allow-full-auto or JOBMATE_ALLOW_FULL_AUTO=1.";
+      enableBtn?.classList.add("hidden");
     }
-    hint.classList.remove("hidden");
+  }
+
+  function syncAgentRoutingControls(modeArg, pinnedArg) {
+    const scope = state.modelScope === "all" ? "all" : "free";
+    const exec = state.executionMode === "batch" ? "batch" : "single";
+    const bSize = Math.min(5, Math.max(2, Number(state.batchSize) || 3));
+    document.querySelectorAll("#agent-scope-group button[data-scope]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.scope === scope);
+    });
+    document.querySelectorAll("#agent-exec-group button[data-exec]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.exec === exec);
+    });
+    const bsSel = $("agent-batch-size");
+    if (bsSel) {
+      bsSel.value = String(bSize);
+      bsSel.classList.toggle("hidden", exec !== "batch");
+    }
+    const mode = modeArg || $("agent-mode-select")?.value || "auto";
+    const pinned = pinnedArg !== undefined ? pinnedArg : ($("ws-pinned-model")?.value?.trim() || "");
+    const pill = $("agent-active-model-pill");
+    if (pill) {
+      if (mode === "pinned" && pinned) {
+        pill.textContent = pinned;
+      } else {
+        pill.textContent = `${mode} • ${scope} • ${exec === "batch" ? `batch(${bSize})` : "single"}`;
+      }
+    }
   }
 
   function switchWorkspaceTab(tab, skipHash = false) {
@@ -872,13 +1029,14 @@
     const sel = $("agent-model-select");
     if (!sel) return;
     try {
-      const res = await apiFetch("/api/v1/providers/models");
+      const res = await apiFetch("/api/v1/providers/models", { params: { scope: state.modelScope || "free" } });
       const groups = res.providers || [];
       clear(sel);
-      sel.appendChild(el("option", { value: "", text: "(select model)" }));
+      sel.appendChild(el("option", { value: "", text: state.modelScope === "free" ? "(auto best free)" : "(auto best model)" }));
       for (const g of groups) {
-        const og = el("optgroup", { label: `${g.provider}${g.active ? "" : " (inactive)"}` });
-        const rawModels = (g.models && g.models.length) ? g.models : (g.configured_models || []);
+        const suffix = !g.active ? " (inactive)" : (g.local && g.reachable === false ? " (offline)" : "");
+        const og = el("optgroup", { label: `${g.provider}${suffix}` });
+        const rawModels = (g.models && g.models.length) ? g.models : [];
         for (const m of rawModels) {
           const id = typeof m === "string" ? m : (m && m.id ? m.id : "");
           if (!id) continue;
@@ -893,7 +1051,7 @@
           og.appendChild(el("option", { value: `${g.provider}:${id}`, text: label }));
         }
         if (og.children.length === 0 && g.error) {
-          og.appendChild(el("option", { value: "", text: `(error: ${g.error})`, disabled: true }));
+          og.appendChild(el("option", { value: "", text: `(${g.error})`, disabled: true }));
         }
         if (og.children.length) sel.appendChild(og);
       }
@@ -966,15 +1124,31 @@
             const d = ev.data || {};
             if (ev.stage === "discover" || ev.stage === "evaluate") {
               appendDiscoverLog(ev);
-              if (typeof d.total === "number" && d.total > 0) {
+              if (d.phase === "done" || d.phase === "error") {
+                setInlineProgress("discover", ev.message || `${ev.stage} complete`, d.total || 1, d.total || 1, true, false);
+                if (d.phase === "done") {
+                  toast(ev.message || `${ev.stage} finished`);
+                  const op = d.operation || ev.stage;
+                  const title = op === "evaluate"
+                    ? "Evaluation Complete"
+                    : (op === "discover_web" ? "Web Source Discovery Complete" : "Discovery Complete");
+                  const actions = [];
+                  if (op === "discover") {
+                    actions.push({ label: "Evaluate Now", primary: true, onClick: () => $("btn-run-evaluate")?.click() });
+                  } else if (op === "evaluate") {
+                    actions.push({ label: "View Digest", primary: true, onClick: () => $("btn-view-digest")?.click() });
+                  }
+                  actions.push({ label: "Scroll to Candidates", onClick: () => $("discover-candidates-section")?.scrollIntoView({ behavior: "smooth", block: "start" }) });
+                  renderDiscoverActionResult(title, { ...d, message: ev.message }, actions);
+                } else {
+                  toast(ev.message || `${ev.stage} failed`, true);
+                  renderDiscoverActionResult(`${ev.stage} Failed`, { ok: false, error: d.error || ev.message });
+                }
+                if (state.view === "discover") loadDiscoverView().catch(() => {});
+              } else if (typeof d.total === "number" && d.total > 0) {
                 setInlineProgress("discover", ev.message || "Working...", d.current || 0, d.total, true, false);
               } else if (d.phase === "start") {
                 setInlineProgress("discover", ev.message || "Starting...", 0, 0, true, true);
-              }
-              if (d.phase === "done" || d.phase === "error") {
-                if (d.phase === "done") toast(ev.message || `${ev.stage} finished`);
-                else toast(ev.message || `${ev.stage} failed`, true);
-                if (state.view === "discover") loadDiscoverView().catch(() => {});
               }
             }
             if (ev.stage === "mining") {
@@ -998,15 +1172,20 @@
               }
             }
             if (ev.stage === "run") {
-              if (typeof d.total === "number" && d.total > 0) {
-                state.activeRun = true;
-                $("btn-cancel-run")?.classList.remove("hidden");
-                setInlineProgress("run", ev.message || "Running batch...", d.current || 0, d.total, true, false);
-              }
               if (d.phase === "done" || d.phase === "error" || ev.kind === "run_summary") {
                 state.activeRun = false;
                 $("btn-cancel-run")?.classList.add("hidden");
                 setInlineProgress("run", ev.message || "Batch complete", d.total || 1, d.total || 1, true, false);
+                const isErr = d.phase === "error" || (ev.kind === "warning" && String(ev.message || "").includes("failed"));
+                renderRunOutcomeSummary(
+                  isErr ? "Batch Run Failed" : "Batch Run Complete",
+                  { ...d, message: ev.message },
+                  isErr ? "err" : "ok"
+                );
+              } else if (typeof d.total === "number" && d.total > 0) {
+                state.activeRun = true;
+                $("btn-cancel-run")?.classList.remove("hidden");
+                setInlineProgress("run", ev.message || "Running batch...", d.current || 0, d.total, true, false);
               }
             }
             appendSSELog(ev);
@@ -1426,6 +1605,8 @@
     if (!stats) return;
     const items = [
       ["Mode", stats.ai_mode || "auto"],
+      ["Scope", stats.model_scope || "free"],
+      ["Execution", stats.execution_mode === "batch" ? `batch(${stats.batch_size || 3})` : "single"],
       ["Providers", `${stats.active_providers || 0}/${stats.total_providers || 0}`],
       ["Council", stats.council_enabled ? (stats.council_trigger || "on") : "off"],
       ["Cache Hits", String(stats.cache_hits || 0)],
@@ -1446,6 +1627,12 @@
     $("ws-apply-mode").value = s.apply_mode ?? "prepare_only";
     $("ws-cover-letter-policy").value = s.cover_letter_policy ?? "when_asked_or_unknown";
     $("ws-ai-mode").value = s.ai_mode ?? "auto";
+    state.modelScope = s.model_scope === "all" ? "all" : "free";
+    state.executionMode = s.execution_mode === "batch" ? "batch" : "single";
+    state.batchSize = Math.min(5, Math.max(2, Number(s.batch_size) || 3));
+    if ($("ws-model-scope")) $("ws-model-scope").value = state.modelScope;
+    if ($("ws-exec-mode")) $("ws-exec-mode").value = state.executionMode;
+    if ($("ws-batch-size")) $("ws-batch-size").value = String(state.batchSize);
     setInputValue("ws-pinned-model", s.pinned_model);
     $("ws-council-trigger").value = s.council_trigger ?? "auto_complex";
     $("ws-council-enabled").checked = s.council_enabled ?? true;
@@ -1484,9 +1671,7 @@
     $("ws-settings-dirty")?.classList.add("hidden");
     if ($("agent-mode-select")) $("agent-mode-select").value = s.ai_mode ?? "auto";
     if ($("agent-keep-cheap")) $("agent-keep-cheap").checked = s.force_cheap_for_trivial ?? true;
-    if ($("agent-active-model-pill")) {
-      $("agent-active-model-pill").textContent = (s.ai_mode === "pinned" && s.pinned_model) ? s.pinned_model : (s.ai_mode || "auto");
-    }
+    syncAgentRoutingControls(s.ai_mode ?? "auto", s.pinned_model || "");
     if (s.pinned_model) syncAgentModelSelectValue(s.pinned_model);
     if ($("run-apply-mode") && s.apply_mode) {
       $("run-apply-mode").value = s.apply_mode;
@@ -1553,6 +1738,9 @@
       apply_mode: $("ws-apply-mode").value,
       cover_letter_policy: $("ws-cover-letter-policy").value,
       ai_mode: aiMode,
+      model_scope: $("ws-model-scope")?.value || "free",
+      execution_mode: $("ws-exec-mode")?.value || "single",
+      batch_size: Number($("ws-batch-size")?.value || 3),
       pinned_model: pinnedModel,
       council_enabled: $("ws-council-enabled").checked,
       council_trigger: $("ws-council-trigger").value,
@@ -1821,10 +2009,13 @@
             title: p.skipped_reason || "Configure environment variable or policy to enable",
           });
         }
+        const isOfflineLocal = p.active && p.local && p.reachable === false;
+        const statusTone = isOfflineLocal ? "warn" : (p.active ? "active" : "off");
+        const statusText = isOfflineLocal ? "offline" : (p.active ? "active" : "inactive");
         tbody.appendChild(el("tr", {}, [
           el("td", { text: p.name || "" }),
           el("td", { text: tier }),
-          el("td", {}, [el("span", { class: badgeClass(p.active ? "active" : "off"), text: p.active ? "active" : "inactive" })]),
+          el("td", {}, [el("span", { class: badgeClass(statusTone), text: statusText })]),
           el("td", { class: "muted", text: notes }),
           el("td", {}, [actionNode]),
         ]));
@@ -1860,8 +2051,56 @@
     if (seq !== state.discoverSeq) return;
     state.allSources = sources.sources || [];
     state.allJobs = jobs.jobs || [];
+    const activeFilters = Boolean(
+      $("job-filter-query").value.trim() ||
+      $("job-filter-elig").value ||
+      $("job-filter-minscore").value.trim() ||
+      $("job-filter-scam").checked ||
+      $("job-filter-agency").checked
+    );
+    if (!activeFilters) {
+      const cnt = { all: state.allJobs.length, ELIGIBLE: 0, NEEDS_DEEP_RESEARCH: 0, INELIGIBLE: 0, UNSCORED: 0 };
+      for (const item of state.allJobs) {
+        const st = item.evaluation?.eligibility_status || "UNSCORED";
+        if (cnt[st] !== undefined) cnt[st] += 1;
+        else cnt.UNSCORED += 1;
+      }
+      state.unfilteredJobsCounts = cnt;
+    }
+    const srcBadge = $("sources-head-badge");
+    if (srcBadge) {
+      const activeSrc = state.allSources.filter((s) => (s.status || "active") === "active").length;
+      srcBadge.textContent = `${activeSrc}/${state.allSources.length}`;
+      srcBadge.classList.remove("hidden");
+    }
     renderSourcesTable();
+    renderJobQuickFilters();
     renderJobsTable();
+  }
+
+  function renderJobQuickFilters() {
+    const strip = $("job-quick-filters");
+    if (!strip) return;
+    clear(strip);
+    const cnt = state.unfilteredJobsCounts || { all: state.allJobs.length, ELIGIBLE: 0, NEEDS_DEEP_RESEARCH: 0, INELIGIBLE: 0, UNSCORED: 0 };
+    const cur = $("job-filter-elig")?.value || "";
+    const pills = [
+      ["", `All (${cnt.all})`],
+      ["ELIGIBLE", `Eligible (${cnt.ELIGIBLE})`],
+      ["NEEDS_DEEP_RESEARCH", `Needs Research (${cnt.NEEDS_DEEP_RESEARCH})`],
+      ["INELIGIBLE", `Ineligible (${cnt.INELIGIBLE})`],
+    ];
+    for (const [val, label] of pills) {
+      strip.appendChild(el("button", {
+        class: "qf-chip" + (cur === val ? " active" : ""),
+        type: "button",
+        text: label,
+        onclick: () => {
+          $("job-filter-elig").value = val;
+          loadDiscoverView().catch(() => {});
+        },
+      }));
+    }
   }
 
   function renderSourcesTable() {
@@ -1938,6 +2177,14 @@
     const shown = list.slice(0, state.jobsPageSize);
     if ($("jobs-count-label")) $("jobs-count-label").textContent = `Showing ${shown.length} of ${list.length} candidate(s)`;
     $("btn-jobs-more")?.classList.toggle("hidden", shown.length >= list.length);
+    const activeFilters = Boolean(
+      $("job-filter-query")?.value.trim() ||
+      $("job-filter-elig")?.value ||
+      $("job-filter-minscore")?.value.trim() ||
+      $("job-filter-scam")?.checked ||
+      $("job-filter-agency")?.checked
+    );
+    $("jobs-empty-filter-banner")?.classList.toggle("hidden", !(shown.length === 0 && activeFilters));
     const jtbody = $("jobs-tbody");
     clear(jtbody);
     if (!shown.length) {
@@ -2044,8 +2291,11 @@
         class: "btn btn-sm",
         text: "Inspect Form",
         onclick: () => {
+          const card = document.querySelector('[data-collapsible="disc-osint-form"]');
+          if (card) setCardCollapsed(card, false);
           $("form-inspect-url").value = j.apply_url;
           $("btn-inspect-form").click();
+          card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
         },
       }));
     }
@@ -2054,8 +2304,11 @@
         class: "btn btn-sm",
         text: "Research Co.",
         onclick: () => {
+          const card = document.querySelector('[data-collapsible="disc-osint-form"]');
+          if (card) setCardCollapsed(card, false);
           $("osint-company-input").value = j.company;
           $("btn-research-company").click();
+          card?.scrollIntoView({ behavior: "smooth", block: "nearest" });
         },
       }));
     }
@@ -2994,7 +3247,7 @@
       state.logsLastEntries = [];
       for (const id of [
         "kb-lint-output", "add-fact-result", "mine-result",
-        "providers-output", "db-backup-output", "discover-output", "inspector-tool-output",
+        "providers-output", "db-backup-output", "discover-output", "inspector-tool-output", "run-output",
       ]) {
         const node = $(id);
         if (node) {
@@ -3413,8 +3666,25 @@
       await loadDiscoverView();
     }));
     $("btn-filter-jobs").addEventListener("click", uiAction(loadDiscoverView));
+    $("btn-clear-job-filters")?.addEventListener("click", uiAction(async () => {
+      $("job-filter-query").value = "";
+      $("job-filter-elig").value = "";
+      $("job-filter-minscore").value = "";
+      $("job-filter-scam").checked = false;
+      $("job-filter-agency").checked = false;
+      await loadDiscoverView();
+    }));
 
     // Run & deliverables actions
+    $("btn-enable-full-auto-ws")?.addEventListener("click", uiAction(async () => {
+      const res = await apiFetch("/api/v1/workspace/settings", {
+        method: "PUT",
+        json: { apply_mode: "full_auto" },
+      });
+      renderWorkspaceSettings(res.settings || {});
+      syncRunApplyModeHint();
+      toast("Enabled full_auto in Workspace Settings");
+    }));
     $("btn-sse-collapse").addEventListener("click", () => {
       state.sseCollapsed = !state.sseCollapsed;
       $("sse-log").classList.toggle("hidden", state.sseCollapsed);
@@ -3550,6 +3820,49 @@
       clear(list);
       list.appendChild(el("div", { class: "muted small", text: "Agent thoughts, streaming output, token stats, and errors appear here in real time." }));
     });
+    document.querySelectorAll("#agent-scope-group button[data-scope]").forEach((btn) => {
+      btn.addEventListener("click", uiAction(async () => {
+        const nextScope = btn.dataset.scope;
+        if (nextScope === state.modelScope) return;
+        const res = await apiFetch("/api/v1/providers/select", {
+          method: "POST",
+          json: { model_scope: nextScope },
+        });
+        state.modelScope = res.model_scope || nextScope;
+        if ($("ws-model-scope")) $("ws-model-scope").value = state.modelScope;
+        syncAgentRoutingControls(res.ai_mode, res.pinned_model);
+        toast(`Agent scope: ${state.modelScope === "free" ? "Free Only" : "All Models"}`);
+        loadAgentModels();
+      }));
+    });
+    document.querySelectorAll("#agent-exec-group button[data-exec]").forEach((btn) => {
+      btn.addEventListener("click", uiAction(async () => {
+        const nextExec = btn.dataset.exec;
+        if (nextExec === state.executionMode) return;
+        const res = await apiFetch("/api/v1/providers/select", {
+          method: "POST",
+          json: { execution_mode: nextExec, batch_size: Number($("agent-batch-size")?.value || state.batchSize || 3) },
+        });
+        state.executionMode = res.execution_mode || nextExec;
+        state.batchSize = res.batch_size || state.batchSize;
+        if ($("ws-exec-mode")) $("ws-exec-mode").value = state.executionMode;
+        if ($("ws-batch-size")) $("ws-batch-size").value = String(state.batchSize);
+        syncAgentRoutingControls(res.ai_mode, res.pinned_model);
+        toast(`Execution mode: ${state.executionMode}${state.executionMode === "batch" ? ` (${state.batchSize} models)` : ""}`);
+      }));
+    });
+    $("agent-batch-size")?.addEventListener("change", uiAction(async (e) => {
+      const nextSize = Number(e.target.value || 3);
+      const res = await apiFetch("/api/v1/providers/select", {
+        method: "POST",
+        json: { execution_mode: "batch", batch_size: nextSize },
+      });
+      state.executionMode = res.execution_mode || "batch";
+      state.batchSize = res.batch_size || nextSize;
+      if ($("ws-batch-size")) $("ws-batch-size").value = String(state.batchSize);
+      syncAgentRoutingControls(res.ai_mode, res.pinned_model);
+      toast(`Batch size set to ${state.batchSize} models`);
+    }));
     $("btn-agent-apply-model").addEventListener("click", uiAction(async () => {
       const mode = $("agent-mode-select").value;
       const pinned = $("agent-model-select").value.trim();
@@ -3559,7 +3872,14 @@
       }
       const res = await apiFetch("/api/v1/providers/select", {
         method: "POST",
-        json: { mode, pinned_model: mode === "pinned" ? pinned : "", force_cheap_for_trivial: keepCheap },
+        json: {
+          mode,
+          pinned_model: mode === "pinned" ? pinned : "",
+          force_cheap_for_trivial: keepCheap,
+          model_scope: state.modelScope || "free",
+          execution_mode: state.executionMode || "single",
+          batch_size: Number(state.batchSize || 3),
+        },
       });
       renderWorkspaceSettings(res);
       toast(`AI mode updated: ${mode}${mode === "pinned" ? " (" + pinned + ")" : ""}`);
@@ -3753,6 +4073,7 @@
 
   async function boot() {
     initTheme();
+    initCollapsibleCards();
     bindEvents();
     try {
       const resp = await fetch("/api/v1/health");
@@ -3780,6 +4101,14 @@
       switchWorkspaceTab(state.wsTab, true);
       switchView(state.view, true);
       connectSSE();
+      try {
+        const wsRes = await apiFetch("/api/v1/workspace/settings");
+        const ws = wsRes?.settings || {};
+        if (ws.model_scope) state.modelScope = ws.model_scope === "all" ? "all" : "free";
+        if (ws.execution_mode) state.executionMode = ws.execution_mode === "batch" ? "batch" : "single";
+        if (ws.batch_size) state.batchSize = Math.min(5, Math.max(2, Number(ws.batch_size) || 3));
+        syncAgentRoutingControls(ws.ai_mode || "auto", ws.pinned_model || "");
+      } catch {}
       loadAgentModels();
     } catch (err) {
       toast("Failed to connect to server: " + err.message, true);

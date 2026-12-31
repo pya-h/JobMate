@@ -175,6 +175,9 @@ type CouncilConfig struct {
 
 type AIConfig struct {
 	Mode                   domain.AIMode             `toml:"mode"`
+	ModelScope             domain.AIModelScope       `toml:"model_scope"`
+	ExecutionMode          domain.AIExecutionMode    `toml:"execution_mode"`
+	BatchSize              int                       `toml:"batch_size"`
 	PinnedModel            string                    `toml:"pinned_model"`
 	ForceCheapForTrivial   bool                      `toml:"force_cheap_for_trivial"`
 	AutoDiscoverFreeModels bool                      `toml:"auto_discover_free_models"`
@@ -290,6 +293,9 @@ func Default() Config {
 		},
 		AI: AIConfig{
 			Mode:                   domain.AIModeAuto,
+			ModelScope:             domain.AIModelScopeFree,
+			ExecutionMode:          domain.AIExecutionSingle,
+			BatchSize:              3,
 			ForceCheapForTrivial:   true,
 			AutoDiscoverFreeModels: true,
 			Providers: map[string]ProviderConfig{
@@ -381,6 +387,9 @@ func Load(path string) (Config, error) {
 
 type rawAIConfig struct {
 	Mode                   domain.AIMode             `toml:"mode"`
+	ModelScope             domain.AIModelScope       `toml:"model_scope"`
+	ExecutionMode          domain.AIExecutionMode    `toml:"execution_mode"`
+	BatchSize              int                       `toml:"batch_size"`
 	PinnedModel            string                    `toml:"pinned_model"`
 	ForceCheapForTrivial   bool                      `toml:"force_cheap_for_trivial"`
 	AutoDiscoverFreeModels bool                      `toml:"auto_discover_free_models"`
@@ -431,6 +440,9 @@ func Parse(data []byte) (Config, error) {
 		Compensation: defaults.Compensation,
 		AI: rawAIConfig{
 			Mode:                   defaults.AI.Mode,
+			ModelScope:             defaults.AI.ModelScope,
+			ExecutionMode:          defaults.AI.ExecutionMode,
+			BatchSize:              defaults.AI.BatchSize,
 			PinnedModel:            defaults.AI.PinnedModel,
 			ForceCheapForTrivial:   defaults.AI.ForceCheapForTrivial,
 			AutoDiscoverFreeModels: defaults.AI.AutoDiscoverFreeModels,
@@ -508,6 +520,9 @@ func Parse(data []byte) (Config, error) {
 		Compensation: raw.Compensation,
 		AI: AIConfig{
 			Mode:                   raw.AI.Mode,
+			ModelScope:             raw.AI.ModelScope,
+			ExecutionMode:          raw.AI.ExecutionMode,
+			BatchSize:              raw.AI.BatchSize,
 			PinnedModel:            raw.AI.PinnedModel,
 			ForceCheapForTrivial:   raw.AI.ForceCheapForTrivial,
 			AutoDiscoverFreeModels: raw.AI.AutoDiscoverFreeModels,
@@ -542,6 +557,19 @@ func (c Config) Validate() error {
 		}
 	default:
 		return invalid("ai.mode", string(c.AI.Mode))
+	}
+	switch c.AI.ModelScope {
+	case "", domain.AIModelScopeFree, domain.AIModelScopeAll:
+	default:
+		return invalid("ai.model_scope", string(c.AI.ModelScope))
+	}
+	switch c.AI.ExecutionMode {
+	case "", domain.AIExecutionSingle, domain.AIExecutionBatch:
+	default:
+		return invalid("ai.execution_mode", string(c.AI.ExecutionMode))
+	}
+	if c.AI.BatchSize != 0 && (c.AI.BatchSize < 2 || c.AI.BatchSize > 5) {
+		return invalid("ai.batch_size", fmt.Sprintf("%d", c.AI.BatchSize))
 	}
 	switch c.AI.Council.Trigger {
 	case domain.CouncilOff, domain.CouncilAutoComplex, domain.CouncilAlways:

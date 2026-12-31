@@ -34,7 +34,7 @@ func TestLoadCompiledIdentityRecompilesStaleCache(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	s := NewService(Options{})
+	s := NewService(Options{Getenv: func(string) string { return "" }, DisableAIProviders: true})
 	identity := s.loadCompiledIdentity(context.Background(), ws)
 	if identity.FullName != "Fresh Name" {
 		t.Fatalf("expected profile.md identity to supersede stale cache, got %q", identity.FullName)

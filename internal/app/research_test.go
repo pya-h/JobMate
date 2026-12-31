@@ -42,8 +42,9 @@ func TestInspectFormCachesCaptureAndReusesIt(t *testing.T) {
 	defer srv.Close()
 
 	svc := NewService(Options{
-		WorkspacesRoot: root,
-		Getenv:         func(string) string { return "" },
+		WorkspacesRoot:     root,
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
 	})
 
 	first, err := svc.InspectForm(context.Background(), "tester", srv.URL, FormInspectOptions{

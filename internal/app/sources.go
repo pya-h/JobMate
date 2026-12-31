@@ -753,16 +753,21 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 			"skipped": res.SourcesSkipped,
 			"force":   opts.Force,
 		})
+		startMsg := fmt.Sprintf("starting discovery across %d sources (%d skipped)", len(dueSources), res.SourcesSkipped)
+		if len(dueSources) == 0 {
+			startMsg = fmt.Sprintf("0 sources due (%d skipped — enable Force Poll All to re-poll now)", res.SourcesSkipped)
+		}
 		s.emitEvent(Event{
 			Kind:      EventProgress,
 			Stage:     "discover",
-			Message:   fmt.Sprintf("starting discovery across %d sources (%d skipped)", len(dueSources), res.SourcesSkipped),
+			Message:   startMsg,
 			UserSlug:  ws.UserSlug,
 			Timestamp: time.Now().UTC(),
 			Data: map[string]any{
 				"phase":   "start",
 				"current": 0,
 				"total":   len(dueSources),
+				"skipped": res.SourcesSkipped,
 			},
 		})
 
@@ -932,20 +937,32 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		return res, err
 	}
 
-	applog.FromContext(ctx).Info("discover_done", fmt.Sprintf("polled=%d fetched=%d unique=%d dedup=%d snowball=%d pruned=%d", res.SourcesPolled, res.RawJobsFetched, res.UniqueJobsSaved, res.DuplicatesMerged, res.SnowballAdded, res.SourcesPruned), nil)
+	doneMsg := fmt.Sprintf("polled=%d fetched=%d unique=%d dedup=%d snowball=%d pruned=%d", res.SourcesPolled, res.RawJobsFetched, res.UniqueJobsSaved, res.DuplicatesMerged, res.SnowballAdded, res.SourcesPruned)
+	if res.SourcesPolled == 0 && res.SourcesSkipped > 0 {
+		doneMsg = fmt.Sprintf("0 sources due (%d skipped — enable Force Poll All to re-poll now)", res.SourcesSkipped)
+	}
+	applog.FromContext(ctx).Info("discover_done", doneMsg, nil)
 	s.emitEvent(Event{
 		Kind:      EventProgress,
 		Stage:     "discover",
-		Message:   fmt.Sprintf("polled=%d fetched=%d unique=%d dedup=%d snowball=%d pruned=%d", res.SourcesPolled, res.RawJobsFetched, res.UniqueJobsSaved, res.DuplicatesMerged, res.SnowballAdded, res.SourcesPruned),
+		Message:   doneMsg,
 		UserSlug:  ws.UserSlug,
 		Timestamp: now,
 		Data: map[string]any{
-			"phase":        "done",
-			"current":      res.SourcesPolled,
-			"total":        res.SourcesPolled,
-			"jobs_fetched": res.RawJobsFetched,
-			"unique_saved": res.UniqueJobsSaved,
-			"errors":       len(res.Errors),
+			"phase":             "done",
+			"operation":         "discover",
+			"current":           res.SourcesPolled,
+			"total":             res.SourcesPolled,
+			"sources_polled":    res.SourcesPolled,
+			"sources_skipped":   res.SourcesSkipped,
+			"not_modified":      res.NotModifiedCount,
+			"jobs_fetched":      res.RawJobsFetched,
+			"unique_saved":      res.UniqueJobsSaved,
+			"duplicates_merged": res.DuplicatesMerged,
+			"snowball_added":    res.SnowballAdded,
+			"sources_pruned":    res.SourcesPruned,
+			"errors_count":      len(res.Errors),
+			"sample_jobs":       res.SampleJobs,
 		},
 	})
 	logRun.Finish(nil, fmt.Sprintf("polled=%d fetched=%d saved=%d dups=%d errors=%d", res.SourcesPolled, res.RawJobsFetched, res.UniqueJobsSaved, res.DuplicatesMerged, len(res.Errors)))

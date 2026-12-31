@@ -237,7 +237,18 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 		Message:   fmt.Sprintf("evaluated %d jobs (%d eligible, %d needs research)", res.JobsEvaluated, res.EligibleCount, res.NeedsResearchCnt),
 		UserSlug:  ws.UserSlug,
 		Timestamp: time.Now().UTC(),
-		Data:      map[string]any{"phase": "done", "current": res.JobsEvaluated, "total": res.JobsEvaluated},
+		Data: map[string]any{
+			"phase":                "done",
+			"operation":            "evaluate",
+			"current":              res.JobsEvaluated,
+			"total":                res.JobsEvaluated,
+			"jobs_evaluated":       res.JobsEvaluated,
+			"eligible_count":       res.EligibleCount,
+			"needs_research_count": res.NeedsResearchCnt,
+			"ineligible_count":     res.IneligibleCount,
+			"scam_count":           res.ScamFlaggedCount,
+			"agency_count":         res.AgencyCount,
+		},
 	})
 	logRun.Finish(nil, fmt.Sprintf("evaluated=%d eligible=%d needs_research=%d ineligible=%d", res.JobsEvaluated, res.EligibleCount, res.NeedsResearchCnt, res.IneligibleCount))
 	return res, nil

@@ -550,11 +550,15 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			UserSlug:  ws.UserSlug,
 			Timestamp: report.FinishedAt,
 			Data: map[string]any{
-				"phase":   "done",
-				"current": len(targets),
-				"total":   len(targets),
-				"applied": len(report.AppliedSlugs),
-				"pending": len(report.PendingSlugs),
+				"phase":             "done",
+				"current":           len(targets),
+				"total":             len(targets),
+				"applied":           len(report.AppliedSlugs),
+				"pending":           len(report.PendingSlugs),
+				"awaiting_approval": report.BlockerBreakdown["AWAITING_APPROVAL"],
+				"rejected_count":    report.RejectedCount,
+				"blocker_breakdown": report.BlockerBreakdown,
+				"report_path":       reportPath,
 			},
 		})
 		return nil

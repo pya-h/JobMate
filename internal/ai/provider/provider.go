@@ -62,6 +62,58 @@ type HealthStatus struct {
 	ErrorDetail string `json:"error_detail,omitempty"`
 }
 
+// IsChatModel filters out audio, embedding, rerank, moderation, image, video,
+// and safety-classifier models so chat model selection only considers text
+// generation models.
+func IsChatModel(modelID string) bool {
+	low := strings.ToLower(strings.TrimSpace(modelID))
+	if low == "" {
+		return false
+	}
+	for _, kw := range nonChatModelKeywords {
+		if strings.Contains(low, kw) {
+			return false
+		}
+	}
+	return true
+}
+
+var nonChatModelKeywords = []string{
+	"whisper",
+	"tts",
+	"text-to-speech",
+	"speech",
+	"transcribe",
+	"embedding",
+	"embed",
+	"rerank",
+	"moderation",
+	"dall-e",
+	"flux",
+	"stable-diffusion",
+	"sdxl",
+	"imagen",
+	"midjourney",
+	"realtime",
+	"audio",
+	"guard",
+	"shieldgemma",
+	"prompt-guard",
+	"bge-",
+	"e5-",
+	"jina-embeddings",
+	"sora",
+	"veo",
+	"music",
+	"vision-only",
+	"ocr",
+}
+
+// EndpointProvider is implemented by providers backed by an HTTP base URL.
+type EndpointProvider interface {
+	BaseURL() string
+}
+
 type Provider interface {
 	Name() string
 	IsLocal() bool

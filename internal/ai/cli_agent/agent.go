@@ -104,6 +104,12 @@ func (a *Adapter) Name() string           { return a.cfg.Name }
 func (a *Adapter) IsLocal() bool          { return a.cfg.Local }
 func (a *Adapter) TrainsOnFreeTier() bool { return a.cfg.TrainsOnFreeTier }
 func (a *Adapter) CostTier() string       { return "cli_agent_free" }
+func (a *Adapter) BaseURL() string {
+	if a.cfg.Mode == ModeOpenCodeServe {
+		return a.cfg.ServeURL
+	}
+	return ""
+}
 
 func (a *Adapter) ListModels(_ context.Context) ([]provider.ModelInfo, error) {
 	if a.cfg.DefaultModel == "" {

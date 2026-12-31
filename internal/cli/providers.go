@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+
+	"github.com/pya-h/JobMate/internal/app"
 )
 
 func newProvidersCmd(r *Runner) *cobra.Command {
@@ -35,6 +37,9 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 				if !p.Active {
 					state = "inactive (" + p.SkippedReason + ")"
 					style = styleDim
+				} else if p.Local && p.Reachable != nil && !*p.Reachable {
+					state = "offline (local server not running)"
+					style = styleWarn
 				}
 				if err := renderStatusLine(r.Out, p.Name, state, style); err != nil {
 					return err
@@ -133,9 +138,10 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 	})
 
 	var modelProvider string
+	var modelScope string
 	modelsCmd := &cobra.Command{
 		Use:   "models [provider]",
-		Short: "List live and configured models for active AI providers",
+		Short: "List live and configured chat models for active AI providers",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			filter := modelProvider
@@ -145,12 +151,12 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 			cctx, cancel := context.WithTimeout(cmd.Context(), 30*time.Second)
 			defer cancel()
 
-			views, err := r.serviceForFlags().ListProviderModels(cctx, r.Flags.UserSlug, filter)
+			views, err := r.serviceForFlags().ListProviderModels(cctx, r.Flags.UserSlug, filter, modelScope)
 			if err != nil {
 				return fmt.Errorf("providers models: %w", err)
 			}
 			if r.Flags.JSON {
-				return writeJSON(r.Out, map[string]any{"providers": views})
+				return writeJSON(r.Out, map[string]any{"providers": views, "model_scope": modelScope})
 			}
 			for _, v := range views {
 				header := fmt.Sprintf("%s (%d models)", v.Provider, len(v.Models))
@@ -174,43 +180,72 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 		},
 	}
 	modelsCmd.Flags().StringVar(&modelProvider, "provider", "", "filter to a single provider name")
+	modelsCmd.Flags().StringVar(&modelScope, "scope", "", "filter models by scope (free|all; defaults to workspace setting)")
 	cmd.AddCommand(modelsCmd)
 
 	var keepCheapTrivial bool
+	var selectScope string
+	var selectExec string
+	var selectBatchSize int
 	selectCmd := &cobra.Command{
-		Use:     "select <auto|offline|provider:model|model>",
+		Use:     "select [auto|offline|provider:model|model]",
 		Aliases: []string{"use"},
-		Short:   "Select AI routing mode or pin a specific provider/model",
-		Args:    cobra.ExactArgs(1),
+		Short:   "Select AI routing mode, free/all scope, single/batch execution, or pin a model",
+		Args:    cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			spec := strings.TrimSpace(args[0])
-			mode := ""
-			pinned := ""
-			var forceCheap *bool
-			switch strings.ToLower(spec) {
-			case "auto":
-				mode = "auto"
-				if cmd.Flags().Changed("keep-cheap-trivial") {
-					forceCheap = &keepCheapTrivial
+			opts := app.SelectAIOptions{}
+			if len(args) == 1 {
+				spec := strings.TrimSpace(args[0])
+				var mode, pinned string
+				switch strings.ToLower(spec) {
+				case "auto":
+					mode = "auto"
+					opts.Mode = &mode
+					opts.PinnedModel = &pinned
+				case "offline", "offline_local_only", "local":
+					mode = "offline_local_only"
+					opts.Mode = &mode
+					opts.PinnedModel = &pinned
+				default:
+					mode = "pinned"
+					pinned = spec
+					opts.Mode = &mode
+					opts.PinnedModel = &pinned
+					if !cmd.Flags().Changed("keep-cheap-trivial") {
+						fc := keepCheapTrivial
+						opts.ForceCheapForTrivial = &fc
+					}
 				}
-			case "offline", "offline_local_only", "local":
-				mode = "offline_local_only"
-			default:
-				mode = "pinned"
-				pinned = spec
+			}
+			if cmd.Flags().Changed("keep-cheap-trivial") {
 				fc := keepCheapTrivial
-				forceCheap = &fc
+				opts.ForceCheapForTrivial = &fc
+			}
+			if cmd.Flags().Changed("scope") {
+				sc := selectScope
+				opts.ModelScope = &sc
+			}
+			if cmd.Flags().Changed("exec") {
+				ex := selectExec
+				opts.ExecutionMode = &ex
+			}
+			if cmd.Flags().Changed("batch-size") {
+				bs := selectBatchSize
+				opts.BatchSize = &bs
+			}
+			if opts.Mode == nil && opts.PinnedModel == nil && opts.ForceCheapForTrivial == nil && opts.ModelScope == nil && opts.ExecutionMode == nil && opts.BatchSize == nil {
+				return fmt.Errorf("providers select: provide a mode/model argument or at least one flag (--scope, --exec, --batch-size, --keep-cheap-trivial)")
 			}
 			cctx, cancel := context.WithTimeout(cmd.Context(), 15*time.Second)
 			defer cancel()
-			view, err := r.serviceForFlags().SelectAIModel(cctx, r.Flags.UserSlug, mode, pinned, forceCheap)
+			view, err := r.serviceForFlags().SelectAIOptions(cctx, r.Flags.UserSlug, opts)
 			if err != nil {
 				return fmt.Errorf("providers select: %w", err)
 			}
 			if r.Flags.JSON {
 				return writeJSON(r.Out, view)
 			}
-			label := view.AIMode
+			label := fmt.Sprintf("%s (scope=%s, exec=%s, batch=%d)", view.AIMode, view.ModelScope, view.ExecutionMode, view.BatchSize)
 			if view.PinnedModel != "" {
 				label += " -> " + view.PinnedModel
 			}
@@ -218,6 +253,9 @@ func newProvidersCmd(r *Runner) *cobra.Command {
 		},
 	}
 	selectCmd.Flags().BoolVar(&keepCheapTrivial, "keep-cheap-trivial", false, "keep routing trivial nano tasks to cheap free models when pinned")
+	selectCmd.Flags().StringVar(&selectScope, "scope", "", "model scope: free or all")
+	selectCmd.Flags().StringVar(&selectExec, "exec", "", "execution mode: single or batch")
+	selectCmd.Flags().IntVar(&selectBatchSize, "batch-size", 0, "number of models to query in batch mode (2-5)")
 	cmd.AddCommand(selectCmd)
 
 	cmd.AddCommand(&cobra.Command{

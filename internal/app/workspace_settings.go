@@ -18,6 +18,9 @@ type WorkspaceSettingsView struct {
 	ApplyMode                   string   `json:"apply_mode"`
 	CoverLetterPolicy           string   `json:"cover_letter_policy"`
 	AIMode                      string   `json:"ai_mode"`
+	ModelScope                  string   `json:"model_scope"`
+	ExecutionMode               string   `json:"execution_mode"`
+	BatchSize                   int      `json:"batch_size"`
 	PinnedModel                 string   `json:"pinned_model"`
 	ForceCheapForTrivial        bool     `json:"force_cheap_for_trivial"`
 	CouncilEnabled              bool     `json:"council_enabled"`
@@ -61,6 +64,9 @@ type WorkspaceSettingsPatch struct {
 	ApplyMode                   *string  `json:"apply_mode"`
 	CoverLetterPolicy           *string  `json:"cover_letter_policy"`
 	AIMode                      *string  `json:"ai_mode"`
+	ModelScope                  *string  `json:"model_scope"`
+	ExecutionMode               *string  `json:"execution_mode"`
+	BatchSize                   *int     `json:"batch_size"`
 	PinnedModel                 *string  `json:"pinned_model"`
 	ForceCheapForTrivial        *bool    `json:"force_cheap_for_trivial"`
 	CouncilEnabled              *bool    `json:"council_enabled"`
@@ -167,6 +173,30 @@ func (s *Service) UpdateWorkspaceSettings(ctx context.Context, userSlug string, 
 			default:
 				return invalidSetting("ai.mode", *patch.AIMode)
 			}
+		}
+		if patch.ModelScope != nil {
+			sc := domain.AIModelScope(strings.ToLower(strings.TrimSpace(*patch.ModelScope)))
+			switch sc {
+			case domain.AIModelScopeFree, domain.AIModelScopeAll:
+				cfg.AI.ModelScope = sc
+			default:
+				return invalidSetting("model_scope", *patch.ModelScope)
+			}
+		}
+		if patch.ExecutionMode != nil {
+			ex := domain.AIExecutionMode(strings.ToLower(strings.TrimSpace(*patch.ExecutionMode)))
+			switch ex {
+			case domain.AIExecutionSingle, domain.AIExecutionBatch:
+				cfg.AI.ExecutionMode = ex
+			default:
+				return invalidSetting("execution_mode", *patch.ExecutionMode)
+			}
+		}
+		if patch.BatchSize != nil {
+			if *patch.BatchSize < 2 || *patch.BatchSize > 5 {
+				return invalidSetting("batch_size", fmt.Sprintf("%d", *patch.BatchSize))
+			}
+			cfg.AI.BatchSize = *patch.BatchSize
 		}
 		if patch.PinnedModel != nil {
 			cfg.AI.PinnedModel = strings.TrimSpace(*patch.PinnedModel)
@@ -337,10 +367,25 @@ func cleanStringList(items []string) []string {
 }
 
 func workspaceSettingsView(ws workspace.Paths, cfg config.Config) WorkspaceSettingsView {
+	scope := cfg.AI.ModelScope
+	if scope == "" {
+		scope = domain.AIModelScopeFree
+	}
+	execMode := cfg.AI.ExecutionMode
+	if execMode == "" {
+		execMode = domain.AIExecutionSingle
+	}
+	batchSize := cfg.AI.BatchSize
+	if batchSize == 0 {
+		batchSize = 3
+	}
 	return WorkspaceSettingsView{
 		ApplyMode:                   string(cfg.Automation.ApplyMode),
 		CoverLetterPolicy:           string(cfg.Automation.CoverLetterPolicy),
 		AIMode:                      string(cfg.AI.Mode),
+		ModelScope:                  string(scope),
+		ExecutionMode:               string(execMode),
+		BatchSize:                   batchSize,
 		PinnedModel:                 cfg.AI.PinnedModel,
 		ForceCheapForTrivial:        cfg.AI.ForceCheapForTrivial,
 		CouncilEnabled:              cfg.AI.Council.Enabled,

@@ -91,9 +91,10 @@ func TestProcessJobURLAndAuditEndToEnd(t *testing.T) {
 
 	root := t.TempDir()
 	svc := app.NewService(app.Options{
-		WorkspacesRoot: root,
-		Seams:          app.ComputeSeams{KBChunkParser: compute.NewKBChunkParser()},
-		Getenv:         func(string) string { return "" },
+		WorkspacesRoot:     root,
+		Seams:              app.ComputeSeams{KBChunkParser: compute.NewKBChunkParser()},
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
 	})
 	if _, err := svc.InitWorkspace(context.Background(), "dev"); err != nil {
 		t.Fatalf("InitWorkspace: %v", err)
@@ -187,9 +188,10 @@ func TestProcessJobURLSnowballsATSCapturesFormAndReturnsProvenance(t *testing.T)
 
 	root := t.TempDir()
 	svc := app.NewService(app.Options{
-		WorkspacesRoot: root,
-		Seams:          app.ComputeSeams{KBChunkParser: compute.NewKBChunkParser()},
-		Getenv:         func(string) string { return "" },
+		WorkspacesRoot:     root,
+		Seams:              app.ComputeSeams{KBChunkParser: compute.NewKBChunkParser()},
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
 	})
 	if _, err := svc.InitWorkspace(context.Background(), "snow"); err != nil {
 		t.Fatalf("InitWorkspace: %v", err)

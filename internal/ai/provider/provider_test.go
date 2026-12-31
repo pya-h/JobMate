@@ -229,3 +229,46 @@ func TestOpenAICompatSchemaFallbackOn400(t *testing.T) {
 		t.Fatalf("unexpected resp: text=%q thinking=%q", resp.Text, resp.Thinking)
 	}
 }
+
+func TestIsChatModelCloudflareAndHTTP402(t *testing.T) {
+	if provider.IsChatModel("whisper-large-v3") || provider.IsChatModel("text-embedding-3-large") || provider.IsChatModel("playai-tts") || provider.IsChatModel("@cf/baai/bge-large-en-v1.5") || provider.IsChatModel("llama-guard-3-8b") {
+		t.Fatal("expected non-chat models to be filtered out")
+	}
+	if !provider.IsChatModel("meta-llama/llama-3.3-70b-instruct:free") || !provider.IsChatModel("openrouter/free") || !provider.IsChatModel("@cf/meta/llama-3.3-70b-instruct-fp8-fast") {
+		t.Fatal("expected chat models to pass IsChatModel")
+	}
+
+	var cfPath string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.Contains(r.URL.Path, "/ai/models/search"):
+			cfPath = r.URL.Path
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"result":[{"name":"@cf/meta/llama-3.3-70b-instruct-fp8-fast"},{"name":"@cf/baai/bge-large-en-v1.5"},{"name":"@cf/openai/whisper-large-v3-turbo"}]}`))
+		case strings.HasSuffix(r.URL.Path, "/chat/completions"):
+			w.WriteHeader(http.StatusPaymentRequired)
+			_, _ = w.Write([]byte(`{"error":"insufficient credits"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	cf := provider.NewOpenAICompat(provider.OpenAICompatConfig{
+		Name:      "cloudflare",
+		BaseURL:   srv.URL + "/client/v4/accounts/acct123/ai/v1",
+		Dialect:   provider.DialectCloudflare,
+		ModelsURL: srv.URL + "/client/v4/accounts/acct123/ai/models/search?task=Text+Generation",
+	})
+	models, err := cf.ListModels(context.Background())
+	if err != nil {
+		t.Fatalf("cf ListModels: %v", err)
+	}
+	if cfPath == "" || len(models) != 1 || models[0].ID != "@cf/meta/llama-3.3-70b-instruct-fp8-fast" || !models[0].IsFree {
+		t.Fatalf("unexpected cloudflare models: path=%q models=%+v", cfPath, models)
+	}
+
+	if _, err := cf.Generate(context.Background(), provider.GenerateRequest{Model: models[0].ID, Prompt: "hi"}); !domain.IsKind(err, domain.ErrKindRateLimited) || !strings.Contains(err.Error(), "http 402") {
+		t.Fatalf("expected http 402 RateLimited error, got %v", err)
+	}
+}

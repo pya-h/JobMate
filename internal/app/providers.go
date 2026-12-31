@@ -23,6 +23,7 @@ import (
 type ProviderInfo struct {
 	Name             string   `json:"name"`
 	Local            bool     `json:"local"`
+	Reachable        *bool    `json:"reachable,omitempty"`
 	CostTier         string   `json:"cost_tier"`
 	TrainsOnFreeTier bool     `json:"trains_on_free_tier"`
 	SkippedReason    string   `json:"skipped_reason,omitempty"`
@@ -32,12 +33,13 @@ type ProviderInfo struct {
 
 // ProviderModelsView holds discovered and configured models for a single provider.
 type ProviderModelsView struct {
-	Provider string               `json:"provider"`
-	Local    bool                 `json:"local"`
-	CostTier string               `json:"cost_tier"`
-	Active   bool                 `json:"active"`
-	Models   []provider.ModelInfo `json:"models"`
-	Error    string               `json:"error,omitempty"`
+	Provider  string               `json:"provider"`
+	Local     bool                 `json:"local"`
+	Reachable *bool                `json:"reachable,omitempty"`
+	CostTier  string               `json:"cost_tier"`
+	Active    bool                 `json:"active"`
+	Models    []provider.ModelInfo `json:"models"`
+	Error     string               `json:"error,omitempty"`
 }
 
 func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []ProviderInfo, []string) {
@@ -263,14 +265,29 @@ func isLoopbackURL(raw string) bool {
 }
 
 func (s *Service) newAIRouterWithMode(userSlug string, cfg config.Config, mode domain.AIMode, pinnedModel string, identity domain.Identity, st ports.Store, userID int64, runID string, provs ...provider.Provider) *router.Router {
+	return s.newAIRouterFull(userSlug, cfg, mode, cfg.AI.ExecutionMode, "", pinnedModel, identity, st, userID, runID, provs...)
+}
+
+func (s *Service) newAIRouterFull(userSlug string, cfg config.Config, mode domain.AIMode, execMode domain.AIExecutionMode, cacheNS, pinnedModel string, identity domain.Identity, st ports.Store, userID int64, runID string, provs ...provider.Provider) *router.Router {
 	if len(provs) == 0 {
 		provs, _, _ = s.BuildProviders(cfg)
 	}
 	if len(provs) == 0 {
 		return nil
 	}
+	scope := cfg.AI.ModelScope
+	if scope == "" {
+		scope = domain.AIModelScopeFree
+	}
+	if execMode == "" {
+		execMode = domain.AIExecutionSingle
+	}
 	rOpts := router.Options{
 		Mode:                   mode,
+		ModelScope:             scope,
+		ExecutionMode:          execMode,
+		BatchSize:              cfg.AI.BatchSize,
+		CacheNamespace:         cacheNS,
 		PinnedModel:            pinnedModel,
 		ForceCheapForTrivial:   cfg.AI.ForceCheapForTrivial,
 		AutoDiscoverFreeModels: cfg.AI.AutoDiscoverFreeModels,
@@ -346,11 +363,12 @@ func (s *Service) wrapProviderWithRouter(userSlug string, cfg config.Config, ide
 		return nil
 	}
 	// Avoid letting a global pinned model override explicitly selected council proposers/judges.
+	// Force single execution and per-provider cache namespace so proposers never collide or recurse.
 	mode := domain.AIModeAuto
 	if cfg.AI.Mode == domain.AIModeOfflineLocalOnly {
 		mode = domain.AIModeOfflineLocalOnly
 	}
-	r := s.newAIRouterWithMode(userSlug, cfg, mode, "", identity, st, userID, runID, p)
+	r := s.newAIRouterFull(userSlug, cfg, mode, domain.AIExecutionSingle, "wrap:"+p.Name(), "", identity, st, userID, runID, p)
 	if r == nil {
 		return p
 	}
@@ -362,7 +380,25 @@ func (s *Service) ListProviders(userSlug string) ([]ProviderInfo, []string, erro
 	if err != nil {
 		return nil, nil, err
 	}
-	_, info, warnings := s.BuildProviders(cfg)
+	provs, info, warnings := s.BuildProviders(cfg)
+	byName := make(map[string]provider.Provider, len(provs))
+	for _, p := range provs {
+		byName[p.Name()] = p
+	}
+	for i := range info {
+		if !info[i].Active || !info[i].Local {
+			continue
+		}
+		if p, ok := byName[info[i].Name]; ok {
+			if ep, hasEP := p.(provider.EndpointProvider); hasEP && strings.TrimSpace(ep.BaseURL()) != "" {
+				reach := router.CheckEndpointReachable(ep.BaseURL())
+				info[i].Reachable = &reach
+				if !reach {
+					info[i].SkippedReason = "local server not running"
+				}
+			}
+		}
+	}
 	return info, warnings, nil
 }
 
@@ -415,6 +451,9 @@ type QuotaStatusView struct {
 type AIStatsSummary struct {
 	UserSlug              string            `json:"user_slug"`
 	AIMode                string            `json:"ai_mode"`
+	ModelScope            string            `json:"model_scope"`
+	ExecutionMode         string            `json:"execution_mode"`
+	BatchSize             int               `json:"batch_size"`
 	PinnedModel           string            `json:"pinned_model,omitempty"`
 	ForceCheapForTrivial  bool              `json:"force_cheap_for_trivial"`
 	CouncilEnabled        bool              `json:"council_enabled"`
@@ -444,9 +483,24 @@ func (s *Service) GetAIStats(ctx context.Context, userSlug string) (AIStatsSumma
 			activeCnt++
 		}
 	}
+	scope := cfg.AI.ModelScope
+	if scope == "" {
+		scope = domain.AIModelScopeFree
+	}
+	execMode := cfg.AI.ExecutionMode
+	if execMode == "" {
+		execMode = domain.AIExecutionSingle
+	}
+	batchSize := cfg.AI.BatchSize
+	if batchSize == 0 {
+		batchSize = 3
+	}
 	out := AIStatsSummary{
 		UserSlug:              ws.UserSlug,
 		AIMode:                string(cfg.AI.Mode),
+		ModelScope:            string(scope),
+		ExecutionMode:         string(execMode),
+		BatchSize:             batchSize,
 		PinnedModel:           cfg.AI.PinnedModel,
 		ForceCheapForTrivial:  cfg.AI.ForceCheapForTrivial,
 		CouncilEnabled:        cfg.AI.Council.Enabled,
@@ -534,13 +588,22 @@ func (s *Service) ResetProviderQuota(ctx context.Context, userSlug, providerName
 	return nil
 }
 
-// ListProviderModels queries active providers concurrently for live models,
-// falling back to configured models on error while surfacing error details.
-func (s *Service) ListProviderModels(ctx context.Context, userSlug, providerFilter string) ([]ProviderModelsView, error) {
+// ListProviderModels queries active providers concurrently for live chat models,
+// skipping unreachable local servers immediately and filtering by scope ("free" or "all").
+func (s *Service) ListProviderModels(ctx context.Context, userSlug, providerFilter string, scopeOpt ...string) ([]ProviderModelsView, error) {
 	_, cfg, err := s.resolveUserAndConfig(userSlug)
 	if err != nil {
 		return nil, err
 	}
+	effectiveScope := strings.ToLower(strings.TrimSpace(string(cfg.AI.ModelScope)))
+	if len(scopeOpt) > 0 && strings.TrimSpace(scopeOpt[0]) != "" {
+		effectiveScope = strings.ToLower(strings.TrimSpace(scopeOpt[0]))
+	}
+	if effectiveScope == "" {
+		effectiveScope = string(domain.AIModelScopeFree)
+	}
+	freeOnly := effectiveScope == string(domain.AIModelScopeFree)
+
 	provs, infos, _ := s.BuildProviders(cfg)
 	filter := strings.ToLower(strings.TrimSpace(providerFilter))
 
@@ -554,6 +617,9 @@ func (s *Service) ListProviderModels(ctx context.Context, userSlug, providerFilt
 		if filter != "" && !strings.EqualFold(p.Name(), filter) {
 			continue
 		}
+		if filter == "" && freeOnly && p.CostTier() == "paid" {
+			continue
+		}
 		selected = append(selected, p)
 	}
 
@@ -563,27 +629,55 @@ func (s *Service) ListProviderModels(ctx context.Context, userSlug, providerFilt
 		wg.Add(1)
 		go func(idx int, prov provider.Provider) {
 			defer wg.Done()
-			pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			models, lErr := prov.ListModels(pCtx)
 			view := ProviderModelsView{
 				Provider: prov.Name(),
 				Local:    prov.IsLocal(),
 				CostTier: prov.CostTier(),
 				Active:   true,
-				Models:   models,
+				Models:   []provider.ModelInfo{},
 			}
+			if prov.IsLocal() {
+				if ep, hasEP := prov.(provider.EndpointProvider); hasEP && strings.TrimSpace(ep.BaseURL()) != "" {
+					reach := router.CheckEndpointReachable(ep.BaseURL())
+					view.Reachable = &reach
+					if !reach {
+						view.Error = "local server not running"
+						results[idx] = view
+						return
+					}
+				}
+			}
+			pCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			models, lErr := prov.ListModels(pCtx)
 			if lErr != nil {
 				view.Error = lErr.Error()
 				if info, ok := infoByName[prov.Name()]; ok {
 					for _, cm := range info.ConfiguredModels {
-						view.Models = append(view.Models, provider.ModelInfo{ID: cm, Provider: prov.Name(), IsFree: prov.IsLocal()})
+						if !provider.IsChatModel(cm) {
+							continue
+						}
+						isFree := prov.IsLocal() || prov.CostTier() != "paid"
+						if freeOnly && !isFree {
+							continue
+						}
+						view.Models = append(view.Models, provider.ModelInfo{ID: cm, Provider: prov.Name(), IsFree: isFree})
 					}
 				}
+				results[idx] = view
+				return
 			}
-			if view.Models == nil {
-				view.Models = []provider.ModelInfo{}
+			filtered := make([]provider.ModelInfo, 0, len(models))
+			for _, m := range models {
+				if !provider.IsChatModel(m.ID) {
+					continue
+				}
+				if freeOnly && !m.IsFree {
+					continue
+				}
+				filtered = append(filtered, m)
 			}
+			view.Models = filtered
 			results[idx] = view
 		}(i, p)
 	}
@@ -591,9 +685,20 @@ func (s *Service) ListProviderModels(ctx context.Context, userSlug, providerFilt
 	return results, nil
 }
 
+// SelectAIOptions holds optional AI routing preference overrides.
+type SelectAIOptions struct {
+	Mode                 *string
+	PinnedModel          *string
+	ForceCheapForTrivial *bool
+	ModelScope           *string
+	ExecutionMode        *string
+	BatchSize            *int
+}
+
 // SelectAIModel persists AI routing mode, pinned model, and force_cheap_for_trivial
 // and broadcasts an EventAgentConfig update to connected UI clients.
 func (s *Service) SelectAIModel(ctx context.Context, userSlug, mode, pinnedModel string, forceCheap *bool) (WorkspaceSettingsView, error) {
+	var modePtr, pinnedPtr *string
 	m := strings.ToLower(strings.TrimSpace(mode))
 	switch m {
 	case "offline":
@@ -606,10 +711,45 @@ func (s *Service) SelectAIModel(ctx context.Context, userSlug, mode, pinnedModel
 		}
 	}
 	pm := strings.TrimSpace(pinnedModel)
-	patch := WorkspaceSettingsPatch{
-		AIMode:               &m,
-		PinnedModel:          &pm,
+	modePtr = &m
+	pinnedPtr = &pm
+	return s.SelectAIOptions(ctx, userSlug, SelectAIOptions{
+		Mode:                 modePtr,
+		PinnedModel:          pinnedPtr,
 		ForceCheapForTrivial: forceCheap,
+	})
+}
+
+// SelectAIOptions persists any subset of AI routing settings and broadcasts EventAgentConfig.
+func (s *Service) SelectAIOptions(ctx context.Context, userSlug string, opts SelectAIOptions) (WorkspaceSettingsView, error) {
+	patch := WorkspaceSettingsPatch{
+		ForceCheapForTrivial: opts.ForceCheapForTrivial,
+		BatchSize:            opts.BatchSize,
+	}
+	if opts.Mode != nil {
+		m := strings.ToLower(strings.TrimSpace(*opts.Mode))
+		if m == "offline" {
+			m = string(domain.AIModeOfflineLocalOnly)
+		}
+		if m != "" {
+			patch.AIMode = &m
+		}
+	}
+	if opts.PinnedModel != nil {
+		pm := strings.TrimSpace(*opts.PinnedModel)
+		patch.PinnedModel = &pm
+	}
+	if opts.ModelScope != nil {
+		sc := strings.ToLower(strings.TrimSpace(*opts.ModelScope))
+		if sc != "" {
+			patch.ModelScope = &sc
+		}
+	}
+	if opts.ExecutionMode != nil {
+		ex := strings.ToLower(strings.TrimSpace(*opts.ExecutionMode))
+		if ex != "" {
+			patch.ExecutionMode = &ex
+		}
 	}
 	view, err := s.UpdateWorkspaceSettings(ctx, userSlug, patch)
 	if err != nil {
@@ -618,11 +758,14 @@ func (s *Service) SelectAIModel(ctx context.Context, userSlug, mode, pinnedModel
 	s.emitEvent(Event{
 		Kind:      EventAgentConfig,
 		Stage:     "ai",
-		Message:   fmt.Sprintf("AI mode=%s model=%s", view.AIMode, view.PinnedModel),
+		Message:   fmt.Sprintf("AI mode=%s scope=%s exec=%s model=%s", view.AIMode, view.ModelScope, view.ExecutionMode, view.PinnedModel),
 		UserSlug:  userSlug,
 		Timestamp: time.Now().UTC(),
 		Data: map[string]any{
 			"ai_mode":                 view.AIMode,
+			"model_scope":             view.ModelScope,
+			"execution_mode":          view.ExecutionMode,
+			"batch_size":              view.BatchSize,
 			"pinned_model":            view.PinnedModel,
 			"force_cheap_for_trivial": view.ForceCheapForTrivial,
 		},

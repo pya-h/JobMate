@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -23,13 +25,22 @@ import (
 
 const (
 	defaultCooldown        = 60 * time.Second
+	modelBadStatusCooldown = 5 * time.Minute
 	modelDiscoveryRetryTTL = 30 * time.Second
 	promptCacheTTL         = 24 * time.Hour
+	localProbeTimeout      = 350 * time.Millisecond
+	localReachableTTL      = 30 * time.Second
+	localUnreachableTTL    = 15 * time.Second
 	maxMemCacheEntries     = 512
 	memCacheEvictBatch     = 128
 	streamFlushInterval    = 80 * time.Millisecond
 	streamFlushBytes       = 64
 	maxEventTextPreview    = 1200
+	defaultBatchSize       = 3
+	minBatchSize           = 2
+	maxBatchSize           = 5
+	maxSingleAttempts      = 8
+	maxModelsPerProvider   = 2
 	DefaultNanoBatch       = 25
 	minNanoBatchItems      = 1
 	maxNanoBatchItems      = 30
@@ -55,28 +66,77 @@ type AgentEvent struct {
 	WillFallback bool   `json:"will_fallback,omitempty"`
 }
 
+type probeEntry struct {
+	reachable bool
+	expiresAt time.Time
+}
+
+// CheckEndpointReachable performs a fast TCP dial probe against a provider base URL.
+func CheckEndpointReachable(rawURL string) bool {
+	addr, ok := endpointHostPort(rawURL)
+	if !ok {
+		return false
+	}
+	conn, err := net.DialTimeout("tcp", addr, localProbeTimeout)
+	if err != nil {
+		return false
+	}
+	if cErr := conn.Close(); cErr != nil {
+		return true
+	}
+	return true
+}
+
+func endpointHostPort(rawURL string) (string, bool) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return "", false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return "", false
+	}
+	host := u.Hostname()
+	port := u.Port()
+	if port == "" {
+		switch strings.ToLower(u.Scheme) {
+		case "https":
+			port = "443"
+		default:
+			port = "80"
+		}
+	}
+	return net.JoinHostPort(host, port), true
+}
+
 // Process-wide sequence avoids ai_calls primary-key collisions when multiple
 // routers (e.g. council proposers and judge) finish within the same nanosecond.
 var globalCallSeq atomic.Uint64
 
 // SharedState carries cross-call prompt cache, cooldowns, disable flags,
-// cache hit counters, and Thompson sampling arms across router instances.
+// local liveness probes, cache hit counters, and Thompson sampling arms across router instances.
 type SharedState struct {
-	mu         sync.Mutex
-	memCache   map[string]provider.GenerateResponse
-	cacheOrder []string
-	disabled   map[string]string
-	cooldowns  map[string]time.Time
-	cacheHits  atomic.Int64
-	Tracker    *bench.ThompsonTracker
+	mu             sync.Mutex
+	memCache       map[string]provider.GenerateResponse
+	cacheOrder     []string
+	disabled       map[string]string
+	cooldowns      map[string]time.Time
+	modelDisabled  map[string]string
+	modelCooldowns map[string]time.Time
+	probeCache     map[string]probeEntry
+	cacheHits      atomic.Int64
+	Tracker        *bench.ThompsonTracker
 }
 
 func NewSharedState(seed uint64) *SharedState {
 	return &SharedState{
-		memCache:  make(map[string]provider.GenerateResponse),
-		disabled:  make(map[string]string),
-		cooldowns: make(map[string]time.Time),
-		Tracker:   bench.NewThompsonTracker(seed),
+		memCache:       make(map[string]provider.GenerateResponse),
+		disabled:       make(map[string]string),
+		cooldowns:      make(map[string]time.Time),
+		modelDisabled:  make(map[string]string),
+		modelCooldowns: make(map[string]time.Time),
+		probeCache:     make(map[string]probeEntry),
+		Tracker:        bench.NewThompsonTracker(seed),
 	}
 }
 
@@ -96,9 +156,13 @@ func (ss *SharedState) ResetProvider(name string) {
 	if name == "" {
 		clear(ss.disabled)
 		clear(ss.cooldowns)
+		clear(ss.modelDisabled)
+		clear(ss.modelCooldowns)
+		clear(ss.probeCache)
 		return
 	}
 	lower := strings.ToLower(strings.TrimSpace(name))
+	prefix := lower + ":"
 	for k := range ss.disabled {
 		if strings.EqualFold(k, lower) {
 			delete(ss.disabled, k)
@@ -109,6 +173,59 @@ func (ss *SharedState) ResetProvider(name string) {
 			delete(ss.cooldowns, k)
 		}
 	}
+	for k := range ss.modelDisabled {
+		if strings.HasPrefix(strings.ToLower(k), prefix) {
+			delete(ss.modelDisabled, k)
+		}
+	}
+	for k := range ss.modelCooldowns {
+		if strings.HasPrefix(strings.ToLower(k), prefix) {
+			delete(ss.modelCooldowns, k)
+		}
+	}
+	clear(ss.probeCache)
+}
+
+func (ss *SharedState) MarkLocalUnreachable(rawURL string, now time.Time) {
+	if ss == nil {
+		return
+	}
+	addr, ok := endpointHostPort(rawURL)
+	if !ok {
+		return
+	}
+	ss.mu.Lock()
+	if ss.probeCache == nil {
+		ss.probeCache = make(map[string]probeEntry)
+	}
+	ss.probeCache[addr] = probeEntry{reachable: false, expiresAt: now.Add(localUnreachableTTL)}
+	ss.mu.Unlock()
+}
+
+func (ss *SharedState) probeLocal(rawURL string, now time.Time) bool {
+	addr, ok := endpointHostPort(rawURL)
+	if !ok {
+		return true
+	}
+	ss.mu.Lock()
+	if entry, hit := ss.probeCache[addr]; hit && now.Before(entry.expiresAt) {
+		ss.mu.Unlock()
+		return entry.reachable
+	}
+	ss.mu.Unlock()
+
+	reachable := CheckEndpointReachable(rawURL)
+	ttl := localUnreachableTTL
+	if reachable {
+		ttl = localReachableTTL
+	}
+	ss.mu.Lock()
+	if ss.probeCache == nil {
+		ss.probeCache = make(map[string]probeEntry)
+	}
+	ss.probeCache[addr] = probeEntry{reachable: reachable, expiresAt: now.Add(ttl)}
+	ss.mu.Unlock()
+	return reachable
 }
 
 func (ss *SharedState) storeMemCache(hash string, resp provider.GenerateResponse) {
@@ -142,6 +259,10 @@ func (ss *SharedState) loadMemCache(hash string) (provider.GenerateResponse, boo
 
 type Options struct {
 	Mode                   domain.AIMode
+	ModelScope             domain.AIModelScope
+	ExecutionMode          domain.AIExecutionMode
+	BatchSize              int
+	CacheNamespace         string
 	PinnedProvider         string
 	PinnedModel            string
 	ForceCheapForTrivial   bool
@@ -163,13 +284,16 @@ type Options struct {
 
 type providerState struct {
 	prov               provider.Provider
-	disabledReason     string // permanent for session on region/ToS 403
+	disabledReason     string // permanent for session on region/ToS 403 or auth 401
 	cooldownUntil      time.Time
 	resetAt            time.Time
 	rpdUsed            int
 	tokensUsed         int64
 	modelRPD           map[string]int
+	modelRPDLimit      map[string]int
 	modelTokens        map[string]int64
+	modelCooldowns     map[string]time.Time
+	modelDisabled      map[string]string
 	rpmRemaining       *int
 	models             []provider.ModelInfo
 	modelsFetched      bool
@@ -183,11 +307,19 @@ type Router struct {
 	order       []string
 	memCache    map[string]provider.GenerateResponse
 	cacheOrder  []string
+	probeCache  map[string]probeEntry
 	hydrated    bool
 	reqCount    int
 	cloudTok    int64
 	cloudDayEnd time.Time
 	now         func() time.Time
+}
+
+type modelCandidate struct {
+	prov  provider.Provider
+	model string
+	score int
+	order int
 }
 
 // ParseProviderModel splits "provider:model" specs while keeping bare model IDs
@@ -207,6 +339,19 @@ func New(opts Options, providers ...provider.Provider) *Router {
 	if opts.Mode == "" {
 		opts.Mode = domain.AIModeAuto
 	}
+	if opts.ModelScope == "" {
+		opts.ModelScope = domain.AIModelScopeAll
+	}
+	if opts.ExecutionMode == "" {
+		opts.ExecutionMode = domain.AIExecutionSingle
+	}
+	if opts.BatchSize == 0 {
+		opts.BatchSize = defaultBatchSize
+	} else if opts.BatchSize < minBatchSize {
+		opts.BatchSize = minBatchSize
+	} else if opts.BatchSize > maxBatchSize {
+		opts.BatchSize = maxBatchSize
+	}
 	if opts.PinnedModel != "" && opts.PinnedProvider == "" {
 		prov, model := ParseProviderModel(opts.PinnedModel)
 		opts.PinnedProvider = prov
@@ -220,16 +365,27 @@ func New(opts Options, providers ...provider.Provider) *Router {
 		nowFn = time.Now
 	}
 	r := &Router{
-		opts:     opts,
-		states:   make(map[string]*providerState, len(providers)),
-		order:    make([]string, 0, len(providers)),
-		memCache: make(map[string]provider.GenerateResponse),
-		now:      nowFn,
+		opts:       opts,
+		states:     make(map[string]*providerState, len(providers)),
+		order:      make([]string, 0, len(providers)),
+		memCache:   make(map[string]provider.GenerateResponse),
+		probeCache: make(map[string]probeEntry),
+		now:        nowFn,
 	}
 	for _, p := range providers {
 		r.Register(p)
 	}
 	return r
+}
+
+func (r *Router) effectiveBatchSize() int {
+	if r.opts.BatchSize < minBatchSize {
+		return defaultBatchSize
+	}
+	if r.opts.BatchSize > maxBatchSize {
+		return maxBatchSize
+	}
+	return r.opts.BatchSize
 }
 
 func (r *Router) Register(p provider.Provider) {
@@ -240,17 +396,31 @@ func (r *Router) Register(p provider.Provider) {
 		r.order = append(r.order, name)
 	}
 	st := &providerState{
-		prov:        p,
-		modelRPD:    make(map[string]int),
-		modelTokens: make(map[string]int64),
+		prov:           p,
+		modelRPD:       make(map[string]int),
+		modelRPDLimit:  make(map[string]int),
+		modelTokens:    make(map[string]int64),
+		modelCooldowns: make(map[string]time.Time),
+		modelDisabled:  make(map[string]string),
 	}
 	if r.opts.Shared != nil {
+		prefix := name + ":"
 		r.opts.Shared.mu.Lock()
 		if reason := r.opts.Shared.disabled[name]; reason != "" {
 			st.disabledReason = reason
 		}
 		if cd := r.opts.Shared.cooldowns[name]; !cd.IsZero() && r.now().Before(cd) {
 			st.cooldownUntil = cd
+		}
+		for k, reason := range r.opts.Shared.modelDisabled {
+			if strings.HasPrefix(k, prefix) && reason != "" {
+				st.modelDisabled[strings.TrimPrefix(k, prefix)] = reason
+			}
+		}
+		for k, cd := range r.opts.Shared.modelCooldowns {
+			if strings.HasPrefix(k, prefix) && !cd.IsZero() && r.now().Before(cd) {
+				st.modelCooldowns[strings.TrimPrefix(k, prefix)] = cd
+			}
 		}
 		r.opts.Shared.mu.Unlock()
 	}
@@ -334,24 +504,54 @@ func (r *Router) hydrateIfNeeded(ctx context.Context) {
 		if st.modelRPD == nil {
 			st.modelRPD = make(map[string]int)
 		}
+		if st.modelRPDLimit == nil {
+			st.modelRPDLimit = make(map[string]int)
+		}
 		if st.modelTokens == nil {
 			st.modelTokens = make(map[string]int64)
+		}
+		if st.modelCooldowns == nil {
+			st.modelCooldowns = make(map[string]time.Time)
+		}
+		if st.modelDisabled == nil {
+			st.modelDisabled = make(map[string]string)
 		}
 		if e.ResetAt != nil && (st.resetAt.IsZero() || e.ResetAt.After(st.resetAt)) {
 			st.resetAt = *e.ResetAt
 		}
 		st.modelRPD[e.Model] = e.RPDUsedToday
+		if e.RPDLimit > 0 {
+			st.modelRPDLimit[e.Model] = e.RPDLimit
+		}
 		st.modelTokens[e.Model] = e.TokensUsedDay
 		st.rpdUsed += e.RPDUsedToday
 		st.tokensUsed += e.TokensUsedDay
 		if !st.prov.IsLocal() {
 			r.cloudTok += e.TokensUsedDay
 		}
-		if e.CooldownUntil != nil && now.Before(*e.CooldownUntil) && e.CooldownUntil.After(st.cooldownUntil) {
-			st.cooldownUntil = *e.CooldownUntil
+		if e.CooldownUntil != nil && now.Before(*e.CooldownUntil) {
+			if e.Model == "" || e.Model == "auto" {
+				if e.CooldownUntil.After(st.cooldownUntil) {
+					st.cooldownUntil = *e.CooldownUntil
+				}
+			} else {
+				if cur := st.modelCooldowns[e.Model]; e.CooldownUntil.After(cur) {
+					st.modelCooldowns[e.Model] = *e.CooldownUntil
+				}
+			}
 		}
-		if e.DisabledReason != "" && st.disabledReason == "" {
-			st.disabledReason = e.DisabledReason
+		if e.DisabledReason != "" {
+			lowerReason := strings.ToLower(e.DisabledReason)
+			isProvWide := e.Model == "" || e.Model == "auto" ||
+				strings.Contains(lowerReason, "region") ||
+				strings.Contains(lowerReason, "auth") ||
+				strings.Contains(lowerReason, "401") ||
+				strings.Contains(lowerReason, "403")
+			if isProvWide && st.disabledReason == "" {
+				st.disabledReason = e.DisabledReason
+			} else if !isProvWide {
+				st.modelDisabled[e.Model] = e.DisabledReason
+			}
 		}
 		if e.RPMRemaining != nil {
 			v := *e.RPMRemaining
@@ -371,6 +571,11 @@ func (r *Router) resetExpiredLocked(now time.Time) {
 		}
 		if !st.cooldownUntil.IsZero() && !now.Before(st.cooldownUntil) {
 			st.cooldownUntil = time.Time{}
+		}
+		for m, cd := range st.modelCooldowns {
+			if !cd.IsZero() && !now.Before(cd) {
+				delete(st.modelCooldowns, m)
+			}
 		}
 		if !st.resetAt.IsZero() && !now.Before(st.resetAt) {
 			st.rpdUsed = 0
@@ -392,8 +597,16 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 	if r.opts.Mode == domain.AIModePinned && (req.Tier != domain.TierNano || !r.opts.ForceCheapForTrivial) {
 		pinKey = r.opts.PinnedProvider + ":" + r.opts.PinnedModel
 	}
+	cacheScope := strings.TrimSpace(r.opts.CacheNamespace)
+	if cacheScope == "" && len(r.order) == 1 {
+		cacheScope = "prov:" + r.order[0]
+	}
 	promptHash := compute.HashBLAKE3Hex([]byte(
-		string(r.opts.Mode) + "\n" +
+		cacheScope + "\n" +
+			string(r.opts.Mode) + "\n" +
+			string(r.opts.ModelScope) + "\n" +
+			string(r.opts.ExecutionMode) + "\n" +
+			strconv.Itoa(r.effectiveBatchSize()) + "\n" +
 			string(req.Tier) + "\n" +
 			req.Model + "\n" +
 			pinKey + "\n" +
@@ -440,10 +653,16 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 		return cached, nil
 	}
 
-	candidates := r.selectCandidates(req)
+	candidates := r.selectRankedCandidates(ctx, req)
 	if len(candidates) == 0 {
 		err := domain.NewError(domain.ErrKindValidationFailed, "router.Generate", "no eligible AI providers available", domain.ErrValidationFailed)
-		logRun.Warn("ai", "no eligible AI providers available", map[string]any{"task": req.Task, "tier": string(req.Tier), "mode": string(r.opts.Mode)})
+		logRun.Warn("ai", "no eligible AI providers available", map[string]any{
+			"task":           req.Task,
+			"tier":           string(req.Tier),
+			"mode":           string(r.opts.Mode),
+			"model_scope":    string(r.opts.ModelScope),
+			"execution_mode": string(r.opts.ExecutionMode),
+		})
 		r.emitAgentEvent(AgentEvent{
 			CallID:    callID,
 			Kind:      "error",
@@ -456,156 +675,35 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 		return provider.GenerateResponse{}, err
 	}
 
-	var lastErr error
-	for idx, cand := range candidates {
-		// Reserve cloud request slot before dispatching to prevent concurrent budget overrun.
-		if err := r.reserveBudget(cand.IsLocal()); err != nil {
-			lastErr = err
-			logRun.Warn("ai", "budget blocked provider candidate", map[string]any{"provider": cand.Name(), "error": err.Error()})
-			continue
-		}
-
-		dispatchReq := req
-		var piiMap map[string]string
-		if !cand.IsLocal() && r.opts.RedactPIIForCloud && r.opts.Redactor != nil {
-			var sysMap map[string]string
-			dispatchReq.System, sysMap = r.opts.Redactor.Redact(req.System)
-			dispatchReq.Prompt, piiMap = r.opts.Redactor.Redact(req.Prompt)
-			if len(sysMap) > 0 {
-				if piiMap == nil {
-					piiMap = sysMap
-				} else {
-					for k, v := range sysMap {
-						piiMap[k] = v
-					}
-				}
-			}
-		}
-
-		if req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial {
-			if m := r.resolveModelForTier(ctx, cand, req.Tier, true); m != "" {
-				dispatchReq.Model = m
-			}
-		} else if dispatchReq.Model == "" && r.opts.Mode == domain.AIModePinned && r.opts.PinnedModel != "" &&
-			(r.opts.PinnedProvider == "" || cand.Name() == r.opts.PinnedProvider) {
-			dispatchReq.Model = r.opts.PinnedModel
-		} else if dispatchReq.Model == "" {
-			if m := r.resolveModelForTier(ctx, cand, req.Tier, false); m != "" {
-				dispatchReq.Model = m
-			}
-		}
-
-		modelLabel := modelOrDefault(dispatchReq.Model)
-		logRun.Info("ai", "dispatching LLM call", map[string]any{
-			"call_id":  callID,
-			"task":     req.Task,
-			"tier":     string(req.Tier),
-			"mode":     string(r.opts.Mode),
-			"provider": cand.Name(),
-			"model":    modelLabel,
-		})
-		r.emitAgentEvent(AgentEvent{
-			CallID:   callID,
-			Kind:     "start",
-			Task:     req.Task,
-			Tier:     string(req.Tier),
-			Mode:     string(r.opts.Mode),
-			Provider: cand.Name(),
-			Model:    modelLabel,
-		})
-
-		var flusher *streamCoalescer
-		if r.opts.OnAgentEvent != nil {
-			flusher = newStreamCoalescer(func(kind, text string) {
-				r.emitAgentEvent(AgentEvent{
-					CallID:   callID,
-					Kind:     kind,
-					Task:     req.Task,
-					Tier:     string(req.Tier),
-					Mode:     string(r.opts.Mode),
-					Provider: cand.Name(),
-					Model:    modelLabel,
-					Text:     text,
-				})
-			})
-			userOnStream := req.OnStream
-			dispatchReq.OnStream = func(ch provider.StreamChunk) {
-				if userOnStream != nil {
-					userOnStream(ch)
-				}
-				flusher.Push(ch.Kind, ch.Text)
-			}
-		}
-
-		resp, err := cand.Generate(ctx, dispatchReq)
-		if flusher != nil {
-			flusher.Flush()
-		}
+	forceCheap := req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial
+	useBatch := r.opts.ExecutionMode == domain.AIExecutionBatch &&
+		r.opts.Mode != domain.AIModePinned &&
+		!forceCheap &&
+		req.Model == "" &&
+		len(candidates) >= 2
+	if useBatch {
+		resp, err := r.generateBatch(ctx, callID, req, candidates, promptHash)
 		if err != nil {
-			r.refundBudget(cand.IsLocal())
-			if r.opts.Tracker != nil {
-				r.opts.Tracker.Observe(cand.Name()+":"+modelLabel, false)
-				r.opts.Tracker.Observe(cand.Name()+":auto", false)
-			}
+			return provider.GenerateResponse{}, err
+		}
+		r.storeCache(ctx, promptHash, resp)
+		return resp, nil
+	}
+
+	attemptLimit := len(candidates)
+	if attemptLimit > maxSingleAttempts {
+		attemptLimit = maxSingleAttempts
+	}
+	var lastErr error
+	for idx := 0; idx < attemptLimit; idx++ {
+		cand := candidates[idx]
+		willFallback := idx < attemptLimit-1
+		resp, err := r.dispatchCandidate(ctx, callID, req, cand, promptHash, willFallback)
+		if err != nil {
 			lastErr = err
-			willFallback := idx < len(candidates)-1
-			errKind := classifyErrorKind(err)
-			logRun.Warn("ai", "LLM call failed", map[string]any{
-				"call_id":       callID,
-				"task":          req.Task,
-				"provider":      cand.Name(),
-				"model":         modelLabel,
-				"error_kind":    errKind,
-				"error":         err.Error(),
-				"will_fallback": willFallback,
-			})
-			r.emitAgentEvent(AgentEvent{
-				CallID:       callID,
-				Kind:         "error",
-				Task:         req.Task,
-				Tier:         string(req.Tier),
-				Mode:         string(r.opts.Mode),
-				Provider:     cand.Name(),
-				Model:        modelLabel,
-				ErrorKind:    errKind,
-				Error:        err.Error(),
-				WillFallback: willFallback,
-			})
-			r.handleFailure(ctx, cand, dispatchReq.Model, promptHash, req.Tier, err)
 			continue
 		}
-
-		if len(piiMap) > 0 {
-			resp.Text = redact.Restore(resp.Text, piiMap)
-		}
-		if r.opts.Tracker != nil {
-			r.opts.Tracker.Observe(cand.Name()+":"+modelOrDefault(resp.Model), true)
-			r.opts.Tracker.Observe(cand.Name()+":auto", true)
-		}
-		r.recordSuccess(ctx, cand, resp, promptHash, req.Tier)
 		r.storeCache(ctx, promptHash, resp)
-		logRun.Info("ai", "LLM call completed", map[string]any{
-			"call_id":    callID,
-			"task":       req.Task,
-			"provider":   resp.Provider,
-			"model":      modelOrDefault(resp.Model),
-			"tokens_in":  resp.TokensIn,
-			"tokens_out": resp.TokensOut,
-			"latency_ms": resp.LatencyMs,
-		})
-		r.emitAgentEvent(AgentEvent{
-			CallID:    callID,
-			Kind:      "done",
-			Task:      req.Task,
-			Tier:      string(req.Tier),
-			Mode:      string(r.opts.Mode),
-			Provider:  resp.Provider,
-			Model:     modelOrDefault(resp.Model),
-			Text:      previewText(resp.Text, maxEventTextPreview),
-			TokensIn:  resp.TokensIn,
-			TokensOut: resp.TokensOut,
-			LatencyMs: resp.LatencyMs,
-		})
 		return resp, nil
 	}
 
@@ -613,6 +711,302 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 		lastErr = domain.ErrTransport
 	}
 	return provider.GenerateResponse{}, fmt.Errorf("all AI providers failed: %w", lastErr)
+}
+
+func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provider.GenerateRequest, cand modelCandidate, promptHash string, willFallback bool) (provider.GenerateResponse, error) {
+	logRun := applog.FromContext(ctx)
+	p := cand.prov
+
+	// Reserve cloud request slot before dispatching to prevent concurrent budget overrun.
+	if err := r.reserveBudget(p.IsLocal()); err != nil {
+		logRun.Warn("ai", "budget blocked provider candidate", map[string]any{"provider": p.Name(), "error": err.Error()})
+		return provider.GenerateResponse{}, err
+	}
+
+	dispatchReq := req
+	var piiMap map[string]string
+	if !p.IsLocal() && r.opts.RedactPIIForCloud && r.opts.Redactor != nil {
+		var sysMap map[string]string
+		dispatchReq.System, sysMap = r.opts.Redactor.Redact(req.System)
+		dispatchReq.Prompt, piiMap = r.opts.Redactor.Redact(req.Prompt)
+		if len(sysMap) > 0 {
+			if piiMap == nil {
+				piiMap = sysMap
+			} else {
+				for k, v := range sysMap {
+					piiMap[k] = v
+				}
+			}
+		}
+	}
+
+	if dispatchReq.Model == "" && cand.model != "" {
+		dispatchReq.Model = cand.model
+	}
+
+	modelLabel := modelOrDefault(dispatchReq.Model)
+	logRun.Info("ai", "dispatching LLM call", map[string]any{
+		"call_id":        callID,
+		"task":           req.Task,
+		"tier":           string(req.Tier),
+		"mode":           string(r.opts.Mode),
+		"model_scope":    string(r.opts.ModelScope),
+		"execution_mode": string(r.opts.ExecutionMode),
+		"provider":       p.Name(),
+		"model":          modelLabel,
+	})
+	r.emitAgentEvent(AgentEvent{
+		CallID:   callID,
+		Kind:     "start",
+		Task:     req.Task,
+		Tier:     string(req.Tier),
+		Mode:     string(r.opts.Mode),
+		Provider: p.Name(),
+		Model:    modelLabel,
+	})
+
+	var flusher *streamCoalescer
+	if r.opts.OnAgentEvent != nil {
+		flusher = newStreamCoalescer(func(kind, text string) {
+			r.emitAgentEvent(AgentEvent{
+				CallID:   callID,
+				Kind:     kind,
+				Task:     req.Task,
+				Tier:     string(req.Tier),
+				Mode:     string(r.opts.Mode),
+				Provider: p.Name(),
+				Model:    modelLabel,
+				Text:     text,
+			})
+		})
+		userOnStream := req.OnStream
+		dispatchReq.OnStream = func(ch provider.StreamChunk) {
+			if userOnStream != nil {
+				userOnStream(ch)
+			}
+			flusher.Push(ch.Kind, ch.Text)
+		}
+	}
+
+	resp, err := p.Generate(ctx, dispatchReq)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	if err != nil {
+		r.refundBudget(p.IsLocal())
+		if r.opts.Tracker != nil {
+			r.opts.Tracker.Observe(p.Name()+":"+modelLabel, false)
+			r.opts.Tracker.Observe(p.Name()+":auto", false)
+		}
+		errKind := classifyErrorKind(err)
+		logRun.Warn("ai", "LLM call failed", map[string]any{
+			"call_id":       callID,
+			"task":          req.Task,
+			"provider":      p.Name(),
+			"model":         modelLabel,
+			"error_kind":    errKind,
+			"error":         err.Error(),
+			"will_fallback": willFallback,
+		})
+		r.emitAgentEvent(AgentEvent{
+			CallID:       callID,
+			Kind:         "error",
+			Task:         req.Task,
+			Tier:         string(req.Tier),
+			Mode:         string(r.opts.Mode),
+			Provider:     p.Name(),
+			Model:        modelLabel,
+			ErrorKind:    errKind,
+			Error:        err.Error(),
+			WillFallback: willFallback,
+		})
+		r.handleFailure(ctx, p, dispatchReq.Model, promptHash, req.Tier, err)
+		return provider.GenerateResponse{}, fmt.Errorf("%s:%s generate: %w", p.Name(), modelLabel, err)
+	}
+
+	if len(piiMap) > 0 {
+		resp.Text = redact.Restore(resp.Text, piiMap)
+	}
+	if r.opts.Tracker != nil {
+		r.opts.Tracker.Observe(p.Name()+":"+modelOrDefault(resp.Model), true)
+		r.opts.Tracker.Observe(p.Name()+":auto", true)
+	}
+	r.recordSuccess(ctx, p, resp, promptHash, req.Tier)
+	logRun.Info("ai", "LLM call completed", map[string]any{
+		"call_id":    callID,
+		"task":       req.Task,
+		"provider":   resp.Provider,
+		"model":      modelOrDefault(resp.Model),
+		"tokens_in":  resp.TokensIn,
+		"tokens_out": resp.TokensOut,
+		"latency_ms": resp.LatencyMs,
+	})
+	r.emitAgentEvent(AgentEvent{
+		CallID:    callID,
+		Kind:      "done",
+		Task:      req.Task,
+		Tier:      string(req.Tier),
+		Mode:      string(r.opts.Mode),
+		Provider:  resp.Provider,
+		Model:     modelOrDefault(resp.Model),
+		Text:      previewText(resp.Text, maxEventTextPreview),
+		TokensIn:  resp.TokensIn,
+		TokensOut: resp.TokensOut,
+		LatencyMs: resp.LatencyMs,
+	})
+	return resp, nil
+}
+
+func selectBatchSlice(candidates []modelCandidate, k int) (batch, backups []modelCandidate) {
+	if k <= 0 || k > len(candidates) {
+		k = len(candidates)
+	}
+	picked := make([]bool, len(candidates))
+	seenProv := make(map[string]bool, k)
+	batch = make([]modelCandidate, 0, k)
+
+	// Pass 1: maximize provider diversity.
+	for i, c := range candidates {
+		if len(batch) >= k {
+			break
+		}
+		if !seenProv[c.prov.Name()] {
+			seenProv[c.prov.Name()] = true
+			picked[i] = true
+			batch = append(batch, c)
+		}
+	}
+	// Pass 2: fill remaining slots with distinct (provider, model) pairs.
+	for i, c := range candidates {
+		if len(batch) >= k {
+			break
+		}
+		if !picked[i] {
+			picked[i] = true
+			batch = append(batch, c)
+		}
+	}
+	for i, c := range candidates {
+		if !picked[i] {
+			backups = append(backups, c)
+		}
+	}
+	return batch, backups
+}
+
+func (r *Router) generateBatch(ctx context.Context, callID string, req provider.GenerateRequest, candidates []modelCandidate, promptHash string) (provider.GenerateResponse, error) {
+	k := r.effectiveBatchSize()
+	batch, backups := selectBatchSlice(candidates, k)
+
+	type slotResult struct {
+		cand modelCandidate
+		resp provider.GenerateResponse
+		err  error
+	}
+
+	var backupMu sync.Mutex
+	nextBackup := 0
+	popBackup := func() (modelCandidate, bool) {
+		backupMu.Lock()
+		defer backupMu.Unlock()
+		if nextBackup >= len(backups) {
+			return modelCandidate{}, false
+		}
+		c := backups[nextBackup]
+		nextBackup++
+		return c, true
+	}
+
+	results := make([]slotResult, len(batch))
+	batchReq := req
+	if batchReq.Task != "" {
+		batchReq.Task += " [batch]"
+	} else {
+		batchReq.Task = "batch"
+	}
+
+	var wg sync.WaitGroup
+	for i, cand := range batch {
+		wg.Add(1)
+		go func(idx int, initial modelCandidate) {
+			defer wg.Done()
+			subCallID := fmt.Sprintf("%s-b%d", callID, idx+1)
+			resp, err := r.dispatchCandidate(ctx, subCallID, batchReq, initial, promptHash, len(backups) > 0)
+			if err != nil {
+				if alt, ok := popBackup(); ok {
+					altCallID := fmt.Sprintf("%s-b%d-r", callID, idx+1)
+					resp, err = r.dispatchCandidate(ctx, altCallID, batchReq, alt, promptHash, false)
+					results[idx] = slotResult{cand: alt, resp: resp, err: err}
+					return
+				}
+			}
+			results[idx] = slotResult{cand: initial, resp: resp, err: err}
+		}(i, cand)
+	}
+	wg.Wait()
+
+	valid := make([]slotResult, 0, len(results))
+	var lastErr error
+	for _, sr := range results {
+		if sr.err == nil && strings.TrimSpace(sr.resp.Text) != "" {
+			valid = append(valid, sr)
+		} else if sr.err != nil {
+			lastErr = sr.err
+		}
+	}
+	if len(valid) == 0 {
+		if lastErr == nil {
+			lastErr = domain.ErrTransport
+		}
+		return provider.GenerateResponse{}, fmt.Errorf("all batch AI models failed: %w", lastErr)
+	}
+	sort.SliceStable(valid, func(i, j int) bool {
+		return valid[i].cand.score > valid[j].cand.score
+	})
+	if len(valid) == 1 {
+		return valid[0].resp, nil
+	}
+
+	// Synthesize anonymized batch drafts using the highest-ranked available model.
+	var sb strings.Builder
+	sb.WriteString("Combine the best verified details from these anonymized candidate responses into one single final answer matching all formatting requirements.\n")
+	sb.WriteString("Original request:\n")
+	sb.WriteString(req.Prompt)
+	sb.WriteString("\n\n")
+	for i, v := range valid {
+		fmt.Fprintf(&sb, "--- Candidate %c ---\n%s\n\n", 'A'+rune(i), v.resp.Text)
+	}
+	synthReq := req
+	synthReq.Prompt = sb.String()
+	synthReq.Model = ""
+	if req.Task != "" {
+		synthReq.Task += " [batch synth]"
+	} else {
+		synthReq.Task = "batch synth"
+	}
+
+	synthCand := valid[0].cand
+	synthCallID := callID + "-synth"
+	synthResp, sErr := r.dispatchCandidate(ctx, synthCallID, synthReq, synthCand, promptHash, true)
+	if sErr != nil {
+		// Fall back gracefully to the highest-ranked valid batch response.
+		applog.FromContext(ctx).Warn("ai", "batch synthesis failed, returning highest-ranked draft", map[string]any{
+			"call_id":  synthCallID,
+			"provider": synthCand.prov.Name(),
+			"model":    modelOrDefault(synthCand.model),
+			"error":    sErr.Error(),
+		})
+		return valid[0].resp, nil //nolint:nilerr // intentional graceful fallback to best valid draft
+	}
+	totalIn := synthResp.TokensIn
+	totalOut := synthResp.TokensOut
+	for _, v := range valid {
+		totalIn += v.resp.TokensIn
+		totalOut += v.resp.TokensOut
+	}
+	synthResp.TokensIn = totalIn
+	synthResp.TokensOut = totalOut
+	return synthResp, nil
 }
 
 // GenerateBatchNano packs 20-30 trivial T1_NANO items into a single request to
@@ -660,16 +1054,95 @@ func (r *Router) GenerateBatchNano(ctx context.Context, system string, items []s
 	return results, nil
 }
 
-func (r *Router) selectCandidates(req provider.GenerateRequest) []provider.Provider {
+func (r *Router) isLocalReachable(p provider.Provider, now time.Time) bool {
+	if !p.IsLocal() {
+		return true
+	}
+	ep, ok := p.(provider.EndpointProvider)
+	if !ok {
+		return true
+	}
+	rawURL := strings.TrimSpace(ep.BaseURL())
+	if rawURL == "" {
+		return true
+	}
+	if r.opts.Shared != nil {
+		return r.opts.Shared.probeLocal(rawURL, now)
+	}
+	addr, ok := endpointHostPort(rawURL)
+	if !ok {
+		return true
+	}
 	r.mu.Lock()
-	defer r.mu.Unlock()
+	if entry, hit := r.probeCache[addr]; hit && now.Before(entry.expiresAt) {
+		r.mu.Unlock()
+		return entry.reachable
+	}
+	r.mu.Unlock()
 
+	reachable := CheckEndpointReachable(rawURL)
+	ttl := localUnreachableTTL
+	if reachable {
+		ttl = localReachableTTL
+	}
+	r.mu.Lock()
+	if r.probeCache == nil {
+		r.probeCache = make(map[string]probeEntry)
+	}
+	r.probeCache[addr] = probeEntry{reachable: reachable, expiresAt: now.Add(ttl)}
+	r.mu.Unlock()
+	return reachable
+}
+
+func (r *Router) ensureModels(ctx context.Context, cand provider.Provider, forceDiscover bool) ([]provider.ModelInfo, bool) {
+	r.mu.Lock()
+	st, ok := r.states[cand.Name()]
+	if !ok || st == nil {
+		r.mu.Unlock()
+		return nil, false
+	}
 	now := r.now()
-	r.resetExpiredLocked(now)
-	forceCheap := req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial
-	out := make([]provider.Provider, 0, len(r.order))
+	needFetch := len(st.models) == 0 && !st.modelsFetched &&
+		(st.modelsRetryAfterAt.IsZero() || !now.Before(st.modelsRetryAfterAt)) &&
+		(r.opts.AutoDiscoverFreeModels || forceDiscover)
+	fetched := st.modelsFetched
+	models := append([]provider.ModelInfo(nil), st.models...)
+	r.mu.Unlock()
 
-	for _, name := range r.order {
+	if needFetch {
+		discovered, err := cand.ListModels(ctx)
+		r.mu.Lock()
+		if cur, exists := r.states[cand.Name()]; exists && cur != nil {
+			if err == nil && len(discovered) > 0 {
+				cur.modelsFetched = true
+				fetched = true
+				cur.modelsRetryAfterAt = time.Time{}
+				cur.models = append([]provider.ModelInfo(nil), discovered...)
+				models = append([]provider.ModelInfo(nil), discovered...)
+			} else {
+				cur.modelsRetryAfterAt = r.now().Add(modelDiscoveryRetryTTL)
+			}
+		}
+		r.mu.Unlock()
+	}
+	return models, fetched || len(models) > 0
+}
+
+func (r *Router) selectRankedCandidates(ctx context.Context, req provider.GenerateRequest) []modelCandidate {
+	now := r.now()
+	forceCheap := req.Tier == domain.TierNano && r.opts.ForceCheapForTrivial
+	freeOnly := r.opts.ModelScope == domain.AIModelScopeFree || forceCheap
+	isPinnedExplicit := r.opts.Mode == domain.AIModePinned && !forceCheap
+
+	type eligibleProv struct {
+		prov  provider.Provider
+		order int
+	}
+
+	r.mu.Lock()
+	r.resetExpiredLocked(now)
+	eligible := make([]eligibleProv, 0, len(r.order))
+	for ord, name := range r.order {
 		st, ok := r.states[name]
 		if !ok || st == nil {
 			continue
@@ -687,41 +1160,154 @@ func (r *Router) selectCandidates(req provider.GenerateRequest) []provider.Provi
 		if !r.opts.AllowTrainingProviders && p.TrainsOnFreeTier() {
 			continue
 		}
-		if r.opts.Mode == domain.AIModePinned && !forceCheap && r.opts.PinnedProvider != "" && p.Name() != r.opts.PinnedProvider {
+		if isPinnedExplicit && r.opts.PinnedProvider != "" && p.Name() != r.opts.PinnedProvider {
 			continue
 		}
-		out = append(out, p)
+		if freeOnly && !isPinnedExplicit && p.CostTier() == "paid" {
+			continue
+		}
+		eligible = append(eligible, eligibleProv{prov: p, order: ord})
+	}
+	r.mu.Unlock()
+
+	out := make([]modelCandidate, 0, len(eligible)*2)
+	for _, ep := range eligible {
+		p := ep.prov
+		if !r.isLocalReachable(p, now) {
+			continue
+		}
+
+		// Explicit request model or pinned provider+model bypasses pool ranking.
+		if req.Model != "" {
+			if r.isModelBlocked(p.Name(), req.Model, now) {
+				continue
+			}
+			out = append(out, modelCandidate{prov: p, model: req.Model, score: 100 - costRank(p, forceCheap), order: ep.order})
+			continue
+		}
+		if isPinnedExplicit && r.opts.PinnedModel != "" && (r.opts.PinnedProvider == "" || p.Name() == r.opts.PinnedProvider) {
+			if r.isModelBlocked(p.Name(), r.opts.PinnedModel, now) {
+				continue
+			}
+			out = append(out, modelCandidate{prov: p, model: r.opts.PinnedModel, score: 100, order: ep.order})
+			continue
+		}
+
+		models, hasCatalog := r.ensureModels(ctx, p, freeOnly)
+		if !hasCatalog || len(models) == 0 {
+			if freeOnly && p.CostTier() == "paid" {
+				continue
+			}
+			out = append(out, modelCandidate{prov: p, model: "", score: r.compositeScore(p, "", 2, freeOnly), order: ep.order})
+			continue
+		}
+
+		perProv := make([]modelCandidate, 0, len(models))
+		for _, m := range models {
+			if m.ID == "" || !provider.IsChatModel(m.ID) {
+				continue
+			}
+			if freeOnly && !m.IsFree {
+				continue
+			}
+			if r.isModelBlocked(p.Name(), m.ID, now) {
+				continue
+			}
+			qScore := modelQualityScore(m, req.Tier)
+			if qScore < 0 {
+				continue
+			}
+			perProv = append(perProv, modelCandidate{
+				prov:  p,
+				model: m.ID,
+				score: r.compositeScore(p, m.ID, qScore, freeOnly),
+				order: ep.order,
+			})
+		}
+		if len(perProv) == 0 {
+			// Skip providers whose catalog contains zero eligible models for the current scope.
+			continue
+		}
+		sort.SliceStable(perProv, func(i, j int) bool {
+			return perProv[i].score > perProv[j].score
+		})
+		limit := maxModelsPerProvider
+		if limit > len(perProv) {
+			limit = len(perProv)
+		}
+		out = append(out, perProv[:limit]...)
 	}
 
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	sort.SliceStable(out, func(i, j int) bool {
-		// Providers with exhausted remaining RPM sort behind healthy ones.
-		iEmpty := r.isRPMExhaustedLocked(out[i].Name())
-		jEmpty := r.isRPMExhaustedLocked(out[j].Name())
+		iEmpty := r.isRPMExhaustedLocked(out[i].prov.Name())
+		jEmpty := r.isRPMExhaustedLocked(out[j].prov.Name())
 		if iEmpty != jEmpty {
 			return !iEmpty
 		}
-		ci := costRank(out[i], forceCheap)
-		cj := costRank(out[j], forceCheap)
-		if ci != cj {
-			return ci < cj
-		}
-		if r.opts.Tracker != nil {
-			si, oki := r.trackerScoreLocked(out[i].Name())
-			sj, okj := r.trackerScoreLocked(out[j].Name())
-			if oki && okj && si != sj {
-				return si > sj
+		if freeOnly {
+			ci := costRank(out[i].prov, forceCheap)
+			cj := costRank(out[j].prov, forceCheap)
+			if ci != cj {
+				return ci < cj
 			}
 		}
-		return false
+		if out[i].score != out[j].score {
+			return out[i].score > out[j].score
+		}
+		return out[i].order < out[j].order
 	})
 	return out
 }
 
-func (r *Router) trackerScoreLocked(provName string) (float64, bool) {
-	if r.opts.Tracker == nil {
-		return 0, false
+func (r *Router) isModelBlocked(provName, model string, now time.Time) bool {
+	if model == "" {
+		return false
 	}
-	return r.opts.Tracker.Score(provName + ":auto")
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	st, ok := r.states[provName]
+	if !ok || st == nil {
+		return false
+	}
+	if st.modelDisabled[model] != "" {
+		return true
+	}
+	if cd := st.modelCooldowns[model]; !cd.IsZero() && now.Before(cd) {
+		return true
+	}
+	if limit := st.modelRPDLimit[model]; limit > 0 && st.modelRPD[model] >= limit {
+		return true
+	}
+	return false
+}
+
+func (r *Router) compositeScore(p provider.Provider, modelID string, quality int, freeOnly bool) int {
+	score := quality * 10
+	if !freeOnly {
+		if p.CostTier() == "paid" {
+			score += 5
+		}
+	} else {
+		if p.IsLocal() {
+			score += 4
+		}
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.opts.Tracker != nil {
+		key := p.Name() + ":auto"
+		if modelID != "" {
+			key = p.Name() + ":" + modelID
+		}
+		if ts, ok := r.opts.Tracker.Score(key); ok {
+			score += int(ts * 10)
+		} else if tsAuto, okAuto := r.opts.Tracker.Score(p.Name() + ":auto"); okAuto {
+			score += int(tsAuto * 8)
+		}
+	}
+	return score
 }
 
 func (r *Router) isRPMExhaustedLocked(provName string) bool {
@@ -754,97 +1340,41 @@ func costRank(p provider.Provider, forceCheap bool) int {
 	}
 }
 
-func (r *Router) resolveModelForTier(ctx context.Context, cand provider.Provider, tier domain.TaskTier, forceCheap bool) string {
-	r.mu.Lock()
-	st, ok := r.states[cand.Name()]
-	if !ok || st == nil {
-		r.mu.Unlock()
-		return ""
+func modelQualityScore(m provider.ModelInfo, tier domain.TaskTier) int {
+	if !provider.IsChatModel(m.ID) {
+		return -1
 	}
-	now := r.now()
-	needFetch := len(st.models) == 0 && !st.modelsFetched &&
-		(st.modelsRetryAfterAt.IsZero() || !now.Before(st.modelsRetryAfterAt)) &&
-		(r.opts.AutoDiscoverFreeModels || forceCheap)
-	models := append([]provider.ModelInfo(nil), st.models...)
-	r.mu.Unlock()
-
-	if needFetch {
-		discovered, err := cand.ListModels(ctx)
-		r.mu.Lock()
-		if cur, exists := r.states[cand.Name()]; exists && cur != nil {
-			if err == nil && len(discovered) > 0 {
-				cur.modelsFetched = true
-				cur.modelsRetryAfterAt = time.Time{}
-				cur.models = append([]provider.ModelInfo(nil), discovered...)
-				models = append([]provider.ModelInfo(nil), discovered...)
-			} else {
-				cur.modelsRetryAfterAt = r.now().Add(modelDiscoveryRetryTTL)
-			}
-		}
-		r.mu.Unlock()
-	}
-	if len(models) == 0 {
-		return ""
-	}
-
-	pool := models
-	if forceCheap {
-		freeOnly := make([]provider.ModelInfo, 0, len(models))
-		for _, m := range models {
-			if m.IsFree {
-				freeOnly = append(freeOnly, m)
-			}
-		}
-		if len(freeOnly) > 0 {
-			pool = freeOnly
-		}
-	}
-
-	bestID := ""
-	bestScore := -1
-	for _, m := range pool {
-		if m.ID == "" {
-			continue
-		}
-		score := modelTierAffinity(m.ID, tier)
-		if forceCheap && m.IsFree {
-			score += 5
-		}
-		if score > bestScore {
-			bestScore = score
-			bestID = m.ID
-		}
-	}
-	return bestID
-}
-
-func modelTierAffinity(modelID string, tier domain.TaskTier) int {
-	low := strings.ToLower(modelID)
+	low := strings.ToLower(m.ID)
 	score := 1
 	switch tier {
 	case domain.TierDeterministic:
 		return 0
 	case domain.TierNano:
-		for _, kw := range []string{"nano", "mini", "flash", "instant", "lite", "8b", "3b", "small"} {
+		for _, kw := range []string{"nano", "mini", "flash", "instant", "lite", "haiku", "8b", "7b", "3b", "small"} {
 			if strings.Contains(low, kw) {
-				score += 4
+				score += 5
 				break
 			}
 		}
 	case domain.TierDeep:
-		for _, kw := range []string{"r1", "reason", "thinking", "pro", "70b", "72b", "large", "opus", "sonnet", "o3", "o1"} {
+		for _, kw := range []string{"r1", "reason", "thinking", "opus", "sonnet", "o3", "o1", "pro", "405b", "235b", "120b", "72b", "70b", "gpt-4.1", "gpt-4o", "gemini-2.5", "qwen3", "deepseek", "llama-3.3"} {
+			if strings.Contains(low, kw) {
+				score += 5
+				break
+			}
+		}
+	case domain.TierStandard:
+		for _, kw := range []string{"instruct", "versatile", "chat", "balanced", "plus", "sonnet", "gpt-4o", "llama-3.3", "qwen", "32b", "24b", "14b", "medium"} {
 			if strings.Contains(low, kw) {
 				score += 4
 				break
 			}
 		}
-	case domain.TierStandard:
-		for _, kw := range []string{"instruct", "chat", "balanced", "plus", "medium", "14b", "24b", "32b"} {
-			if strings.Contains(low, kw) {
-				score += 3
-				break
-			}
-		}
+	}
+	if m.ContextWindow >= 100000 {
+		score += 2
+	} else if m.ContextWindow >= 32000 {
+		score += 1
 	}
 	return score
 }
@@ -881,6 +1411,7 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 	now := r.now()
 	outcome := "error"
 	errKind := string(domain.ErrKindTransport)
+	errMsg := strings.ToLower(err.Error())
 
 	r.mu.Lock()
 	r.resetExpiredLocked(now)
@@ -889,28 +1420,68 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 		r.mu.Unlock()
 		return
 	}
+	if st.modelCooldowns == nil {
+		st.modelCooldowns = make(map[string]time.Time)
+	}
+	if st.modelDisabled == nil {
+		st.modelDisabled = make(map[string]string)
+	}
+
+	var cooldown time.Time
+	var disabled string
+	modelSpecificDisable := false
+	modelSpecificCooldown := false
+
 	switch {
 	case domain.IsKind(err, domain.ErrKindRegionRefused):
 		// Region/ToS 403 refusals permanently disable this provider for the session.
 		st.disabledReason = err.Error()
+		disabled = err.Error()
 		outcome = "disabled_403"
 		errKind = string(domain.ErrKindRegionRefused)
+	case domain.IsKind(err, domain.ErrKindAuthRequired):
+		st.disabledReason = err.Error()
+		disabled = err.Error()
+		outcome = "auth_required"
+		errKind = string(domain.ErrKindAuthRequired)
+	case domain.IsKind(err, domain.ErrKindRateLimited) && strings.Contains(errMsg, "http 402"):
+		outcome = "payment_required"
+		errKind = string(domain.ErrKindRateLimited)
+		disabled = err.Error()
+		if model != "" {
+			st.modelDisabled[model] = err.Error()
+			modelSpecificDisable = true
+		}
+		if model == "" || p.CostTier() == "paid" {
+			st.disabledReason = err.Error()
+		}
 	case domain.IsKind(err, domain.ErrKindRateLimited):
 		cd := domain.RetryAfter(err)
 		if cd <= 0 {
 			cd = defaultCooldown
 		}
-		st.cooldownUntil = now.Add(cd)
+		cooldown = now.Add(cd)
 		outcome = "rate_limited"
 		errKind = string(domain.ErrKindRateLimited)
-	case domain.IsKind(err, domain.ErrKindAuthRequired):
-		st.disabledReason = err.Error()
-		outcome = "auth_required"
-		errKind = string(domain.ErrKindAuthRequired)
+		if model != "" {
+			st.modelCooldowns[model] = cooldown
+			modelSpecificCooldown = true
+		}
+		if model == "" || len(st.models) <= 1 || (st.rpmRemaining != nil && *st.rpmRemaining <= 0) {
+			st.cooldownUntil = cooldown
+		}
+	case domain.IsKind(err, domain.ErrKindTransport) && model != "" && (strings.Contains(errMsg, "http 404") || strings.Contains(errMsg, "http 400")):
+		cooldown = now.Add(modelBadStatusCooldown)
+		st.modelCooldowns[model] = cooldown
+		modelSpecificCooldown = true
+		outcome = "model_unavailable"
+		errKind = string(domain.ErrKindTransport)
+	case domain.IsKind(err, domain.ErrKindTransport) && p.IsLocal() && (strings.Contains(errMsg, "connection refused") || strings.Contains(errMsg, "no such host")):
+		if ep, hasEP := p.(provider.EndpointProvider); hasEP && r.opts.Shared != nil {
+			r.opts.Shared.MarkLocalUnreachable(ep.BaseURL(), now)
+		}
 	}
 	mKey := modelOrDefault(model)
-	cooldown := st.cooldownUntil
-	disabled := st.disabledReason
 	rpdUsed := st.modelRPD[mKey]
 	tokUsed := st.modelTokens[mKey]
 	r.mu.Unlock()
@@ -918,10 +1489,22 @@ func (r *Router) handleFailure(ctx context.Context, p provider.Provider, model, 
 	if r.opts.Shared != nil {
 		r.opts.Shared.mu.Lock()
 		if disabled != "" {
-			r.opts.Shared.disabled[p.Name()] = disabled
+			if modelSpecificDisable {
+				r.opts.Shared.modelDisabled[p.Name()+":"+model] = disabled
+			} else {
+				r.opts.Shared.disabled[p.Name()] = disabled
+			}
+			if p.CostTier() == "paid" && strings.Contains(errMsg, "http 402") {
+				r.opts.Shared.disabled[p.Name()] = disabled
+			}
 		}
 		if !cooldown.IsZero() && now.Before(cooldown) {
-			r.opts.Shared.cooldowns[p.Name()] = cooldown
+			if modelSpecificCooldown {
+				r.opts.Shared.modelCooldowns[p.Name()+":"+model] = cooldown
+			}
+			if !modelSpecificCooldown || model == "" {
+				r.opts.Shared.cooldowns[p.Name()] = cooldown
+			}
 		}
 		r.opts.Shared.mu.Unlock()
 	}

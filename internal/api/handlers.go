@@ -115,12 +115,24 @@ func (s *Server) handleListProviders(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleListProviderModels(w http.ResponseWriter, r *http.Request) {
 	providerFilter := strings.TrimSpace(r.URL.Query().Get("provider"))
-	res, err := s.svc.ListProviderModels(r.Context(), s.userSlug(r), providerFilter)
+	scope := strings.TrimSpace(r.URL.Query().Get("scope"))
+	res, err := s.svc.ListProviderModels(r.Context(), s.userSlug(r), providerFilter, scope)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"providers": res})
+	effectiveScope := scope
+	if effectiveScope == "" {
+		if ws, wErr := s.svc.GetWorkspaceSettings(s.userSlug(r)); wErr == nil && ws.ModelScope != "" {
+			effectiveScope = ws.ModelScope
+		} else {
+			effectiveScope = "free"
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"providers":   res,
+		"model_scope": effectiveScope,
+	})
 }
 
 func (s *Server) handleSelectAIModel(w http.ResponseWriter, r *http.Request) {
@@ -129,6 +141,9 @@ func (s *Server) handleSelectAIModel(w http.ResponseWriter, r *http.Request) {
 		Mode                 string `json:"mode"`
 		PinnedModel          string `json:"pinned_model"`
 		ForceCheapForTrivial *bool  `json:"force_cheap_for_trivial"`
+		ModelScope           string `json:"model_scope"`
+		ExecutionMode        string `json:"execution_mode"`
+		BatchSize            *int   `json:"batch_size"`
 	}](w, r)
 	if !ok {
 		return
@@ -149,11 +164,27 @@ func (s *Server) handleSelectAIModel(w http.ResponseWriter, r *http.Request) {
 	if mode == "" && pinned != "" {
 		mode = string(domain.AIModePinned)
 	}
-	if mode == "" {
-		writeError(w, http.StatusBadRequest, "missing_spec", "spec or mode/pinned_model is required")
+	opts := app.SelectAIOptions{
+		ForceCheapForTrivial: body.ForceCheapForTrivial,
+		BatchSize:            body.BatchSize,
+	}
+	if mode != "" {
+		opts.Mode = &mode
+	}
+	if body.PinnedModel != "" || mode == string(domain.AIModeAuto) || mode == string(domain.AIModeOfflineLocalOnly) || body.Spec != "" {
+		opts.PinnedModel = &pinned
+	}
+	if sc := strings.TrimSpace(body.ModelScope); sc != "" {
+		opts.ModelScope = &sc
+	}
+	if ex := strings.TrimSpace(body.ExecutionMode); ex != "" {
+		opts.ExecutionMode = &ex
+	}
+	if opts.Mode == nil && opts.PinnedModel == nil && opts.ForceCheapForTrivial == nil && opts.ModelScope == nil && opts.ExecutionMode == nil && opts.BatchSize == nil {
+		writeError(w, http.StatusBadRequest, "missing_spec", "at least one AI selection field is required")
 		return
 	}
-	updated, err := s.svc.SelectAIModel(r.Context(), s.userSlug(r), mode, pinned, body.ForceCheapForTrivial)
+	updated, err := s.svc.SelectAIOptions(r.Context(), s.userSlug(r), opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -982,7 +1013,14 @@ func (s *Server) handleDiscoverWeb(w http.ResponseWriter, r *http.Request) {
 				Message:   fmt.Sprintf("web discovery done: %d candidates, %d promoted, %d rejected, %d pruned", rep.CandidatesFound, len(rep.Promoted), len(rep.Rejected), len(rep.Pruned)),
 				UserSlug:  user,
 				Timestamp: time.Now().UTC(),
-				Data:      map[string]any{"phase": "done", "operation": "discover_web"},
+				Data: map[string]any{
+					"phase":            "done",
+					"operation":        "discover_web",
+					"candidates_found": rep.CandidatesFound,
+					"promoted_count":   len(rep.Promoted),
+					"rejected_count":   len(rep.Rejected),
+					"pruned_count":     len(rep.Pruned),
+				},
 			})
 			return nil
 		})

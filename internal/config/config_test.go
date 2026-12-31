@@ -127,6 +127,34 @@ func TestParseAcceptsPinnedModeWithModelAndPositiveCandidateLimit(t *testing.T) 
 	if cfg.Workspace.MaxCandidatesPerRun != 1 {
 		t.Fatalf("max_candidates_per_run = %d, want 1", cfg.Workspace.MaxCandidatesPerRun)
 	}
+	if cfg.AI.ModelScope != domain.AIModelScopeFree || cfg.AI.ExecutionMode != domain.AIExecutionSingle || cfg.AI.BatchSize != 3 {
+		t.Fatalf("expected default scope/exec/batch_size (free, single, 3), got (%s, %s, %d)", cfg.AI.ModelScope, cfg.AI.ExecutionMode, cfg.AI.BatchSize)
+	}
+}
+
+func TestParseAIModelScopeAndExecutionMode(t *testing.T) {
+	cfg, err := config.Parse([]byte("[ai]\nmodel_scope = \"all\"\nexecution_mode = \"batch\"\nbatch_size = 4\n"))
+	if err != nil {
+		t.Fatalf("Parse valid scope/exec: %v", err)
+	}
+	if cfg.AI.ModelScope != domain.AIModelScopeAll || cfg.AI.ExecutionMode != domain.AIExecutionBatch || cfg.AI.BatchSize != 4 {
+		t.Fatalf("unexpected AI config: %+v", cfg.AI)
+	}
+	for _, tc := range []struct {
+		name string
+		toml string
+	}{
+		{"bad model_scope", "[ai]\nmodel_scope = \"paid_only\"\n"},
+		{"bad execution_mode", "[ai]\nexecution_mode = \"swarm\"\n"},
+		{"batch_size too small", "[ai]\nbatch_size = 1\n"},
+		{"batch_size too large", "[ai]\nbatch_size = 6\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := config.Parse([]byte(tc.toml)); !domain.IsKind(err, domain.ErrKindValidationFailed) {
+				t.Fatalf("%s: expected ValidationFailed, got %v", tc.name, err)
+			}
+		})
+	}
 }
 
 func FuzzConfigParse(f *testing.F) {

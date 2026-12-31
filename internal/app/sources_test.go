@@ -33,7 +33,7 @@ func testRegistryClient() *registry.Client {
 
 func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 	tmp := t.TempDir()
-	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }})
+	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }, DisableAIProviders: true})
 	if _, err := svc.InitWorkspace(context.Background(), "disc-user"); err != nil {
 		t.Fatalf("InitWorkspace: %v", err)
 	}
@@ -169,7 +169,7 @@ func TestDiscoverSnowballDedupAndRegistryPacks(t *testing.T) {
 
 func TestConfigCustomSourcesAndFullPackExtensions(t *testing.T) {
 	tmp := t.TempDir()
-	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }})
+	svc := NewService(Options{WorkspacesRoot: tmp, Getenv: func(string) string { return "" }, DisableAIProviders: true})
 	ws, err := workspace.Resolve(tmp, "cfg-src")
 	if err != nil {
 		t.Fatalf("workspace.Resolve: %v", err)

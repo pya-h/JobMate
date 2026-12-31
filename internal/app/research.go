@@ -538,6 +538,15 @@ func (p routerProvider) Generate(ctx context.Context, req provider.GenerateReque
 }
 
 func selectCouncilProposers(provs []provider.Provider, specs []string) []provider.Provider {
+	isReachable := func(p provider.Provider) bool {
+		if !p.IsLocal() {
+			return true
+		}
+		if ep, hasEP := p.(provider.EndpointProvider); hasEP && strings.TrimSpace(ep.BaseURL()) != "" {
+			return router.CheckEndpointReachable(ep.BaseURL())
+		}
+		return true
+	}
 	var picked []provider.Provider
 	seen := make(map[string]struct{})
 	for _, spec := range specs {
@@ -546,7 +555,7 @@ func selectCouncilProposers(provs []provider.Provider, specs []string) []provide
 			pname = left
 		}
 		for _, p := range provs {
-			if strings.EqualFold(p.Name(), pname) {
+			if strings.EqualFold(p.Name(), pname) && isReachable(p) {
 				if _, dup := seen[p.Name()]; !dup {
 					seen[p.Name()] = struct{}{}
 					picked = append(picked, p)
@@ -558,7 +567,7 @@ func selectCouncilProposers(provs []provider.Provider, specs []string) []provide
 		return picked
 	}
 	for _, p := range provs {
-		if _, dup := seen[p.Name()]; dup {
+		if _, dup := seen[p.Name()]; dup || !isReachable(p) {
 			continue
 		}
 		seen[p.Name()] = struct{}{}
