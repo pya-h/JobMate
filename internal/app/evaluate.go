@@ -37,6 +37,7 @@ type EvaluateOptions struct {
 	StateDir        string
 	HTMLCleaner     ports.HTMLCleaner
 	Ranker          ports.Ranker
+	OnProgress      func(current, total int)
 	Now             func() time.Time
 }
 
@@ -143,6 +144,15 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 	if len(jobs) == 0 {
 		logRun.Info("empty", "no stored jobs to evaluate", nil)
 		logRun.Finish(nil, "0 jobs")
+		// Emit completion so UI progress never waits on an evaluation that had nothing to do.
+		s.emitEvent(Event{
+			Kind:      EventProgress,
+			Stage:     "evaluate",
+			Message:   "no discovered jobs to evaluate yet; run discovery first",
+			UserSlug:  ws.UserSlug,
+			Timestamp: time.Now().UTC(),
+			Data:      map[string]any{"phase": "done", "operation": "evaluate", "current": 0, "total": 0, "jobs_evaluated": 0},
+		})
 		return EvaluateResult{
 			UserSlug:         ws.UserSlug,
 			RunID:            fmt.Sprintf("eval-%d", now.Unix()),
@@ -172,6 +182,18 @@ func (s *Service) EvaluateJobs(ctx context.Context, userSlug string, opts Evalua
 	}
 	if opts.Ranker == nil {
 		opts.Ranker = s.seams.Ranker
+	}
+	if opts.OnProgress == nil {
+		opts.OnProgress = func(current, total int) {
+			s.emitEvent(Event{
+				Kind:      EventProgress,
+				Stage:     "evaluate",
+				Message:   fmt.Sprintf("evaluated %d/%d jobs", current, total),
+				UserSlug:  ws.UserSlug,
+				Timestamp: time.Now().UTC(),
+				Data:      map[string]any{"phase": "progress", "operation": "evaluate", "current": current, "total": total},
+			})
+		}
 	}
 
 	var (
@@ -370,6 +392,9 @@ func EvaluateBatch(
 			Lexicon:               lex,
 		}, triageCfg, opts.RDAP)
 		triageResults[i] = tr
+		if opts.OnProgress != nil && ((i+1)%10 == 0 || i+1 == len(jobs)) {
+			opts.OnProgress(i+1, len(jobs))
+		}
 
 		srcKey := job.ATSType
 		if len(job.SourceRefs) > 0 && job.SourceRefs[0].SourceID != "" {

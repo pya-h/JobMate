@@ -139,7 +139,7 @@ func newProjectsMineCmd(r *Runner) *cobra.Command {
 			if r.Flags.JSON {
 				return writeJSON(r.Out, sum)
 			}
-			if err := renderStatusLine(r.Out, "Mined", fmt.Sprintf("%d projects (repos checked=%d, 304=%d, warnings=%d)", sum.ProjectsAdded, sum.ReposChecked, sum.ReposNotModified, len(sum.Warnings)), styleOK); err != nil {
+			if err := renderStatusLine(r.Out, "Mined", fmt.Sprintf("%d projects (removed=%d, repos checked=%d, 304=%d, warnings=%d)", sum.ProjectsAdded, sum.ProjectsRemoved, sum.ReposChecked, sum.ReposNotModified, len(sum.Warnings)), styleOK); err != nil {
 				return err
 			}
 			for _, w := range sum.Warnings {

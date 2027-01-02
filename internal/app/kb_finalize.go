@@ -209,6 +209,20 @@ func (s *Service) finalizeKBWithAI(ctx context.Context, ws workspace.Paths, cfg 
 	return s.runKBFinalizeIncremental(ctx, ws, res.Compiled, r, &fState, true)
 }
 
+func syncKBFinalizeStateAfterProfileSync(stateDir string, compiled domain.CompiledKB) {
+	if _, err := os.Stat(filepath.Join(stateDir, kbFinalizeStateFile)); err != nil {
+		return
+	}
+	st := loadKBFinalizeState(stateDir)
+	if h, ok := compiled.SourceHashes[kb.ProfileFile]; ok && h != "" {
+		st.FileHashes[kb.ProfileFile] = h
+	}
+	st.CompiledHash = compiledViewHash(compiled)
+	if err := saveKBFinalizeState(stateDir, st); err != nil {
+		return
+	}
+}
+
 // runKBFinalize executes the AI analysis passes in dependency order. The
 // raw-file review runs first and its identity findings are merged into a
 // working identity; the finalize pass then reviews the parsed data carrying
@@ -269,8 +283,10 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 			Timestamp: time.Now().UTC(),
 			Data: map[string]any{
 				"phase":   "ai_finalize",
-				"current": i + 1,
-				"total":   totalSteps,
+				"current": 2,
+				"total":   5,
+				"step":    i + 1,
+				"steps":   totalSteps,
 				"label":   label,
 			},
 		})
@@ -307,8 +323,10 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 		Timestamp: time.Now().UTC(),
 		Data: map[string]any{
 			"phase":   "ai_finalize",
-			"current": totalSteps,
-			"total":   totalSteps,
+			"current": 3,
+			"total":   5,
+			"step":    totalSteps,
+			"steps":   totalSteps,
 			"label":   "compiled_kb",
 		},
 	})
@@ -341,9 +359,13 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 				nextHashes[rel] = h
 			}
 		}
-		prevState.FileHashes = nextHashes
 		if applied {
 			if recompiled, cErr := kb.Compile(ctx, ws.KBDir, ws.StateDir, s.seams.KBChunkParser); cErr == nil {
+				for rel, h := range recompiled.Compiled.SourceHashes {
+					if !kbGeneratedFiles[strings.ToLower(rel)] {
+						nextHashes[rel] = h
+					}
+				}
 				prevState.CompiledHash = compiledViewHash(recompiled.Compiled)
 			} else {
 				prevState.CompiledHash = compiledViewHash(compiled)
@@ -351,6 +373,7 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 		} else {
 			prevState.CompiledHash = compiledViewHash(compiled)
 		}
+		prevState.FileHashes = nextHashes
 		if sErr := saveKBFinalizeState(ws.StateDir, *prevState); sErr != nil {
 			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("save kb finalize state: %v", sErr))
 		}
@@ -362,7 +385,7 @@ func (s *Service) runKBFinalizeIncremental(ctx context.Context, ws workspace.Pat
 		Message:   fmt.Sprintf("ai kb finalize: %d review(s), applied=%t", len(reviews), applied),
 		UserSlug:  ws.UserSlug,
 		Timestamp: time.Now().UTC(),
-		Data:      map[string]any{"phase": "ai_finalize", "current": totalSteps, "total": totalSteps, "applied": applied},
+		Data:      map[string]any{"phase": "ai_finalize", "current": 3, "total": 5, "step": totalSteps, "steps": totalSteps, "applied": applied},
 	})
 	return applied, errors.Join(errs...)
 }
@@ -557,6 +580,7 @@ func (s *Service) applyKBFinalize(ctx context.Context, ws workspace.Paths, compi
 				Question:    text,
 				Context:     "knowledge base collection",
 				Status:      "pending",
+				PersistToKB: true,
 			})
 			if err != nil {
 				errs = append(errs, fmt.Errorf("queue gap question: %w", err))

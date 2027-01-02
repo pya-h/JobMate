@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -11,30 +13,41 @@ import (
 )
 
 const (
-	sseBufferSize       = 256
-	sseHeartbeatSeconds = 15
-	sseHistorySize      = 120
+	sseBufferSize          = 256
+	sseDeltaDropWaterMark  = 192
+	sseHeartbeatSeconds    = 15
+	sseHistoryPerUserLimit = 120
 )
+
+type sseEnvelope struct {
+	id uint64
+	ev app.Event
+}
 
 type subscriber struct {
 	userSlug string
-	ch       chan app.Event
+	ch       chan sseEnvelope
 }
 
 // EventHub fans out app.Event values to connected Server-Sent Event clients
 // without blocking pipeline execution when a browser tab falls behind.
 type EventHub struct {
-	mu      sync.RWMutex
-	subs    map[*subscriber]struct{}
-	history []app.Event
-	closed  bool
+	mu            sync.RWMutex
+	subs          map[*subscriber]struct{}
+	historyByUser map[string][]sseEnvelope
+	seq           uint64
+	closed        bool
 }
 
 func NewEventHub() *EventHub {
 	return &EventHub{
-		subs:    make(map[*subscriber]struct{}),
-		history: make([]app.Event, 0, sseHistorySize),
+		subs:          make(map[*subscriber]struct{}),
+		historyByUser: make(map[string][]sseEnvelope),
 	}
+}
+
+func isStreamingChunkEvent(kind app.EventKind) bool {
+	return kind == app.EventAgentDelta || kind == app.EventAgentThinking
 }
 
 func (h *EventHub) Emit(ev app.Event) {
@@ -46,30 +59,41 @@ func (h *EventHub) Emit(ev app.Event) {
 		h.mu.Unlock()
 		return
 	}
-	// Keep replay buffer focused on lifecycle/config events rather than raw token chunks.
-	if ev.Kind != app.EventAgentDelta && ev.Kind != app.EventAgentThinking {
-		if len(h.history) >= sseHistorySize {
-			copy(h.history, h.history[1:])
-			h.history[len(h.history)-1] = ev
+	h.seq++
+	env := sseEnvelope{id: h.seq, ev: ev}
+	// Keep per-user replay buffers focused on lifecycle/config events rather than raw token chunks.
+	if !isStreamingChunkEvent(ev.Kind) {
+		hist := h.historyByUser[ev.UserSlug]
+		if len(hist) >= sseHistoryPerUserLimit {
+			copy(hist, hist[1:])
+			hist[len(hist)-1] = env
 		} else {
-			h.history = append(h.history, ev)
+			hist = append(hist, env)
 		}
+		h.historyByUser[ev.UserSlug] = hist
 	}
+	isDelta := isStreamingChunkEvent(ev.Kind)
 	for sub := range h.subs {
 		if sub.userSlug != "" && sub.userSlug != ev.UserSlug {
 			continue
 		}
+		// Under backpressure, drop high-frequency streaming deltas first so
+		// lifecycle events (done/error/summary/approval) keep reserved headroom.
+		if isDelta && len(sub.ch) >= sseDeltaDropWaterMark {
+			continue
+		}
 		select {
-		case sub.ch <- ev:
+		case sub.ch <- env:
 		default:
-			// Drop oldest queued event so slow SSE consumers never block producers.
-			select {
-			case <-sub.ch:
-			default:
-			}
-			select {
-			case sub.ch <- ev:
-			default:
+			if !isDelta {
+				select {
+				case <-sub.ch:
+				default:
+				}
+				select {
+				case sub.ch <- env:
+				default:
+				}
 			}
 		}
 	}
@@ -89,7 +113,7 @@ func (h *EventHub) Close() {
 	}
 }
 
-func (h *EventHub) subscribe(userSlug string) (*subscriber, []app.Event, bool) {
+func (h *EventHub) subscribe(userSlug string, afterID uint64) (*subscriber, []sseEnvelope, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.closed {
@@ -97,15 +121,26 @@ func (h *EventHub) subscribe(userSlug string) (*subscriber, []app.Event, bool) {
 	}
 	sub := &subscriber{
 		userSlug: userSlug,
-		ch:       make(chan app.Event, sseBufferSize),
+		ch:       make(chan sseEnvelope, sseBufferSize),
 	}
 	h.subs[sub] = struct{}{}
-	hist := make([]app.Event, 0, len(h.history))
-	for _, ev := range h.history {
-		if userSlug != "" && ev.UserSlug != userSlug {
-			continue
+	var hist []sseEnvelope
+	if userSlug != "" {
+		src := h.historyByUser[userSlug]
+		hist = make([]sseEnvelope, 0, len(src))
+		for _, env := range src {
+			if env.id > afterID {
+				hist = append(hist, env)
+			}
 		}
-		hist = append(hist, ev)
+	} else {
+		for _, src := range h.historyByUser {
+			for _, env := range src {
+				if env.id > afterID {
+					hist = append(hist, env)
+				}
+			}
+		}
 	}
 	return sub, hist, true
 }
@@ -131,7 +166,18 @@ func (h *EventHub) ServeHTTPForUser(w http.ResponseWriter, r *http.Request, user
 		writeError(w, http.StatusInternalServerError, "streaming_unsupported", "response writer does not support SSE flushing")
 		return
 	}
-	sub, hist, open := h.subscribe(userSlug)
+	var afterID uint64
+	if rawID := strings.TrimSpace(r.Header.Get("Last-Event-ID")); rawID != "" {
+		if parsed, err := strconv.ParseUint(rawID, 10, 64); err == nil {
+			afterID = parsed
+		}
+	} else if rawID := strings.TrimSpace(r.URL.Query().Get("last_event_id")); rawID != "" {
+		if parsed, err := strconv.ParseUint(rawID, 10, 64); err == nil {
+			afterID = parsed
+		}
+	}
+
+	sub, hist, open := h.subscribe(userSlug, afterID)
 	if !open {
 		writeError(w, http.StatusServiceUnavailable, "hub_closed", "event stream is shutting down")
 		return
@@ -149,8 +195,8 @@ func (h *EventHub) ServeHTTPForUser(w http.ResponseWriter, r *http.Request, user
 	flusher.Flush()
 
 	if r.URL.Query().Get("replay") != "0" {
-		for _, ev := range hist {
-			if err := writeSSEEvent(w, ev); err != nil {
+		for _, env := range hist {
+			if err := writeSSEEvent(w, env); err != nil {
 				return
 			}
 		}
@@ -170,11 +216,11 @@ func (h *EventHub) ServeHTTPForUser(w http.ResponseWriter, r *http.Request, user
 				return
 			}
 			flusher.Flush()
-		case ev, ok := <-sub.ch:
+		case env, ok := <-sub.ch:
 			if !ok {
 				return
 			}
-			if err := writeSSEEvent(w, ev); err != nil {
+			if err := writeSSEEvent(w, env); err != nil {
 				return
 			}
 			flusher.Flush()
@@ -182,12 +228,12 @@ func (h *EventHub) ServeHTTPForUser(w http.ResponseWriter, r *http.Request, user
 	}
 }
 
-func writeSSEEvent(w http.ResponseWriter, ev app.Event) error {
-	payload, err := json.Marshal(ev)
+func writeSSEEvent(w http.ResponseWriter, env sseEnvelope) error {
+	payload, err := json.Marshal(env.ev)
 	if err != nil {
 		return fmt.Errorf("marshal sse event: %w", err)
 	}
-	if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Kind, payload); err != nil {
+	if _, err := fmt.Fprintf(w, "id: %d\nevent: %s\ndata: %s\n\n", env.id, env.ev.Kind, payload); err != nil {
 		return fmt.Errorf("write sse event: %w", err)
 	}
 	return nil

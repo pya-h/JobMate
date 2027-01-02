@@ -92,12 +92,38 @@ func WriteProudProjectsFile(kbDir string, items []domain.ProudProject) error {
 }
 
 func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.ProudProject, bool, error) {
+	return upsertProudProjectFile(kbDir, item, mergeAutoMinedProject)
+}
+
+// UpsertReviewedProudProjectFile stores an auto-mined project whose text was
+// already reviewed by the AI analyzer. The reviewed summary, highlights, and
+// metrics replace earlier drafts so raw README headings do not linger.
+func UpsertReviewedProudProjectFile(kbDir string, item domain.ProudProject) (domain.ProudProject, bool, error) {
+	return upsertProudProjectFile(kbDir, item, mergeReviewedProject)
+}
+
+func projectMatches(existing, candidate domain.ProudProject) bool {
+	if candidate.ID != "" && existing.ID == candidate.ID {
+		return true
+	}
+	exRepo := strings.TrimRight(strings.TrimSpace(existing.RepoURL), "/")
+	candRepo := strings.TrimRight(strings.TrimSpace(candidate.RepoURL), "/")
+	if exRepo != "" && candRepo != "" {
+		return strings.EqualFold(exRepo, candRepo)
+	}
+	if candRepo != "" && strings.EqualFold(exRepo, candRepo) {
+		return true
+	}
+	return candidate.Title != "" && strings.EqualFold(existing.Title, candidate.Title)
+}
+
+func upsertProudProjectFile(kbDir string, item domain.ProudProject, merge func(prev, next domain.ProudProject) domain.ProudProject) (domain.ProudProject, bool, error) {
 	items, err := ReadProudProjectsFile(kbDir)
 	if err != nil {
 		return domain.ProudProject{}, false, err
 	}
 	if item.ID == "" {
-		item.ID = ProjectID(item.Title)
+		item.ID = ProjectIDForRepo(item.RepoURL, item.Title)
 	}
 	if item.Status == "" {
 		item.Status = domain.ItemConfirmed
@@ -106,15 +132,14 @@ func UpsertProudProjectFile(kbDir string, item domain.ProudProject) (domain.Prou
 
 	replaced := false
 	for i := range items {
-		if items[i].ID == item.ID || strings.EqualFold(items[i].Title, item.Title) ||
-			(item.RepoURL != "" && strings.EqualFold(strings.TrimRight(items[i].RepoURL, "/"), strings.TrimRight(item.RepoURL, "/"))) {
+		if projectMatches(items[i], item) {
 			// Preserve user-confirmed or archived decisions so dismissed junk repos are not re-added.
 			if (items[i].Status == domain.ItemConfirmed || items[i].Status == domain.ItemArchived) && item.Status == domain.ItemAutoMined {
 				return items[i], false, nil
 			}
 			item.ID = items[i].ID
 			if item.Status == domain.ItemAutoMined {
-				item = mergeAutoMinedProject(items[i], item)
+				item = merge(items[i], item)
 			}
 			if reflect.DeepEqual(items[i], item) {
 				return items[i], false, nil
@@ -169,6 +194,47 @@ func mergeAutoMinedProject(prev, next domain.ProudProject) domain.ProudProject {
 	next.ArchitectureHighlights = mergeStringsFold(prev.ArchitectureHighlights, next.ArchitectureHighlights)
 	next.ImpactMetrics = mergeStringsFold(prev.ImpactMetrics, next.ImpactMetrics)
 	return next
+}
+
+func mergeReviewedProject(prev, next domain.ProudProject) domain.ProudProject {
+	if next.RepoURL == "" {
+		next.RepoURL = prev.RepoURL
+	}
+	if next.LiveURL == "" {
+		next.LiveURL = prev.LiveURL
+	}
+	if next.Summary == "" {
+		next.Summary = prev.Summary
+	}
+	next.Stack = mergeStringsFold(prev.Stack, next.Stack)
+	return next
+}
+
+// RemoveAutoMinedProjectFile deletes auto-mined projects matching the
+// candidate's ID, repo URL, or title (when repo URLs do not conflict),
+// returning the removed project IDs. Confirmed and archived entries are kept
+// because the user has already decided on them.
+func RemoveAutoMinedProjectFile(kbDir string, candidate domain.ProudProject) ([]string, error) {
+	items, err := ReadProudProjectsFile(kbDir)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]domain.ProudProject, 0, len(items))
+	var removedIDs []string
+	for _, it := range items {
+		if projectMatches(it, candidate) && it.Status == domain.ItemAutoMined {
+			removedIDs = append(removedIDs, it.ID)
+			continue
+		}
+		out = append(out, it)
+	}
+	if len(removedIDs) == 0 {
+		return nil, nil
+	}
+	if err := WriteProudProjectsFile(kbDir, out); err != nil {
+		return nil, err
+	}
+	return removedIDs, nil
 }
 
 func mergeAutoMinedProblem(prev, next domain.SolvedProblem) domain.SolvedProblem {

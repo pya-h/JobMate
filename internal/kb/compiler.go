@@ -182,6 +182,9 @@ func Compile(ctx context.Context, kbDir, stateDir string, parser ports.KBChunkPa
 			if stories := parseSTARStories(body, prov); len(stories) > 0 {
 				compiled.STARStories = append(compiled.STARStories, stories...)
 			}
+			// Extract inline contact & profile links from free-form resume/CV headers
+			// when they have not been populated by an explicit ## Identity section.
+			extractInlineIdentityHints(&compiled.Identity, body)
 			if trimmed := strings.TrimSpace(body); len(trimmed) > 40 {
 				voiceSamples = append(voiceSamples, trimmed)
 			}
@@ -729,7 +732,9 @@ func extractInlineIdentityHints(id *domain.Identity, body string) {
 			id.Phone = strings.TrimSpace(m)
 		}
 	}
-	if strings.Contains(strings.ToLower(body), "github.com/") || strings.Contains(strings.ToLower(body), "linkedin.com/") {
+	lower := strings.ToLower(body)
+	if strings.Contains(lower, "github.com/") || strings.Contains(lower, "linkedin.com/") ||
+		strings.Contains(lower, "portfolio:") || strings.Contains(lower, "website:") {
 		parseLinks(&id.Links, body)
 	}
 }
@@ -775,6 +780,31 @@ func addGitHubLink(links *domain.IdentityLinks, raw string) {
 		}
 	}
 	links.GitHubs = append(links.GitHubs, u)
+}
+
+func isKnownLinkLabel(label string) bool {
+	lower := strings.ToLower(strings.TrimSpace(label))
+	switch lower {
+	case "portfolio", "website", "x", "twitter":
+		return true
+	default:
+		return strings.Contains(lower, "github") || strings.Contains(lower, "linkedin")
+	}
+}
+
+func parseItemStatus(rawStatus, content string) domain.ItemStatus {
+	switch strings.ToLower(strings.TrimSpace(rawStatus)) {
+	case string(domain.ItemArchived):
+		return domain.ItemArchived
+	case string(domain.ItemAutoMined), "auto-mined":
+		return domain.ItemAutoMined
+	case string(domain.ItemConfirmed):
+		return domain.ItemConfirmed
+	}
+	if strings.Contains(strings.ToUpper(content), "[AUTO-MINED") {
+		return domain.ItemAutoMined
+	}
+	return domain.ItemConfirmed
 }
 
 func parseLinks(links *domain.IdentityLinks, body string) {
@@ -830,11 +860,21 @@ func parseLinks(links *domain.IdentityLinks, body string) {
 		if line == "" {
 			continue
 		}
-		// Extract all inline markdown links on the line (handles multi-link lines and "GitHub: [user](url)").
+		// Extract all inline markdown links on the line (handles multi-link lines and "Portfolio: [Site](url)").
 		mdMatches := mdLinkRe.FindAllStringSubmatch(line, -1)
 		if len(mdMatches) > 0 {
+			prefixKey := ""
+			if before, _, ok := strings.Cut(line, "["); ok {
+				if k, _, hasColon := strings.Cut(before, ":"); hasColon {
+					prefixKey = strings.ToLower(strings.TrimSpace(strings.Trim(k, "*_`")))
+				}
+			}
 			for _, m := range mdMatches {
-				assignURL(m[1], m[2])
+				label := m[1]
+				if prefixKey != "" && !isKnownLinkLabel(label) {
+					label = prefixKey
+				}
+				assignURL(label, m[2])
 			}
 			continue
 		}
@@ -1069,10 +1109,7 @@ func parseProudProjects(body string, prov domain.Provenance) []domain.ProudProje
 			continue
 		}
 		kv := parseKVLines(sec.content)
-		status := domain.ItemConfirmed
-		if strings.Contains(strings.ToUpper(sec.content), "[AUTO-MINED") {
-			status = domain.ItemAutoMined
-		}
+		status := parseItemStatus(kv["status"], sec.content)
 		summary := kv["summary"]
 		if summary == "" {
 			summary = nonKVSummary(sec.content, "id:", "repo:", "live:", "summary:", "stack:", "architecture:", "impact:", "status:")
@@ -1157,10 +1194,7 @@ func parseSolvedProblems(body string, prov domain.Provenance) []domain.SolvedPro
 			continue
 		}
 		kv := parseKVLines(sec.content)
-		status := domain.ItemConfirmed
-		if strings.Contains(strings.ToUpper(sec.content), "[AUTO-MINED") {
-			status = domain.ItemAutoMined
-		}
+		status := parseItemStatus(kv["status"], sec.content)
 		id := kv["id"]
 		if id == "" {
 			id = ProblemID(sec.title)

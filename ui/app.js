@@ -16,15 +16,24 @@
     sseFilter: "all",
     sseCollapsed: true,
     sseUnread: 0,
+    sseLastEventID: "",
+    sseConnectedOnce: false,
     discoverLogEvents: [],
     discoverLogCollapsed: true,
     discoverLogUnread: 0,
     agentPoppedOut: false,
-    agentModalTab: "working",
+    agentModalTab: "all",
     agentCards: new Map(),
     agentCardOrder: [],
     agentRunningCount: 0,
     health: { allow_full_auto: false, is_loopback: true, log_level: "info" },
+    wsApplyMode: "prepare_only",
+    questionsScope: "open",
+    selectedJobID: null,
+    progressTimers: {},
+    progressStarts: {},
+    logsFieldsExpanded: false,
+    paletteIndex: 0,
     activeOps: new Set(),
     opAborts: new Map(),
     workspaces: [],
@@ -390,19 +399,29 @@
   }
 
   function summarizeKBResult(label, res) {
-    if (!res || typeof res !== "object") return { chips: [], lines: [], tone: "ok" };
+    if (!res || typeof res !== "object") return { title: label, chips: [], lines: [], tone: "ok" };
     const chips = [];
     const lines = [];
     let tone = "ok";
+    const sum = (res.summary && typeof res.summary === "object") ? res.summary : res;
     if (typeof res.score === "number") chips.push(`Score ${res.score}/100`);
-    if (typeof res.files_read === "number") chips.push(`${res.files_read} files`);
-    if (typeof res.chunks_compiled === "number") chips.push(`${res.chunks_compiled} chunks`);
-    if (typeof res.skills_count === "number") chips.push(`${res.skills_count} skills`);
-    if (typeof res.imported_count === "number") chips.push(`${res.imported_count} imported`);
-    if (typeof res.extracted_files === "number") chips.push(`${res.extracted_files} extracted`);
-    if (typeof res.committed_files === "number") chips.push(`${res.committed_files} committed`);
+    if (typeof sum.files_scanned === "number") chips.push(`${sum.files_scanned} files`);
+    else if (Array.isArray(res.files)) chips.push(`${res.files.length} file(s)`);
+    if (typeof sum.files_rehashed === "number" && sum.files_rehashed > 0) chips.push(`${sum.files_rehashed} updated`);
+    if (typeof sum.chunks_total === "number") chips.push(`${sum.chunks_total} chunks`);
+    if (typeof sum.chunks_reparsed === "number" && sum.chunks_reparsed > 0) chips.push(`${sum.chunks_reparsed} reparsed`);
+    if (typeof sum.answer_bank_synced === "number" && sum.answer_bank_synced > 0) chips.push(`${sum.answer_bank_synced} answers synced`);
+    if (sum.warm_load === true) chips.push("Warm cache");
+    if (typeof sum.duration_ms === "number" && sum.duration_ms > 0) chips.push(`${sum.duration_ms}ms`);
+    if (Array.isArray(res.converted)) chips.push(`${res.converted.length} converted`);
+    if (Array.isArray(res.skipped) && res.skipped.length) chips.push(`${res.skipped.length} skipped`);
+    if (res.counts && typeof res.counts === "object") {
+      if (typeof res.counts.skills === "number") chips.push(`${res.counts.skills} skills`);
+      if (typeof res.counts.experiences === "number") chips.push(`${res.counts.experiences} exp`);
+      if (typeof res.counts.proud_projects === "number") chips.push(`${res.counts.proud_projects} projects`);
+      if (typeof res.counts.solved_problems === "number") chips.push(`${res.counts.solved_problems} problems`);
+    }
     if (res.db_state) chips.push(`DB: ${res.db_state}`);
-    if (res.cache_hit) chips.push("Warm cache");
     if (Array.isArray(res.errors) && res.errors.length) {
       tone = "err";
       chips.push(`${res.errors.length} error(s)`);
@@ -429,8 +448,11 @@
       const lines = list.map((p) => {
         const st = (p.ok || p.healthy) ? "OK" : "FAIL";
         const lat = p.latency_ms ? ` (${p.latency_ms}ms)` : "";
-        const err = p.error ? ` — ${p.error}` : "";
-        return `${st} ${p.provider || p.name}${lat}${err}`;
+        const models = p.model_count ? ` [${p.model_count} models]` : "";
+        const errTxt = p.error_detail || p.error || "";
+        const errKind = p.error_kind ? ` (${p.error_kind})` : "";
+        const err = errTxt ? ` — ${errTxt}${errKind}` : "";
+        return `${st} ${p.provider || p.name}${models}${lat}${err}`;
       });
       renderResultSummary(out, title, chips, lines, res, okCount === list.length ? "ok" : "warn");
       return;
@@ -472,7 +494,13 @@
     if (typeof res.pruned_count === "number") chips.push(`${res.pruned_count} pruned`);
     if (Array.isArray(res.promoted)) chips.push(`${res.promoted.length} promoted`);
     if (Array.isArray(res.pruned)) chips.push(`${res.pruned.length} pruned`);
+    if (res.pack_id) chips.push(`Pack: ${res.pack_id}${res.version ? " v" + res.version : ""}`);
+    if (typeof res.sources_added === "number") chips.push(`${res.sources_added} sources added`);
+    if (typeof res.ai_tells_loaded === "number" && res.ai_tells_loaded > 0) chips.push(`${res.ai_tells_loaded} AI tells`);
     if (typeof res.applied_packs === "number") chips.push(`${res.applied_packs} packs`);
+    if (typeof res.status_code === "number" && res.status_code > 0) chips.push(`HTTP ${res.status_code}`);
+    if (res.robots_allowed === false) chips.push("robots.txt disallowed");
+    if (res.drift_detected === true) { chips.push("selector drift detected"); tone = "warn"; }
     if (typeof res.jobs_evaluated === "number") chips.push(`${res.jobs_evaluated} evaluated`);
     if (typeof res.eligible_count === "number") chips.push(`${res.eligible_count} eligible`);
     if (typeof res.needs_research_count === "number") chips.push(`${res.needs_research_count} review`);
@@ -481,8 +509,9 @@
     if (typeof res.agency_count === "number" && res.agency_count > 0) chips.push(`${res.agency_count} agency`);
     if (res.slug) chips.push(`Bundle: ${res.slug}`);
     if (typeof res.ok === "boolean") tone = res.ok ? "ok" : "err";
-    if (Array.isArray(res.sample_jobs) && res.sample_jobs.length) {
-      lines.push("Sample jobs: " + res.sample_jobs.slice(0, 5).join(" • "));
+    const samples = Array.isArray(res.sample_jobs) && res.sample_jobs.length ? res.sample_jobs : (Array.isArray(res.sample_titles) ? res.sample_titles : []);
+    if (samples.length) {
+      lines.push("Sample jobs: " + samples.slice(0, 5).join(" • "));
     }
     if (res.error) { tone = "err"; lines.push(`Error: ${res.error}`); }
     if (Array.isArray(res.errors) && res.errors.length) {
@@ -690,24 +719,80 @@
     }
   }
 
-  function setInlineProgress(prefix, label, current, total, show = true, indeterminate = false) {
+  function formatElapsed(ms) {
+    const sec = Math.max(0, Math.floor(ms / 1000));
+    if (sec < 60) return `${sec}s`;
+    const m = Math.floor(sec / 60);
+    const s = sec % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  }
+
+  function setInlineProgress(prefix, label, current, total, show = true, indeterminate = false, tone = "") {
     const wrap = $(`${prefix}-progress`);
     const lbl = $(`${prefix}-progress-label`);
     const pctEl = $(`${prefix}-progress-pct`);
     const fill = $(`${prefix}-progress-fill`);
+    const dismissBtn = $(`${prefix}-progress-dismiss`);
     if (!wrap || !lbl || !pctEl || !fill) return;
-    wrap.classList.toggle("hidden", !show);
-    if (!show) return;
+    if (state.progressTimers[prefix]) {
+      clearTimeout(state.progressTimers[prefix]);
+      delete state.progressTimers[prefix];
+    }
+    wrap.classList.remove("tone-ok", "tone-warn", "tone-err");
+    if (!show) {
+      wrap.classList.add("hidden");
+      delete state.progressStarts[prefix];
+      if (prefix === "discover" && $("discover-live-stats")) $("discover-live-stats").textContent = "";
+      return;
+    }
+    if (!state.progressStarts[prefix]) state.progressStarts[prefix] = Date.now();
+    if (tone) wrap.classList.add(`tone-${tone}`);
+    wrap.classList.remove("hidden");
     lbl.textContent = label || "";
+    const elapsed = formatElapsed(Date.now() - state.progressStarts[prefix]);
+    const isTerminal = tone === "ok" || tone === "warn" || tone === "err";
+    dismissBtn?.classList.toggle("hidden", !isTerminal);
+
     if (indeterminate || !total || total <= 0) {
       fill.classList.add("indeterminate");
-      fill.style.width = "";
-      pctEl.textContent = current > 0 ? `${current}` : "";
+      fill.removeAttribute("value");
+      fill.max = 100;
+      const parts = [];
+      if (current > 0) parts.push(String(current));
+      if (!isTerminal) parts.push(elapsed);
+      pctEl.textContent = parts.join(" • ");
     } else {
       fill.classList.remove("indeterminate");
       const pct = Math.max(0, Math.min(100, Math.round((current / total) * 100)));
-      fill.style.width = `${pct}%`;
-      pctEl.textContent = `${current}/${total} (${pct}%)`;
+      fill.max = 100;
+      fill.value = pct;
+      const base = total === 100 ? `${pct}%` : `${current}/${total} (${pct}%)`;
+      pctEl.textContent = isTerminal ? `${base} • ${elapsed}` : `${base} • ${elapsed}`;
+    }
+    if (tone === "ok") {
+      delete state.progressStarts[prefix];
+      state.progressTimers[prefix] = setTimeout(() => {
+        wrap.classList.add("hidden");
+        delete state.progressTimers[prefix];
+      }, 4500);
+    } else if (isTerminal) {
+      delete state.progressStarts[prefix];
+    }
+  }
+
+  function hideAllInlineProgress() {
+    for (const prefix of ["kb", "mine", "discover", "run"]) {
+      setInlineProgress(prefix, "", 0, 0, false);
+    }
+  }
+
+  function setDiscoverLogOpen(open) {
+    state.discoverLogCollapsed = !open;
+    $("discover-log-box")?.classList.toggle("hidden", !open);
+    $("btn-discover-log-toggle")?.setAttribute("aria-expanded", String(open));
+    if (open) {
+      state.discoverLogUnread = 0;
+      $("discover-log-badge")?.classList.add("hidden");
     }
   }
 
@@ -734,7 +819,7 @@
   }
 
   function applyAgentModalFilter() {
-    const tabs = $("agent-modal-tabs");
+    const tabs = $("agent-filter-tabs");
     const list = $("agent-stream-list");
     let total = 0;
     let working = 0;
@@ -744,7 +829,7 @@
       total += 1;
       const isErr = entry.card.classList.contains("error");
       if (!isErr) working += 1;
-      const hide = state.agentPoppedOut && state.agentModalTab === "working" && isErr;
+      const hide = state.agentModalTab === "working" && isErr;
       entry.card.classList.toggle("agent-card-filtered", hide);
     }
     if (tabs) {
@@ -758,7 +843,7 @@
     }
     if (list) {
       const prevHint = list.querySelector(".agent-modal-empty-hint");
-      if (state.agentPoppedOut && state.agentModalTab === "working" && working === 0 && total > 0) {
+      if (state.agentModalTab === "working" && working === 0 && total > 0) {
         if (!prevHint) {
           list.appendChild(el("div", {
             class: "agent-modal-empty-hint muted small",
@@ -833,6 +918,9 @@
     state.logsDetailSeq += 1;
     state.activeOps.clear();
     state.activeRun = false;
+    state.sseLastEventID = "";
+    state.sseConnectedOnce = false;
+    hideAllInlineProgress();
     for (const ctrl of state.opAborts.values()) ctrl.abort();
     state.opAborts.clear();
     clearLogsPollTimer();
@@ -901,10 +989,10 @@
     syncOperationButtons();
   }
 
-  function setAgentRailCollapsed(collapsed) {
+  function setAgentRailCollapsed(collapsed, persist = true) {
     const val = collapsed ? "collapsed" : "expanded";
     document.documentElement.setAttribute("data-agent-rail", val);
-    writePref("jobmate_agent_rail", val);
+    if (persist) writePref("jobmate_agent_rail", val);
     const btn = $("btn-agent-collapse");
     if (btn) btn.setAttribute("aria-expanded", String(!collapsed));
   }
@@ -915,7 +1003,7 @@
     const body = $("agent-stream-body");
     const target = $("agent-modal-body");
     if (!body || !target) return;
-    setAgentRailCollapsed(true);
+    setAgentRailCollapsed(true, false);
     target.appendChild(body);
     $("agent-modal").classList.remove("hidden");
     state.agentPoppedOut = true;
@@ -986,12 +1074,15 @@
     entry = { card, badge, title, sub, thinkBox, thinkPre, outPre, errDiv, foot, thought: "", output: "" };
     state.agentCards.set(key, entry);
     state.agentCardOrder.push(key);
+    let evicted = false;
     while (state.agentCardOrder.length > 40) {
       const oldKey = state.agentCardOrder.shift();
       const old = state.agentCards.get(oldKey);
       if (old && old.card && old.card.parentNode) old.card.parentNode.removeChild(old.card);
       state.agentCards.delete(oldKey);
+      evicted = true;
     }
+    if (evicted) applyAgentModalFilter();
     if (list) {
       const stick = isNearBottom(list);
       list.appendChild(card);
@@ -1085,6 +1176,20 @@
     }
     if (ev.kind === "agent_error") {
       state.agentRunningCount = Math.max(0, state.agentRunningCount - 1);
+      if (!callID) {
+        // Synthetic stop notification without a specific call_id: update existing running cards instead of spawning a bogus card.
+        for (const key of state.agentCardOrder) {
+          const cur = state.agentCards.get(key);
+          if (cur && cur.card && cur.card.classList.contains("running")) {
+            cur.card.className = "agent-card";
+            cur.badge.className = "badge warn";
+            cur.badge.textContent = "stopped";
+          }
+        }
+        applyAgentModalFilter();
+        updateAgentStatusUI("stopped", false, false);
+        return;
+      }
       const entry = ensureAgentCard(callID, d);
       const isCancelled = String(d.error_kind || "").toLowerCase() === "cancelled";
       entry.card.className = isCancelled ? "agent-card" : "agent-card error";
@@ -1128,6 +1233,25 @@
     box.scrollTop = box.scrollHeight;
   }
 
+  function syncWSFullAutoWarning() {
+    const box = $("ws-full-auto-warning");
+    if (!box) return;
+    const val = $("ws-apply-mode")?.value || state.wsApplyMode;
+    if (val !== "full_auto") {
+      box.classList.add("hidden");
+      box.textContent = "";
+      return;
+    }
+    box.classList.remove("hidden");
+    if (state.health.allow_full_auto) {
+      box.textContent = "full_auto is enabled by server flag/env (--allow-full-auto / JOBMATE_ALLOW_FULL_AUTO=1). Automated submission will skip confirmation prompts.";
+    } else if (state.health.is_loopback) {
+      box.textContent = "On loopback, saving Apply Mode = full_auto opts this workspace into automated submission. For remote/non-loopback binds, you must also start the server with --allow-full-auto or JOBMATE_ALLOW_FULL_AUTO=1.";
+    } else {
+      box.textContent = "Server is bound to a non-loopback host without --allow-full-auto / JOBMATE_ALLOW_FULL_AUTO=1. Batch runs in full_auto will be refused with 403 until the server is restarted with explicit opt-in.";
+    }
+  }
+
   function syncRunApplyModeHint() {
     const sel = $("run-apply-mode");
     const row = $("run-apply-mode-hint-row");
@@ -1150,7 +1274,7 @@
       return;
     }
     if (state.health.is_loopback) {
-      const optedIn = $("ws-apply-mode")?.value === "full_auto";
+      const optedIn = state.wsApplyMode === "full_auto" || $("ws-apply-mode")?.value === "full_auto";
       if (optedIn) {
         hint.textContent = "full_auto enabled by loopback config.toml.";
         enableBtn?.classList.add("hidden");
@@ -1159,7 +1283,7 @@
         enableBtn?.classList.remove("hidden");
       }
     } else {
-      hint.textContent = "full_auto on non-loopback requires --allow-full-auto or JOBMATE_ALLOW_FULL_AUTO=1.";
+      hint.textContent = "full_auto on non-loopback requires restarting with --allow-full-auto or JOBMATE_ALLOW_FULL_AUTO=1.";
       enableBtn?.classList.add("hidden");
     }
   }
@@ -1263,6 +1387,22 @@
     }, 400);
   }
 
+  async function reconcileActiveOps() {
+    try {
+      const resp = await fetch(apiURL("/api/v1/health"), { headers: authHeaders() });
+      if (!resp.ok) return;
+      const h = await resp.json();
+      if (h.auth_required && !state.token) return;
+      state.activeRun = Boolean(h.active_run);
+      state.activeOps.clear();
+      if (state.activeRun) state.activeOps.add("run");
+      for (const op of (h.active_operations || [])) {
+        if (op && (op.operation || op.stage)) state.activeOps.add(op.operation || op.stage);
+      }
+      syncOperationButtons();
+    } catch {}
+  }
+
   async function connectSSE() {
     if (state.sseAbort) state.sseAbort.abort();
     const ctrl = new AbortController();
@@ -1275,8 +1415,15 @@
       }, 3000);
     };
     try {
-      const res = await fetch(apiURL("/api/v1/events", { replay: "1" }), {
-        headers: authHeaders(),
+      const sseParams = state.sseConnectedOnce
+        ? (state.sseLastEventID ? { replay: "1", last_event_id: state.sseLastEventID } : { replay: "0" })
+        : { replay: "0" };
+      const headers = authHeaders();
+      if (state.sseConnectedOnce && state.sseLastEventID) {
+        headers["Last-Event-ID"] = state.sseLastEventID;
+      }
+      const res = await fetch(apiURL("/api/v1/events", sseParams), {
+        headers,
         signal: ctrl.signal,
       });
       if (res.status === 401) {
@@ -1287,8 +1434,11 @@
         return;
       }
       if (!res.ok || !res.body) throw new Error("SSE HTTP " + res.status);
+      const wasReconnect = state.sseConnectedOnce;
+      state.sseConnectedOnce = true;
       $("sse-dot").className = "status-dot on";
       $("sse-label").textContent = "Stream connected";
+      if (wasReconnect) reconcileActiveOps();
 
       const reader = res.body.getReader();
       const dec = new TextDecoder();
@@ -1300,29 +1450,42 @@
         const parts = buf.split("\n\n");
         buf = parts.pop() || "";
         for (const block of parts) {
-          const dataLines = block
-            .split("\n")
+          const lines = block.split("\n");
+          for (const l of lines) {
+            if (l.startsWith("id:")) {
+              const idVal = l.slice(3).trim();
+              if (idVal) state.sseLastEventID = idVal;
+            }
+          }
+          const dataLines = lines
             .filter((l) => l.startsWith("data:"))
             .map((l) => l.slice(5).replace(/^ /, ""));
           if (!dataLines.length) continue;
           try {
             const ev = JSON.parse(dataLines.join("\n"));
+            if (ev.user_slug && ev.user_slug !== state.user) continue;
             if (ev.kind && ev.kind.startsWith("agent_")) {
               handleAgentEvent(ev);
               continue;
             }
             const d = ev.data || {};
-            if (ev.stage === "discover" || ev.stage === "discover_web" || ev.stage === "evaluate") {
+            if (ev.stage === "agent" && d.phase === "stopped") {
+              state.agentRunningCount = 0;
+              updateAgentStatusUI("stopped", false, false);
+              continue;
+            }
+            if (ev.stage === "discover" || ev.stage === "discover_web" || ev.stage === "discover-web" || ev.stage === "evaluate") {
               appendDiscoverLog(ev);
-              const opKey = d.operation || ev.stage;
+              const opKey = d.operation || (ev.stage === "discover-web" ? "discover_web" : ev.stage);
               if (d.phase === "done" || d.phase === "error" || d.phase === "cancelled") {
                 state.activeOps.delete("discover");
                 state.activeOps.delete("discover_web");
                 state.activeOps.delete("evaluate");
                 syncOperationButtons();
-                setInlineProgress("discover", ev.message || `${ev.stage} complete`, d.total || 1, d.total || 1, true, false);
                 if (d.phase === "done") {
-                  toast(ev.message || `${ev.stage} finished`);
+                  const doneTotal = (typeof d.total === "number" && d.total > 0) ? d.total : 100;
+                  setInlineProgress("discover", ev.message || `${opKey} complete`, doneTotal, doneTotal, true, false, "ok");
+                  toast(ev.message || `${opKey} finished`);
                   const title = opKey === "evaluate"
                     ? "Evaluation Complete"
                     : (opKey === "discover_web" ? "Web Source Discovery Complete" : "Discovery Complete");
@@ -1332,24 +1495,37 @@
                   } else if (opKey === "evaluate") {
                     actions.push({ label: "View Digest", primary: true, onClick: () => $("btn-view-digest")?.click() });
                   }
+                  const hasFilters = Boolean($("job-filter-query")?.value.trim() || $("job-filter-elig")?.value || $("job-filter-minscore")?.value.trim() || $("job-filter-scam")?.checked || $("job-filter-agency")?.checked);
+                  if (hasFilters) {
+                    actions.push({ label: "Clear Job Filters", onClick: () => $("btn-clear-job-filters")?.click() });
+                  }
                   actions.push({ label: "Scroll to Candidates", onClick: () => $("discover-candidates-section")?.scrollIntoView({ behavior: "smooth", block: "start" }) });
                   renderDiscoverActionResult(title, { ...d, message: ev.message }, actions);
                 } else if (d.phase === "cancelled") {
-                  toast(ev.message || `${ev.stage} cancelled`);
-                  renderDiscoverActionResult(`${ev.stage} Cancelled`, { ok: false, message: ev.message });
+                  setInlineProgress("discover", ev.message || `${opKey} cancelled`, 0, 0, true, false, "warn");
+                  toast(ev.message || `${opKey} cancelled`);
+                  renderDiscoverActionResult(`${opKey} Cancelled`, { ok: false, message: ev.message });
                 } else {
-                  toast(ev.message || `${ev.stage} failed`, true);
-                  renderDiscoverActionResult(`${ev.stage} Failed`, { ok: false, error: d.error || ev.message });
+                  setInlineProgress("discover", ev.message || `${opKey} failed`, 0, 0, true, false, "err");
+                  toast(ev.message || `${opKey} failed`, true);
+                  renderDiscoverActionResult(`${opKey} Failed`, { ok: false, error: d.error || ev.message });
                 }
                 if (state.view === "discover") loadDiscoverView().catch(() => {});
-              } else if (typeof d.total === "number" && d.total > 0) {
+              } else {
                 state.activeOps.add(opKey);
                 syncOperationButtons();
-                setInlineProgress("discover", ev.message || "Working...", d.current || 0, d.total, true, false);
-              } else if (d.phase === "start") {
-                state.activeOps.add(opKey);
-                syncOperationButtons();
-                setInlineProgress("discover", ev.message || "Starting...", 0, 0, true, true);
+                const liveStats = $("discover-live-stats");
+                if (liveStats) {
+                  const statParts = [];
+                  if (typeof d.jobs_fetched === "number") statParts.push(`${d.jobs_fetched} fetched`);
+                  if (typeof d.errors === "number" && d.errors > 0) statParts.push(`${d.errors} err`);
+                  liveStats.textContent = statParts.join(" • ");
+                }
+                if (typeof d.total === "number" && d.total > 0) {
+                  setInlineProgress("discover", ev.message || "Working...", d.current || 0, d.total, true, false);
+                } else {
+                  setInlineProgress("discover", ev.message || "Working...", 0, 0, true, true);
+                }
               }
             }
             if (ev.stage === "mining") {
@@ -1357,8 +1533,24 @@
                 state.activeOps.delete("mining");
                 state.activeOps.delete("portfolio_mine");
                 syncOperationButtons();
-                setInlineProgress("mine", "", 0, 0, false, false);
-                toast(ev.message || "Mining finished", d.phase === "error");
+                if (d.phase === "done") {
+                  setInlineProgress("mine", ev.message || "Portfolio mining complete", 100, 100, true, false, "ok");
+                  const chips = [];
+                  if (typeof d.projects_added === "number") chips.push(`+${d.projects_added} project(s)`);
+                  if (typeof d.problems_added === "number") chips.push(`+${d.problems_added} problem(s)`);
+                  if (typeof d.projects_removed === "number" && d.projects_removed > 0) chips.push(`-${d.projects_removed} low-value removed`);
+                  if (typeof d.warnings === "number" && d.warnings > 0) chips.push(`${d.warnings} warning(s)`);
+                  renderResultSummary($("mine-result"), "Portfolio Mining Complete", chips, [ev.message || "Mining finished"], d, d.warnings > 0 ? "warn" : "ok");
+                  toast(ev.message || "Mining finished");
+                } else if (d.phase === "cancelled") {
+                  setInlineProgress("mine", ev.message || "Mining cancelled", 0, 0, true, false, "warn");
+                  renderResultSummary($("mine-result"), "Portfolio Mining Cancelled", [], [ev.message || "Cancelled"], d, "warn");
+                  toast(ev.message || "Mining cancelled");
+                } else {
+                  setInlineProgress("mine", ev.message || "Mining failed", 0, 0, true, false, "err");
+                  renderResultSummary($("mine-result"), "Portfolio Mining Failed", [], [d.error || ev.message || "Failed"], d, "err");
+                  toast(ev.message || "Mining failed", true);
+                }
                 if (state.view === "workspace") loadWorkspaceView().catch(() => {});
               } else if (typeof d.total === "number" && d.total > 0) {
                 state.activeOps.add("mining");
@@ -1375,27 +1567,34 @@
                 state.activeOps.delete("collect");
                 syncOperationButtons();
                 if (d.phase === "done") {
-                  setInlineProgress("kb", ev.message || "KB collection complete", d.total || 5, d.total || 5, true, false);
+                  setInlineProgress("kb", ev.message || "KB collection complete", 100, 100, true, false, "ok");
                   const s = summarizeKBResult("KB Collection Complete", d);
                   renderResultSummary($("kb-lint-output"), s.title || "KB Collection Complete", s.chips, s.lines, d, s.tone || "ok");
                   toast("KB collection complete");
                   if (state.view === "workspace") loadWorkspaceView().catch(() => {});
                 } else {
-                  setInlineProgress("kb", "", 0, 0, false, false);
+                  const tone = d.phase === "cancelled" ? "warn" : "err";
+                  setInlineProgress("kb", ev.message || "KB collection stopped", 0, 0, true, false, tone);
                   renderResultSummary(
                     $("kb-lint-output"),
                     d.phase === "cancelled" ? "KB Collection Cancelled" : "KB Collection Failed",
                     [],
                     [ev.message || d.error || "Stopped"],
                     d,
-                    d.phase === "cancelled" ? "warn" : "err"
+                    tone
                   );
                   toast(ev.message || "KB collection stopped", d.phase === "error");
                 }
+              } else if (d.phase === "ai_finalize" && typeof d.step === "number" && typeof d.steps === "number" && d.steps > 0) {
+                state.activeOps.add("collect");
+                syncOperationButtons();
+                const pct = 20 + Math.round((d.step / d.steps) * 45);
+                setInlineProgress("kb", ev.message || "AI reviewing KB...", pct, 100, true, false);
               } else if (typeof d.total === "number" && d.total > 0) {
                 state.activeOps.add("collect");
                 syncOperationButtons();
-                setInlineProgress("kb", ev.message || "Processing KB...", d.current || 0, d.total, true, false);
+                const pct = Math.round(((d.current || 0) / d.total) * 100);
+                setInlineProgress("kb", ev.message || "Processing KB...", pct, 100, true, false);
               } else {
                 state.activeOps.add("collect");
                 syncOperationButtons();
@@ -1407,12 +1606,14 @@
                 state.activeRun = false;
                 state.activeOps.delete("run");
                 syncOperationButtons();
-                setInlineProgress("run", ev.message || "Batch complete", d.total || 1, d.total || 1, true, false);
                 const isErr = d.phase === "error" || (ev.kind === "warning" && String(ev.message || "").includes("failed"));
+                const isCancel = d.phase === "cancelled";
+                const tone = isCancel ? "warn" : (isErr ? "err" : "ok");
+                setInlineProgress("run", ev.message || "Batch complete", isErr || isCancel ? 0 : 100, isErr || isCancel ? 0 : 100, true, false, tone);
                 renderRunOutcomeSummary(
-                  d.phase === "cancelled" ? "Batch Run Cancelled" : (isErr ? "Batch Run Failed" : "Batch Run Complete"),
+                  isCancel ? "Batch Run Cancelled" : (isErr ? "Batch Run Failed" : "Batch Run Complete"),
                   { ...d, message: ev.message },
-                  d.phase === "cancelled" ? "warn" : (isErr ? "err" : "ok")
+                  tone
                 );
               } else if (typeof d.total === "number" && d.total > 0) {
                 state.activeRun = true;
@@ -1481,7 +1682,7 @@
     const results = await Promise.all([
       apiFetch("/api/v1/status"),
       apiFetch("/api/v1/kb/staged"),
-      apiFetch("/api/v1/questions"),
+      apiFetch("/api/v1/questions", { params: state.questionsScope === "all" ? { all: "1" } : {} }),
       apiFetch("/api/v1/projects"),
       apiFetch("/api/v1/problems"),
       apiFetch("/api/v1/providers"),
@@ -1501,6 +1702,7 @@
     renderKBFiles(state.allKBFiles);
     renderAIStats(aiStats);
     renderWarningBanner(status);
+    renderWorkspaceDoctor(status, aiStats);
     renderOnboardingCard(status);
     renderPreflightStrip();
 
@@ -1545,40 +1747,88 @@
       }
     }
 
-    const ql = $("pending-questions-list");
-    clear(ql);
-    const qs = questions.questions || [];
-    if (!qs.length) {
-      ql.appendChild(el("div", { class: "muted small", text: "No open questions." }));
-    } else {
-      for (const q of qs) {
-        const inp = el("input", { class: "input input-sm", type: "text", placeholder: "Your answer..." });
-        ql.appendChild(el("div", { class: "list-card" }, [
-          el("strong", { text: q.question }),
-          q.context ? el("div", { class: "muted small", text: q.context }) : null,
-          el("div", { class: "inline-row" }, [
-            inp,
-            el("button", {
-              class: "btn btn-sm btn-primary",
-              text: "Save",
-              onclick: uiAction(async () => {
-                if (!inp.value.trim()) return;
-                await apiFetch(`/api/v1/questions/${encodeURIComponent(q.id)}/answer`, {
-                  method: "POST",
-                  json: { answer: inp.value.trim(), confirmed: true },
-                });
-                toast("Question answered");
-                await loadWorkspaceView();
-              }),
-            }),
-          ]),
-        ]));
-      }
-    }
+    renderQuestionsList(questions.questions || []);
 
     renderProjects(projects.projects || []);
     renderProblems(problems.problems || []);
     renderProviders(providers.providers || [], providers.warnings || []);
+  }
+
+  function renderWorkspaceDoctor(status, aiStats) {
+    const strip = $("workspace-doctor-strip");
+    if (!strip) return;
+    clear(strip);
+    if (!status) {
+      strip.classList.add("hidden");
+      return;
+    }
+    strip.classList.remove("hidden");
+    const lintScore = typeof status.kb_lint_score === "number" ? status.kb_lint_score : null;
+    const impaired = (aiStats?.quota_entries || []).filter((q) => q.disabled_reason || q.cooldown_until).length;
+    const items = [
+      ["DB", status.db_state || "unknown", status.db_state === "ok" ? "ok" : (status.db_state === "unconfigured" ? "info" : "warn")],
+      ["Chromium", status.chromium_available ? "ready" : "missing", status.chromium_available ? "ok" : "warn"],
+      ["AI", `${status.active_providers_count || 0} active${impaired ? ` (${impaired} limited)` : ""}`, (status.active_providers_count || 0) > 0 ? (impaired ? "warn" : "ok") : "warn"],
+      ["Sources", `${status.active_sources_count || 0}/${status.sources_count || 0} active`, (status.active_sources_count || 0) > 0 ? "ok" : "warn"],
+    ];
+    if (lintScore !== null) {
+      items.push(["KB Lint", `${lintScore}/100`, lintScore >= 80 ? "ok" : (lintScore >= 60 ? "warn" : "err")]);
+    }
+    if (status.config_error) {
+      items.push(["Config", "error", "err"]);
+    }
+    strip.appendChild(el("span", { class: "field-label", text: "Doctor:" }));
+    for (const [k, v, tone] of items) {
+      strip.appendChild(el("span", { class: badgeClass(tone), text: `${k}: ${v}` }));
+    }
+  }
+
+  function renderQuestionsList(qs) {
+    const ql = $("pending-questions-list");
+    if (!ql) return;
+    clear(ql);
+    if (!qs.length) {
+      ql.appendChild(el("div", {
+        class: "muted small",
+        text: state.questionsScope === "all" ? "No recorded questions yet." : "No open questions.",
+      }));
+      return;
+    }
+    for (const q of qs) {
+      const answered = q.status === "answered" || Boolean(q.answer);
+      if (answered) {
+        ql.appendChild(el("div", { class: "list-card q-answered-card" }, [
+          el("div", { class: "inline-row space-between" }, [
+            el("strong", { text: q.question }),
+            el("span", { class: "badge ok", text: "answered" }),
+          ]),
+          el("div", { class: "small", text: q.answer || "" }),
+          q.context ? el("div", { class: "muted small", text: q.context }) : null,
+        ]));
+        continue;
+      }
+      const inp = el("input", { class: "input input-sm", type: "text", placeholder: "Your answer..." });
+      ql.appendChild(el("div", { class: "list-card" }, [
+        el("strong", { text: q.question }),
+        q.context ? el("div", { class: "muted small", text: q.context }) : null,
+        el("div", { class: "inline-row" }, [
+          inp,
+          el("button", {
+            class: "btn btn-sm btn-primary",
+            text: "Save",
+            onclick: uiAction(async () => {
+              if (!inp.value.trim()) return;
+              await apiFetch(`/api/v1/questions/${encodeURIComponent(q.id)}/answer`, {
+                method: "POST",
+                json: { answer: inp.value.trim(), confirmed: true },
+              });
+              toast("Question answered");
+              await loadWorkspaceView();
+            }),
+          }),
+        ]),
+      ]));
+    }
   }
 
   async function renderIdentitySummary() {
@@ -1623,14 +1873,17 @@
     if (!rows.length) {
       box.appendChild(el("div", { class: "muted small", text: "No identity details collected yet. Add your profile to the KB, then collect." }));
     } else {
-      const tbl = el("div", { class: "stack-list" });
+      const grid = el("div", { class: "kv-grid" });
       for (const [label, val] of rows) {
-        tbl.appendChild(el("div", { class: "list-card" }, [
+        const valNode = /^https?:\/\//i.test(val)
+          ? el("a", { href: val, target: "_blank", rel: "noopener noreferrer", text: val.replace(/^https?:\/\//i, "") })
+          : el("div", { class: "small", text: val });
+        grid.appendChild(el("div", { class: "kv-cell" }, [
           el("span", { class: "field-label", text: label }),
-          el("div", { text: val }),
+          valNode,
         ]));
       }
-      box.appendChild(tbl);
+      box.appendChild(grid);
     }
 
     const counts = el("div", { class: "inline-row wrap" }, [
@@ -1812,6 +2065,36 @@
     }
   }
 
+  async function openKBFileModal(relPath) {
+    state.lastFocusEl = document.activeElement;
+    const modal = $("kb-file-modal");
+    const title = $("kb-file-modal-title");
+    const meta = $("kb-file-modal-meta");
+    const pre = $("kb-file-modal-content");
+    if (!modal || !title || !meta || !pre) return;
+    title.textContent = relPath;
+    meta.textContent = "Loading...";
+    pre.textContent = "";
+    modal.classList.remove("hidden");
+    try {
+      const res = await apiFetch("/api/v1/kb/file", { params: { path: relPath } });
+      const kbSize = res.size_bytes >= 1024 ? `${(res.size_bytes / 1024).toFixed(1)} KB` : `${res.size_bytes} B`;
+      meta.textContent = `${res.path || relPath} • ${kbSize}${res.truncated ? " (truncated preview)" : ""}`;
+      pre.textContent = res.content || "(empty file)";
+    } catch (err) {
+      meta.textContent = "Failed to read file";
+      pre.textContent = err.message || String(err);
+    }
+  }
+
+  function closeKBFileModal() {
+    $("kb-file-modal")?.classList.add("hidden");
+    if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
+      try { state.lastFocusEl.focus(); } catch {}
+      state.lastFocusEl = null;
+    }
+  }
+
   function renderKBFiles(files) {
     const box = $("kb-files-list");
     const cnt = $("kb-files-count");
@@ -1829,7 +2112,13 @@
     const shown = shouldClamp ? filtered.slice(0, maxCollapsed) : filtered;
     for (const f of shown) {
       const kbSize = f.size_bytes >= 1024 ? `${(f.size_bytes / 1024).toFixed(1)} KB` : `${f.size_bytes} B`;
-      box.appendChild(el("span", { class: "chip", text: `${f.path} (${kbSize})` }));
+      box.appendChild(el("button", {
+        class: "chip chip-btn",
+        type: "button",
+        title: `Preview ${f.path}`,
+        text: `${f.path} (${kbSize})`,
+        onclick: () => openKBFileModal(f.path),
+      }));
     }
     if (!q && filtered.length > maxCollapsed) {
       box.appendChild(el("button", {
@@ -1871,7 +2160,9 @@
   }
 
   function renderWorkspaceSettings(s) {
-    $("ws-apply-mode").value = s.apply_mode ?? "prepare_only";
+    state.wsApplyMode = s.apply_mode ?? "prepare_only";
+    $("ws-apply-mode").value = state.wsApplyMode;
+    syncWSFullAutoWarning();
     $("ws-cover-letter-policy").value = s.cover_letter_policy ?? "when_asked_or_unknown";
     $("ws-ai-mode").value = s.ai_mode ?? "auto";
     state.modelScope = s.model_scope === "all" ? "all" : "free";
@@ -2033,6 +2324,7 @@
   }
 
   function renderProjects(list) {
+    if ($("projects-count-badge")) $("projects-count-badge").textContent = String(list.length);
     const box = $("projects-list");
     clear(box);
     if (!list.length) {
@@ -2111,6 +2403,7 @@
   }
 
   function renderProblems(list) {
+    if ($("problems-count-badge")) $("problems-count-badge").textContent = String(list.length);
     const box = $("problems-list");
     clear(box);
     if (!list.length) {
@@ -2205,12 +2498,26 @@
   function renderProviders(list, warnings = []) {
     const tbody = $("providers-tbody");
     clear(tbody);
+    const quotaByProv = new Map();
+    for (const q of (state.lastAIStats?.quota_entries || [])) {
+      const key = String(q.provider || "").toLowerCase();
+      if (!key) continue;
+      if (!quotaByProv.has(key)) quotaByProv.set(key, []);
+      quotaByProv.get(key).push(q);
+    }
     if (!list.length) {
       tbody.appendChild(el("tr", {}, [el("td", { colspan: "5", class: "muted", text: "No providers configured." })]));
     } else {
       for (const p of list) {
         const tier = [p.cost_tier || (p.local ? "local" : "cloud"), p.local ? "local" : ""].filter((v, i, arr) => v && arr.indexOf(v) === i).join(" • ");
+        const qList = quotaByProv.get(String(p.name || "").toLowerCase()) || [];
+        const rpdSum = qList.reduce((acc, x) => acc + (x.rpd_used_today || 0), 0);
+        const tokSum = qList.reduce((acc, x) => acc + (x.tokens_used_day || 0), 0);
+        const impairedEntry = qList.find((x) => x.disabled_reason || x.cooldown_until);
         const notesParts = [p.skipped_reason || "", p.trains_on_free_tier ? "trains on free tier" : ""];
+        if (rpdSum > 0 || tokSum > 0) notesParts.push(`today: ${rpdSum} req / ${tokSum} tok`);
+        if (impairedEntry?.disabled_reason) notesParts.push(`limited: ${impairedEntry.disabled_reason}`);
+        else if (impairedEntry?.cooldown_until) notesParts.push(`cooldown until ${new Date(impairedEntry.cooldown_until).toLocaleTimeString()}`);
         if (Array.isArray(p.configured_models) && p.configured_models.length) {
           notesParts.push(`models: ${p.configured_models.slice(0, 3).join(", ")}${p.configured_models.length > 3 ? "…" : ""}`);
         }
@@ -2219,9 +2526,9 @@
         const isDisabledInConfig = reasonLower.includes("disabled");
         const isKeyMissing = !p.active && !isDisabledInConfig && (reasonLower.includes("key") || reasonLower.includes("account_id") || reasonLower.includes("base_url"));
         const isPolicyBlocked = !p.active && !isDisabledInConfig && !isKeyMissing && reasonLower.includes("blocked");
-        let actionNode;
+        const actionGroup = [];
         if (p.active) {
-          actionNode = el("button", {
+          actionGroup.push(el("button", {
             class: "btn btn-sm",
             text: "Disable",
             onclick: uiAction(async () => {
@@ -2233,9 +2540,9 @@
               await loadWorkspaceView();
               loadAgentModels();
             }),
-          });
+          }));
         } else if (isDisabledInConfig) {
-          actionNode = el("button", {
+          actionGroup.push(el("button", {
             class: "btn btn-sm btn-primary",
             text: "Enable",
             onclick: uiAction(async () => {
@@ -2247,24 +2554,37 @@
               await loadWorkspaceView();
               loadAgentModels();
             }),
-          });
+          }));
         } else {
-          actionNode = el("button", {
+          actionGroup.push(el("button", {
             class: "btn btn-sm",
             text: isKeyMissing ? "Needs key" : (isPolicyBlocked ? "Blocked" : "Unavailable"),
             disabled: true,
             title: p.skipped_reason || "Configure environment variable or policy to enable",
-          });
+          }));
+        }
+        if (impairedEntry) {
+          actionGroup.push(el("button", {
+            class: "btn btn-sm",
+            text: "Reset",
+            title: `Reset cooldown/disable state for ${p.name}`,
+            onclick: uiAction(async () => {
+              await apiFetch("/api/v1/providers/reset-quota", { method: "POST", json: { provider: p.name } });
+              toast(`Reset quota state for ${p.name}`);
+              await loadWorkspaceView();
+              loadAgentModels();
+            }),
+          }));
         }
         const isOfflineLocal = p.active && p.local && p.reachable === false;
-        const statusTone = isOfflineLocal ? "warn" : (p.active ? "active" : "off");
-        const statusText = isOfflineLocal ? "offline" : (p.active ? "active" : "inactive");
+        const statusTone = isOfflineLocal ? "warn" : (impairedEntry ? "warn" : (p.active ? "active" : "off"));
+        const statusText = isOfflineLocal ? "offline" : (impairedEntry ? "limited" : (p.active ? "active" : "inactive"));
         tbody.appendChild(el("tr", {}, [
           el("td", { text: p.name || "" }),
           el("td", { text: tier }),
           el("td", {}, [el("span", { class: badgeClass(statusTone), text: statusText })]),
           el("td", { class: "muted", text: notes }),
-          el("td", {}, [actionNode]),
+          el("td", {}, [el("div", { class: "btn-group" }, actionGroup)]),
         ]));
       }
     }
@@ -2456,9 +2776,16 @@
         relativeTime(j.posted_at || j.last_seen_at),
       ].filter(Boolean).join(" • ");
 
-      jtbody.appendChild(el("tr", {}, [
+      const rowKey = j.canonical_id || j.apply_url;
+      jtbody.appendChild(el("tr", { class: state.selectedJobID && state.selectedJobID === rowKey ? "selected-row" : "" }, [
         el("td", {}, [
-          el("strong", { text: j.title || "(untitled)" }),
+          el("button", {
+            class: "job-title-btn",
+            type: "button",
+            text: j.title || "(untitled)",
+            title: "Open full job description & actions",
+            onclick: () => openJobDetailModal(item),
+          }),
           el("div", { class: "muted small", text: meta }),
         ]),
         el("td", {}, [ev ? el("span", { class: scoreBadgeClass(ev.score_total), text: formatScore(ev.score_total) }) : el("span", { class: "muted", text: "-" })]),
@@ -2466,7 +2793,8 @@
         el("td", {}, flags.length ? flags : [el("span", { class: "muted", text: "-" })]),
         el("td", {}, [
           el("div", { class: "btn-group" }, [
-            el("button", { class: "btn btn-sm", text: "Why", onclick: () => loadWhy(j.canonical_id || j.apply_url) }),
+            el("button", { class: "btn btn-sm", text: "Why", onclick: () => loadWhy(rowKey) }),
+            el("button", { class: "btn btn-sm", text: "Details", onclick: () => openJobDetailModal(item) }),
             j.apply_url && /^https?:\/\//i.test(j.apply_url) ? el("a", { class: "btn btn-sm", href: j.apply_url, target: "_blank", rel: "noopener noreferrer", text: "↗", title: "Open posting" }) : null,
             j.apply_url ? el("button", {
               class: "btn btn-sm btn-primary",
@@ -2490,13 +2818,119 @@
     }
   }
 
+  function openJobDetailModal(item) {
+    state.lastFocusEl = document.activeElement;
+    const j = item?.job || {};
+    const ev = item?.evaluation || null;
+    const modal = $("job-detail-modal");
+    const title = $("job-detail-title");
+    const meta = $("job-detail-meta");
+    const body = $("job-detail-body");
+    const postLink = $("job-detail-link");
+    const tailorBtn = $("job-detail-tailor-btn");
+    if (!modal || !title || !meta || !body) return;
+    title.textContent = j.title || j.canonical_id || "Job Details";
+    const metaParts = [
+      j.company || "Unknown company",
+      j.location_raw || j.work_mode || "",
+      j.timezone_bounds || "",
+      j.ats_type || "",
+      ev ? `Score ${formatScore(ev.score_total)} (${ev.eligibility_status})` : "UNSCORED",
+    ].filter(Boolean);
+    meta.textContent = metaParts.join(" • ");
+    if (j.apply_url && /^https?:\/\//i.test(j.apply_url)) {
+      postLink.setAttribute("href", j.apply_url);
+      postLink.classList.remove("hidden");
+    } else {
+      postLink.classList.add("hidden");
+    }
+    tailorBtn.disabled = !j.apply_url;
+    tailorBtn.onclick = uiAction(async () => {
+      if (!j.apply_url) return;
+      closeJobDetailModal();
+      const res = await apiFetch("/api/v1/job", {
+        method: "POST",
+        json: {
+          url: j.apply_url,
+          deterministic: $("single-job-deterministic").checked,
+          offline_links: $("single-job-offline").checked,
+        },
+      });
+      renderDiscoverActionResult("Single Job Bundle Ready", res);
+      toast(`Tailored bundle ${res.slug || ""} ready`);
+    });
+    clear(body);
+    const quickBar = el("div", { class: "btn-group" }, [
+      el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: "Inspect Why",
+        onclick: () => {
+          closeJobDetailModal();
+          loadWhy(j.canonical_id || j.apply_url);
+        },
+      }),
+      j.company ? el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: "Research Company",
+        onclick: () => {
+          closeJobDetailModal();
+          const card = document.querySelector('[data-collapsible="disc-osint-form"]');
+          if (card) setCardCollapsed(card, false);
+          $("osint-company-input").value = j.company;
+          $("btn-research-company").click();
+        },
+      }) : null,
+      j.apply_url ? el("button", {
+        class: "btn btn-sm",
+        type: "button",
+        text: "Inspect Form",
+        onclick: () => {
+          closeJobDetailModal();
+          const card = document.querySelector('[data-collapsible="disc-osint-form"]');
+          if (card) setCardCollapsed(card, false);
+          $("form-inspect-url").value = j.apply_url;
+          $("btn-inspect-form").click();
+        },
+      }) : null,
+    ]);
+    body.appendChild(quickBar);
+    const reqSkills = j.required_skills || [];
+    if (reqSkills.length) {
+      body.appendChild(el("div", { class: "field-label", text: "Required Skills" }));
+      body.appendChild(el("div", { class: "chip-wrap" }, reqSkills.map((s) => el("span", { class: "chip skill", text: s }))));
+    }
+    const optSkills = j.optional_skills || j.preferred_skills || [];
+    if (optSkills.length) {
+      body.appendChild(el("div", { class: "field-label", text: "Preferred Skills" }));
+      body.appendChild(el("div", { class: "chip-wrap" }, optSkills.map((s) => el("span", { class: "chip", text: s }))));
+    }
+    if ((j.assessment_signals || []).length) {
+      body.appendChild(el("div", { class: "field-label", text: "Assessment Signals" }));
+      body.appendChild(el("div", { class: "chip-wrap" }, j.assessment_signals.map((s) => el("span", { class: "chip gap", text: s }))));
+    }
+    const desc = (j.description_clean || j.raw_description || "").trim();
+    body.appendChild(el("div", { class: "field-label", text: "Job Description" }));
+    body.appendChild(desc ? renderMarkdownSafe(desc) : el("div", { class: "muted small", text: "No description text stored for this posting." }));
+    modal.classList.remove("hidden");
+  }
+
+  function closeJobDetailModal() {
+    $("job-detail-modal")?.classList.add("hidden");
+    if (state.lastFocusEl && typeof state.lastFocusEl.focus === "function") {
+      try { state.lastFocusEl.focus(); } catch {}
+      state.lastFocusEl = null;
+    }
+  }
+
   function renderMeterRow(label, value, maxVal, tone = "") {
     const num = typeof value === "number" && Number.isFinite(value) ? value : 0;
-    const pct = maxVal > 0 ? Math.max(0, Math.min(100, (num / maxVal) * 100)) : 0;
-    const fillCls = tone ? `meter-fill ${tone}` : "meter-fill";
+    const bounded = Math.max(0, Math.min(maxVal || 1, num));
+    const fillCls = tone ? `meter-progress ${tone}` : "meter-progress";
     return el("div", { class: "meter-row" }, [
       el("span", { text: label }),
-      el("div", { class: "meter-track" }, [el("div", { class: fillCls, style: `width:${pct.toFixed(1)}%` })]),
+      el("progress", { class: fillCls, max: String(maxVal || 1), value: String(bounded) }),
       el("span", { class: "meter-val", text: num.toFixed(maxVal > 1 ? 1 : 2) }),
     ]);
   }
@@ -2622,6 +3056,8 @@
   }
 
   async function loadWhy(idOrURL) {
+    state.selectedJobID = idOrURL;
+    renderJobsTable();
     const panel = $("why-panel");
     clear(panel);
     panel.appendChild(el("div", { class: "muted small", text: "Loading explanation..." }));
@@ -2712,6 +3148,11 @@
         el("span", { class: badgeClass(b.us_eu_nexus_risk === "high" ? "err" : (b.us_eu_nexus_risk === "low" ? "ok" : "info")), text: b.hiring_model_evidence || "unknown" }),
       ]),
       b.researched_at ? el("div", { class: "muted small", text: `Researched ${relativeTime(b.researched_at)}${b.ttl_expires_at ? " • TTL exp " + new Date(b.ttl_expires_at).toLocaleDateString() : ""}` }) : null,
+      (res.used_council || res.search_backend || res.from_cache) ? el("div", { class: "chip-wrap" }, [
+        res.used_council ? el("span", { class: "badge info", text: "AI Council" }) : null,
+        res.search_backend ? el("span", { class: "chip", text: `Search: ${res.search_backend}` }) : null,
+        res.from_cache ? el("span", { class: "chip", text: "Cached" }) : null,
+      ]) : null,
       b.us_eu_nexus_risk ? el("div", { class: "small", text: `US/EU nexus risk: ${b.us_eu_nexus_risk}` }) : null,
       b.legal_jurisdiction ? el("div", { class: "small", text: `Jurisdiction: ${b.legal_jurisdiction}` }) : null,
       b.parent_entity ? el("div", { class: "small", text: `Parent: ${b.parent_entity}` }) : null,
@@ -2898,6 +3339,71 @@
     }
   }
 
+  function renderInlineMarkdown(text) {
+    const frag = document.createDocumentFragment();
+    const parts = String(text || "").split(/(`[^`]+`|\*\*[^*]+\*\*)/g);
+    for (const part of parts) {
+      if (!part) continue;
+      if (part.startsWith("`") && part.endsWith("`") && part.length > 2) {
+        frag.appendChild(el("code", { text: part.slice(1, -1) }));
+      } else if (part.startsWith("**") && part.endsWith("**") && part.length > 4) {
+        frag.appendChild(el("strong", { text: part.slice(2, -2) }));
+      } else {
+        frag.appendChild(document.createTextNode(part));
+      }
+    }
+    return frag;
+  }
+
+  function renderMarkdownSafe(md) {
+    const doc = el("div", { class: "md-doc" });
+    const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+    let ul = null;
+    const flushList = () => {
+      if (ul) {
+        doc.appendChild(ul);
+        ul = null;
+      }
+    };
+    for (const raw of lines) {
+      const trimmed = raw.trim();
+      if (!trimmed) {
+        flushList();
+        continue;
+      }
+      if (trimmed.startsWith("### ")) {
+        flushList();
+        doc.appendChild(el("h4", { text: trimmed.slice(4) }));
+      } else if (trimmed.startsWith("## ") || trimmed.startsWith("# ")) {
+        flushList();
+        doc.appendChild(el("h3", { text: trimmed.replace(/^#+\s+/, "") }));
+      } else if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+        if (!ul) ul = el("ul");
+        const li = el("li");
+        li.appendChild(renderInlineMarkdown(trimmed.slice(2)));
+        ul.appendChild(li);
+      } else {
+        flushList();
+        const p = el("p");
+        p.appendChild(renderInlineMarkdown(trimmed));
+        doc.appendChild(p);
+      }
+    }
+    flushList();
+    return doc;
+  }
+
+  async function downloadFileBlob(filePath, fileName) {
+    const res = await fetchFileResponse(filePath);
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = el("a", { href: url, download: fileName });
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 10000);
+  }
+
   async function inspectReport(fileName, rep) {
     const seq = ++state.inspectorSeq;
     state.selectedSlug = null;
@@ -2916,7 +3422,14 @@
       if (seq !== state.inspectorSeq) return;
       const text = await resp.text();
       if (seq !== state.inspectorSeq) return;
-      pane.appendChild(el("div", { class: "output-box", text }));
+      pane.appendChild(el("div", { class: "preview-toolbar" }, [
+        el("span", { class: "muted small", text: fileName }),
+        el("div", { class: "btn-group" }, [
+          el("button", { class: "btn btn-sm", type: "button", text: "Copy Report", onclick: () => copyWithToast(text, "report") }),
+          el("button", { class: "btn btn-sm", type: "button", text: "Download", onclick: () => downloadFileBlob(`/api/v1/reports/files/${encodeURIComponent(fileName)}`, fileName) }),
+        ]),
+      ]));
+      pane.appendChild(renderMarkdownSafe(text));
     } catch (err) {
       if (seq !== state.inspectorSeq || (err && err.message === "Unauthorized")) return;
       pane.appendChild(el("div", { class: "output-box", text: JSON.stringify(rep, null, 2) }));
@@ -3057,6 +3570,13 @@
         const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/${file}`;
         const src = state.token ? await fetchPreviewBlobURL(path, seq) : apiURL(path);
         if (!src) return;
+        pane.appendChild(el("div", { class: "preview-toolbar" }, [
+          el("span", { class: "muted small", text: file }),
+          el("div", { class: "btn-group" }, [
+            el("button", { class: "btn btn-sm", type: "button", text: "Open in Tab", onclick: () => openFileBlob(path) }),
+            el("button", { class: "btn btn-sm", type: "button", text: "Download", onclick: () => downloadFileBlob(path, `${slug}-${file}`) }),
+          ]),
+        ]));
         const frameAttrs = { class: "preview-frame", src, title: "Resume Preview" };
         if (file.endsWith(".html")) frameAttrs.sandbox = "";
         pane.appendChild(el("iframe", frameAttrs));
@@ -3069,6 +3589,13 @@
         const path = `/api/v1/applications/${encodeURIComponent(slug)}/files/${file}`;
         const src = state.token ? await fetchPreviewBlobURL(path, seq) : apiURL(path);
         if (!src) return;
+        pane.appendChild(el("div", { class: "preview-toolbar" }, [
+          el("span", { class: "muted small", text: file }),
+          el("div", { class: "btn-group" }, [
+            el("button", { class: "btn btn-sm", type: "button", text: "Open in Tab", onclick: () => openFileBlob(path) }),
+            el("button", { class: "btn btn-sm", type: "button", text: "Download", onclick: () => downloadFileBlob(path, `${slug}-${file}`) }),
+          ]),
+        ]));
         const frameAttrs = { class: "preview-frame", src, title: "Cover Letter Preview" };
         if (file.endsWith(".html")) frameAttrs.sandbox = "";
         pane.appendChild(el("iframe", frameAttrs));
@@ -3107,7 +3634,16 @@
         ]));
         pane.appendChild(learnOut);
       } else if (state.previewTab === "notes") {
-        pane.appendChild(el("div", { class: "output-box", text: d.notes_md || "No notes.md present." }));
+        const notesText = d.notes_md || "";
+        if (!notesText) {
+          pane.appendChild(el("div", { class: "muted", text: "No notes.md present." }));
+        } else {
+          pane.appendChild(el("div", { class: "preview-toolbar" }, [
+            el("span", { class: "muted small", text: "notes.md" }),
+            el("button", { class: "btn btn-sm", type: "button", text: "Copy Notes", onclick: () => copyWithToast(notesText, "notes") }),
+          ]));
+          pane.appendChild(renderMarkdownSafe(notesText));
+        }
       } else if (state.previewTab === "qa") {
         const a = d.audit;
         if (!a) {
@@ -3208,13 +3744,15 @@
         const files = s.files || [];
         if (files.length) {
           pane.appendChild(el("div", { class: "inline-row space-between wrap" }, [
-            el("div", { class: "chip-wrap" }, files.map((fn) => el("a", {
-              class: "chip",
-              href: apiURL(`/api/v1/applications/${encodeURIComponent(slug)}/files/${fn}`),
-              target: "_blank",
-              rel: "noopener noreferrer",
-              text: fn,
-            }))),
+            el("div", { class: "chip-wrap" }, files.map((fn) => {
+              const filePath = `/api/v1/applications/${encodeURIComponent(slug)}/files/${fn}`;
+              return el("button", {
+                class: "chip chip-btn",
+                type: "button",
+                text: fn,
+                onclick: () => openFileBlob(filePath),
+              });
+            })),
             el("button", {
               class: "btn btn-sm",
               type: "button",
@@ -3389,15 +3927,19 @@
           el("div", { class: "log-entry-msg", text: e.message || "" }),
         ];
         if (e.fields && Object.keys(e.fields).length) {
-          children.push(el("details", { class: "log-entry-fields" }, [
+          const det = el("details", { class: "log-entry-fields" }, [
             el("summary", { class: "muted small", text: "fields" }),
             el("pre", { text: JSON.stringify(e.fields, null, 2) }),
-          ]));
+          ]);
+          if (state.logsFieldsExpanded) det.open = true;
+          children.push(det);
         }
         list.appendChild(el("div", { class: `log-entry level-${lvl}` }, children));
       }
     }
-    if (meta.status === "running" && state.view === "logs" && state.logsRunID === runID) {
+    const isRunning = meta.status === "running";
+    $("logs-live-pill")?.classList.toggle("hidden", !isRunning);
+    if (isRunning && state.view === "logs" && state.logsRunID === runID) {
       state.logsPollTimer = setTimeout(() => {
         if (state.view === "logs" && state.logsRunID === runID) loadLogRunDetail(runID).catch(() => {});
       }, 2000);
@@ -3509,7 +4051,10 @@
         state.token = candidate;
         sessionStorage.setItem("jobmate_token", candidate);
         hideAuthModal();
+        restoreURLHash();
         connectSSE();
+        loadWorkspacesList();
+        loadAgentModels();
         refreshCurrentView();
       } catch (err) {
         showAuthModal(err.message);
@@ -3531,15 +4076,46 @@
       renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("KB starter templates created");
     }));
+    for (const prefix of ["kb", "mine", "discover", "run"]) {
+      $(`${prefix}-progress-dismiss`)?.addEventListener("click", () => setInlineProgress(prefix, "", 0, 0, false));
+    }
+    $("kb-file-close-btn")?.addEventListener("click", closeKBFileModal);
+    $("kb-file-modal")?.addEventListener("click", (e) => { if (e.target === $("kb-file-modal")) closeKBFileModal(); });
+    $("kb-file-copy-btn")?.addEventListener("click", () => {
+      const txt = $("kb-file-modal-content")?.textContent || "";
+      if (txt) copyWithToast(txt, $("kb-file-modal-title")?.textContent || "KB file");
+    });
+    $("job-detail-close-btn")?.addEventListener("click", closeJobDetailModal);
+    $("job-detail-modal")?.addEventListener("click", (e) => { if (e.target === $("job-detail-modal")) closeJobDetailModal(); });
+    document.querySelectorAll("#questions-filter-group button[data-q-scope]").forEach((btn) => {
+      btn.addEventListener("click", uiAction(async () => {
+        const next = btn.dataset.qScope || "open";
+        if (next === state.questionsScope) return;
+        state.questionsScope = next;
+        document.querySelectorAll("#questions-filter-group button[data-q-scope]").forEach((b) => b.classList.toggle("active", b.dataset.qScope === next));
+        const res = await apiFetch("/api/v1/questions", { params: next === "all" ? { all: "1" } : {} });
+        renderQuestionsList(res.questions || []);
+      }));
+    });
     $("btn-collect-kb").addEventListener("click", uiAction(async () => {
-      setInlineProgress("kb", "Starting knowledge base collection...", 0, 5, true, false);
+      setInlineProgress("kb", "Starting knowledge base collection...", 0, 100, true, true);
       state.activeOps.add("collect");
       syncOperationButtons();
-      const res = await apiFetch("/api/v1/kb/collect", { method: "POST", json: { async: true } });
-      renderResultSummary($("kb-lint-output"), "KB Collection Started", res.started ? ["Running in background"] : [], [], res, "info");
-      toast("KB collection started");
+      try {
+        const res = await apiFetch("/api/v1/kb/collect", { method: "POST", json: { async: true } });
+        renderResultSummary($("kb-lint-output"), "KB Collection Started", res.started ? ["Running in background"] : [], [], res, "info");
+        toast("KB collection started");
+      } catch (err) {
+        state.activeOps.delete("collect");
+        syncOperationButtons();
+        setInlineProgress("kb", "", 0, 0, false);
+        throw err;
+      }
     }));
-    $("btn-cancel-collect")?.addEventListener("click", () => cancelOperation("collect", "KB collection"));
+    $("btn-cancel-collect")?.addEventListener("click", () => {
+      setInlineProgress("kb", "Cancelling KB collection...", 0, 0, true, true, "warn");
+      cancelOperation("collect", "KB collection");
+    });
     $("btn-lint-kb").addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/kb/lint");
       const s = summarizeKBResult("KB Lint Report", res);
@@ -3559,6 +4135,15 @@
       const s = summarizeKBResult("KB Cache Reset", res);
       renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, s.tone);
       toast("KB cache reset");
+      await loadWorkspaceView();
+    }));
+    $("btn-wipe-kb")?.addEventListener("click", uiAction(async () => {
+      if (!window.confirm(`WIPE all KB documents and caches for workspace "${state.user}"? This cannot be undone.`)) return;
+      if (!window.confirm("Final confirmation: permanently delete all uploaded KB files in this workspace?")) return;
+      const res = await apiFetch("/api/v1/kb/reset", { method: "POST", json: { wipe_kb: true } });
+      const s = summarizeKBResult("KB Wiped & Reset", res);
+      renderResultSummary($("kb-lint-output"), s.title, s.chips, s.lines, res, "warn");
+      toast("KB wiped and reset");
       await loadWorkspaceView();
     }));
     const wireDropzone = (zoneId, inputId, onFiles) => {
@@ -3594,6 +4179,7 @@
       $("btn-save-ws-settings").click();
     });
     $("ws-ai-mode").addEventListener("change", syncPinnedModelField);
+    $("ws-apply-mode")?.addEventListener("change", syncWSFullAutoWarning);
     $("btn-save-ws-settings").addEventListener("click", uiAction(saveWorkspaceSettings));
     $("btn-stage-upload").addEventListener("click", uiAction(async () => {
       const files = $("kb-stage-file").files;
@@ -3634,23 +4220,40 @@
         method: "POST",
         json: { text, confirmed: $("add-fact-confirmed").checked },
       });
+      const r = res.result || res;
       const chips = [];
-      if (res.kind) chips.push(`Kind: ${res.kind}`);
-      if (res.target_file) chips.push(res.target_file);
-      renderResultSummary($("add-fact-result"), "Fact Recorded", chips, res.summary ? [res.summary] : [], res, "ok");
+      if (r.category || res.kind) chips.push(`Category: ${r.category || res.kind}`);
+      if (r.target_file || res.target_file) chips.push(r.target_file || res.target_file);
+      if (res.kb_synced) chips.push("KB synced");
+      if (res.db_synced) chips.push("DB synced");
+      const line = r.text || res.summary || "";
+      renderResultSummary($("add-fact-result"), "Fact Recorded", chips, line ? [line] : [], res, "ok");
       $("add-fact-text").value = "";
       toast("Fact added");
       await loadWorkspaceView();
     }));
     $("btn-mine-now").addEventListener("click", uiAction(async () => {
+      const mineProj = $("mine-opt-projects") ? $("mine-opt-projects").checked : true;
+      const mineProb = $("mine-opt-problems") ? $("mine-opt-problems").checked : true;
+      if (!mineProj && !mineProb) return toast("Select Projects and/or Problems to mine", true);
       setInlineProgress("mine", "Starting repository mining...", 0, 0, true, true);
       state.activeOps.add("mining");
       syncOperationButtons();
-      const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: true, problems: true, async: true } });
-      renderResultSummary($("mine-result"), "Portfolio Mining Started", res.started ? ["Running in background"] : [], [], res, "info");
-      toast("Portfolio mining started");
+      try {
+        const res = await apiFetch("/api/v1/portfolio/mine", { method: "POST", json: { projects: mineProj, problems: mineProb, async: true } });
+        renderResultSummary($("mine-result"), "Portfolio Mining Started", res.started ? ["Running in background"] : [], [], res, "info");
+        toast("Portfolio mining started");
+      } catch (err) {
+        state.activeOps.delete("mining");
+        syncOperationButtons();
+        setInlineProgress("mine", "", 0, 0, false);
+        throw err;
+      }
     }));
-    $("btn-cancel-mine")?.addEventListener("click", () => cancelOperation("mining,portfolio_mine", "portfolio mining"));
+    $("btn-cancel-mine")?.addEventListener("click", () => {
+      setInlineProgress("mine", "Cancelling mining...", 0, 0, true, true, "warn");
+      cancelOperation("mining,portfolio_mine", "portfolio mining");
+    });
     $("project-form").addEventListener("submit", uiAction(async (e) => {
       e.preventDefault();
       const fd = new FormData(e.target);
@@ -3739,7 +4342,9 @@
     $("btn-cancel-run")?.addEventListener("click", uiAction(async () => {
       const res = await apiFetch("/api/v1/run/cancel", { method: "POST" });
       state.activeRun = false;
-      $("btn-cancel-run")?.classList.add("hidden");
+      state.activeOps.delete("run");
+      syncOperationButtons();
+      setInlineProgress("run", res.cancelled ? "Batch run cancelled" : "", 0, 0, Boolean(res.cancelled), false, "warn");
       toast(res.cancelled ? "Batch run cancelled" : "No active run to cancel", !res.cancelled);
     }));
     const bindEnter = (inputId, actionId) => {
@@ -3792,8 +4397,15 @@
         body: fd,
       });
       const chips = [`Mode: ${$("db-import-mode").value}`, `Format: ${$("db-import-format").value}`];
-      if (typeof res.tables_imported === "number") chips.push(`${res.tables_imported} tables`);
-      if (typeof res.rows_imported === "number") chips.push(`${res.rows_imported} rows`);
+      const loaded = res.rows_loaded && typeof res.rows_loaded === "object" ? res.rows_loaded : null;
+      if (loaded) {
+        const tblCount = Object.keys(loaded).length;
+        const rowCount = Object.values(loaded).reduce((acc, v) => acc + (Number(v) || 0), 0);
+        chips.push(`${tblCount} tables`, `${rowCount} rows`);
+      } else {
+        if (typeof res.tables_imported === "number") chips.push(`${res.tables_imported} tables`);
+        if (typeof res.rows_imported === "number") chips.push(`${res.rows_imported} rows`);
+      }
       renderResultSummary($("db-backup-output"), "Database Import Complete", chips, [], res, "ok");
       $("db-import-file").value = "";
       toast("DB import complete");
@@ -3807,21 +4419,41 @@
       await loadDiscoverView();
     };
     $("btn-run-discover").addEventListener("click", uiAction(async () => {
+      setDiscoverLogOpen(true);
       setInlineProgress("discover", "Starting discovery...", 0, 0, true, true);
       state.activeOps.add("discover");
       syncOperationButtons();
-      const force = $("discover-force-poll")?.checked || false;
-      const res = await apiFetch("/api/v1/discover", { method: "POST", json: { force, async: true } });
-      renderDiscoverActionResult(force ? "Force Discovery Started" : "Discovery Started", res);
-      toast(force ? "Force discovery started" : "Discovery started");
+      try {
+        const force = $("discover-force-poll")?.checked || false;
+        const res = await apiFetch("/api/v1/discover", { method: "POST", json: { force, async: true } });
+        renderDiscoverActionResult(force ? "Force Discovery Started" : "Discovery Started", res);
+        toast(force ? "Force discovery started" : "Discovery started");
+      } catch (err) {
+        state.activeOps.delete("discover");
+        syncOperationButtons();
+        setInlineProgress("discover", "", 0, 0, false);
+        throw err;
+      }
     }));
     $("btn-run-discover-web").addEventListener("click", uiAction(async () => {
+      setDiscoverLogOpen(true);
       setInlineProgress("discover", "Starting web source discovery...", 0, 0, true, true);
       state.activeOps.add("discover_web");
       syncOperationButtons();
-      const res = await apiFetch("/api/v1/sources/discover-web", { method: "POST", json: { force: true, async: true } });
-      renderDiscoverActionResult("Web Source Discovery Started", res);
-      toast("Web source discovery started");
+      try {
+        const rawQueries = ($("discover-web-queries")?.value || "").split(",").map((s) => s.trim()).filter(Boolean);
+        const pruneOnly = Boolean($("discover-web-prune-only")?.checked);
+        const payload = { force: true, async: true, prune_only: pruneOnly };
+        if (rawQueries.length) payload.queries = rawQueries;
+        const res = await apiFetch("/api/v1/sources/discover-web", { method: "POST", json: payload });
+        renderDiscoverActionResult(pruneOnly ? "Dead-Source Pruning Started" : "Web Source Discovery Started", res);
+        toast(pruneOnly ? "Dead-source pruning started" : "Web source discovery started");
+      } catch (err) {
+        state.activeOps.delete("discover_web");
+        syncOperationButtons();
+        setInlineProgress("discover", "", 0, 0, false);
+        throw err;
+      }
     }));
     $("btn-pull-packs").addEventListener("click", uiAction(() => {
       const payload = {};
@@ -3832,23 +4464,29 @@
       return runDiscoverAction("/api/v1/sources/pull-packs", payload, "Registry packs pulled");
     }));
     $("btn-run-evaluate").addEventListener("click", uiAction(async () => {
+      setDiscoverLogOpen(true);
       setInlineProgress("discover", "Starting evaluation...", 0, 0, true, true);
       state.activeOps.add("evaluate");
       syncOperationButtons();
-      const res = await apiFetch("/api/v1/evaluate", { method: "POST", json: { async: true } });
-      renderDiscoverActionResult("Evaluation Started", res);
-      toast("Evaluation started");
-    }));
-    $("btn-cancel-discover")?.addEventListener("click", () => cancelOperation("discover,discover_web,evaluate", "discovery"));
-    $("btn-discover-log-toggle").addEventListener("click", () => {
-      state.discoverLogCollapsed = !state.discoverLogCollapsed;
-      $("discover-log-box").classList.toggle("hidden", state.discoverLogCollapsed);
-      $("btn-discover-log-toggle").setAttribute("aria-expanded", String(!state.discoverLogCollapsed));
-      if (!state.discoverLogCollapsed) {
-        state.discoverLogUnread = 0;
-        $("discover-log-badge").classList.add("hidden");
+      try {
+        const lim = Number($("evaluate-limit-input")?.value || 0);
+        const payload = { async: true };
+        if (Number.isFinite(lim) && lim > 0) payload.limit = Math.floor(lim);
+        const res = await apiFetch("/api/v1/evaluate", { method: "POST", json: payload });
+        renderDiscoverActionResult("Evaluation Started", res);
+        toast("Evaluation started");
+      } catch (err) {
+        state.activeOps.delete("evaluate");
+        syncOperationButtons();
+        setInlineProgress("discover", "", 0, 0, false);
+        throw err;
       }
+    }));
+    $("btn-cancel-discover")?.addEventListener("click", () => {
+      setInlineProgress("discover", "Cancelling discovery...", 0, 0, true, true, "warn");
+      cancelOperation("discover,discover_web,evaluate", "discovery");
     });
+    $("btn-discover-log-toggle").addEventListener("click", () => setDiscoverLogOpen(state.discoverLogCollapsed));
     $("btn-discover-log-clear").addEventListener("click", () => {
       state.discoverLogEvents = [];
       state.discoverLogUnread = 0;
@@ -3875,7 +4513,11 @@
       try {
         const res = await apiFetch("/api/v1/research", {
           method: "POST",
-          json: { company, force_refresh: $("osint-force-refresh").checked },
+          json: {
+            company,
+            force_refresh: $("osint-force-refresh").checked,
+            ambiguous_elig: Boolean($("osint-ambiguous-elig")?.checked),
+          },
           signal: ctrl.signal,
         });
         renderResearchResult(res);
@@ -3896,7 +4538,12 @@
       try {
         const res = await apiFetch("/api/v1/form/inspect", {
           method: "POST",
-          json: { url, canary_only: $("form-canary-only").checked },
+          json: {
+            url,
+            canary_only: $("form-canary-only").checked,
+            no_browser: Boolean($("form-no-browser")?.checked),
+            force_refresh: Boolean($("form-force-refresh")?.checked),
+          },
           signal: ctrl.signal,
         });
         renderFormInspectResult(res);
@@ -3969,6 +4616,8 @@
     $("btn-sse-collapse").addEventListener("click", () => {
       state.sseCollapsed = !state.sseCollapsed;
       $("sse-log").classList.toggle("hidden", state.sseCollapsed);
+      $("sse-filter-chips")?.classList.toggle("hidden", state.sseCollapsed);
+      $("btn-sse-clear")?.classList.toggle("hidden", state.sseCollapsed);
       $("btn-sse-collapse").setAttribute("aria-expanded", String(!state.sseCollapsed));
       if (!state.sseCollapsed) {
         state.sseUnread = 0;
@@ -3981,11 +4630,19 @@
       state.activeRun = true;
       state.activeOps.add("run");
       syncOperationButtons();
-      const res = await apiFetch("/api/v1/run", {
-        method: "POST",
-        json: { apply_mode: $("run-apply-mode").value, unattended: true, async: true },
-      });
-      toast("Run started (" + res.apply_mode + ")");
+      try {
+        const res = await apiFetch("/api/v1/run", {
+          method: "POST",
+          json: { apply_mode: $("run-apply-mode").value, unattended: true, async: true },
+        });
+        toast("Run started (" + res.apply_mode + ")");
+      } catch (err) {
+        state.activeRun = false;
+        state.activeOps.delete("run");
+        syncOperationButtons();
+        setInlineProgress("run", "", 0, 0, false);
+        throw err;
+      }
     }));
     document.querySelectorAll("#sse-filter-chips button").forEach((b) => {
       b.addEventListener("click", () => {
@@ -3996,6 +4653,8 @@
     });
     $("btn-sse-clear").addEventListener("click", () => {
       state.sseEvents = [];
+      state.sseUnread = 0;
+      $("sse-unread-badge")?.classList.add("hidden");
       renderSSELog();
     });
     $("select-bundle-state").addEventListener("change", uiAction(async (e) => {
@@ -4012,9 +4671,11 @@
     document.querySelectorAll("#bucket-tabs button").forEach((b) => {
       b.addEventListener("click", () => {
         const nextBucket = b.dataset.bucket;
+        if (nextBucket !== state.bucket && !confirmDiscardUnsaved("bundle")) return;
         if (nextBucket !== state.bucket) resetInspector();
         state.bucket = nextBucket;
         document.querySelectorAll("#bucket-tabs button").forEach((x) => x.classList.toggle("active", x === b));
+        saveURLHash();
         loadDeliverablesView().catch((err) => {
           if (err.message !== "Unauthorized") toast(err.message, true);
         });
@@ -4022,7 +4683,9 @@
     });
     document.querySelectorAll("#preview-tabs button").forEach((b) => {
       b.addEventListener("click", () => {
+        if (b.dataset.tab !== state.previewTab && !confirmDiscardUnsaved("bundle")) return;
         state.previewTab = b.dataset.tab;
+        saveURLHash();
         renderPreviewTab();
       });
     });
@@ -4124,9 +4787,9 @@
       } catch {}
       toast("Stopped active agent operations");
     }));
-    document.querySelectorAll("#agent-modal-tabs button[data-agent-tab]").forEach((btn) => {
+    document.querySelectorAll("#agent-filter-tabs button[data-agent-tab]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        state.agentModalTab = btn.dataset.agentTab || "working";
+        state.agentModalTab = btn.dataset.agentTab || "all";
         applyAgentModalFilter();
       });
     });
@@ -4216,6 +4879,13 @@
         if (state.logsRunID) loadLogRunDetail(state.logsRunID).catch(() => {});
       }, 220);
     });
+    $("btn-logs-toggle-fields")?.addEventListener("click", () => {
+      state.logsFieldsExpanded = !state.logsFieldsExpanded;
+      $("btn-logs-toggle-fields").textContent = state.logsFieldsExpanded ? "Collapse Fields" : "Expand Fields";
+      document.querySelectorAll("#logs-entries-list details.log-entry-fields").forEach((d) => {
+        d.open = state.logsFieldsExpanded;
+      });
+    });
     $("btn-logs-copy-jsonl").addEventListener("click", async () => {
       const text = (state.logsLastEntries || []).map((e) => JSON.stringify(e)).join("\n");
       if (!text) return toast("No log entries to copy", true);
@@ -4286,12 +4956,15 @@
       clear(list);
       const matches = paletteCommands.filter((c) => !q || c.label.toLowerCase().includes(q));
       if (!matches.length) {
+        state.paletteIndex = 0;
         list.appendChild(el("div", { class: "muted small", text: "No matching commands." }));
         return;
       }
-      for (const item of matches) {
+      if (state.paletteIndex >= matches.length) state.paletteIndex = 0;
+      if (state.paletteIndex < 0) state.paletteIndex = matches.length - 1;
+      matches.forEach((item, idx) => {
         list.appendChild(el("button", {
-          class: "cmd-palette-item",
+          class: "cmd-palette-item" + (idx === state.paletteIndex ? " active" : ""),
           type: "button",
           text: item.label,
           onclick: () => {
@@ -4299,10 +4972,11 @@
             item.run();
           },
         }));
-      }
+      });
     };
     const openCmdPalette = () => {
       state.lastFocusEl = document.activeElement;
+      state.paletteIndex = 0;
       $("cmd-palette-modal")?.classList.remove("hidden");
       const inp = $("cmd-palette-input");
       if (inp) { inp.value = ""; inp.focus(); }
@@ -4318,11 +4992,27 @@
     $("cmd-palette-btn")?.addEventListener("click", openCmdPalette);
     $("cmd-palette-close")?.addEventListener("click", closeCmdPalette);
     $("cmd-palette-modal")?.addEventListener("click", (e) => { if (e.target === $("cmd-palette-modal")) closeCmdPalette(); });
-    $("cmd-palette-input")?.addEventListener("input", renderCmdPalette);
+    $("cmd-palette-input")?.addEventListener("input", () => {
+      state.paletteIndex = 0;
+      renderCmdPalette();
+    });
     $("cmd-palette-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        state.paletteIndex += 1;
+        renderCmdPalette();
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        state.paletteIndex -= 1;
+        renderCmdPalette();
+        return;
+      }
       if (e.key === "Enter") {
-        const first = $("cmd-palette-list")?.querySelector(".cmd-palette-item");
-        if (first) { e.preventDefault(); first.click(); }
+        const items = $("cmd-palette-list")?.querySelectorAll(".cmd-palette-item");
+        const target = items && items[state.paletteIndex] ? items[state.paletteIndex] : items?.[0];
+        if (target) { e.preventDefault(); target.click(); }
       }
     });
 
@@ -4348,6 +5038,8 @@
       }
       if (e.key === "Escape") {
         $("customize-modal").classList.add("hidden");
+        if (!$("kb-file-modal")?.classList.contains("hidden")) closeKBFileModal();
+        if (!$("job-detail-modal")?.classList.contains("hidden")) closeJobDetailModal();
         if (!$("cmd-palette-modal")?.classList.contains("hidden")) closeCmdPalette();
         if (state.agentPoppedOut) closeAgentModal(true);
         else if (window.innerWidth <= 1200 && document.documentElement.getAttribute("data-agent-rail") === "expanded") {
@@ -4386,7 +5078,7 @@
     initCollapsibleCards();
     bindEvents();
     try {
-      const resp = await fetch("/api/v1/health");
+      const resp = await fetch("/api/v1/health", { headers: authHeaders() });
       if (!resp.ok) throw new Error(`Health check failed (${resp.status})`);
       const h = await resp.json();
       state.health = {
@@ -4414,17 +5106,21 @@
       $("logout-token-btn").classList.toggle("hidden", !state.token);
       restoreURLHash();
       switchWorkspaceTab(state.wsTab, true);
+      if (state.view !== "workspace") {
+        try {
+          const wsRes = await apiFetch("/api/v1/workspace/settings");
+          const ws = wsRes?.settings || {};
+          if (ws.apply_mode) state.wsApplyMode = ws.apply_mode;
+          if (ws.model_scope) state.modelScope = ws.model_scope === "all" ? "all" : "free";
+          if (ws.execution_mode) state.executionMode = ws.execution_mode === "batch" ? "batch" : "single";
+          if (ws.batch_size) state.batchSize = Math.min(5, Math.max(2, Number(ws.batch_size) || 3));
+          syncAgentRoutingControls(ws.ai_mode || "auto", ws.pinned_model || "");
+          syncRunApplyModeHint();
+        } catch {}
+      }
       switchView(state.view, true);
       connectSSE();
       loadWorkspacesList();
-      try {
-        const wsRes = await apiFetch("/api/v1/workspace/settings");
-        const ws = wsRes?.settings || {};
-        if (ws.model_scope) state.modelScope = ws.model_scope === "all" ? "all" : "free";
-        if (ws.execution_mode) state.executionMode = ws.execution_mode === "batch" ? "batch" : "single";
-        if (ws.batch_size) state.batchSize = Math.min(5, Math.max(2, Number(ws.batch_size) || 3));
-        syncAgentRoutingControls(ws.ai_mode || "auto", ws.pinned_model || "");
-      } catch {}
       loadAgentModels();
     } catch (err) {
       toast("Failed to connect to server: " + err.message, true);

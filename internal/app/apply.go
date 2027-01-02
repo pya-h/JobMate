@@ -448,16 +448,21 @@ func (s *Service) RunBatch(ctx context.Context, userSlug string, opts RunBatchOp
 			}
 
 			now := nowFn().UTC()
-			rec := domain.ApplicationRecord{
-				JobID:        tgt.JobID,
-				Slug:         slug,
-				State:        out.State,
-				Channel:      out.Channel,
-				BulletIDs:    bulletIDs,
-				DiscoveredAt: now,
-				UpdatedAt:    now,
-				Blocker:      out.Blocker,
-				Outcome:      domain.OutcomePending,
+			rec := ledger[slug]
+			rec.JobID = tgt.JobID
+			rec.Slug = slug
+			rec.State = out.State
+			rec.Channel = out.Channel
+			if len(bulletIDs) > 0 {
+				rec.BulletIDs = bulletIDs
+			}
+			if rec.DiscoveredAt.IsZero() {
+				rec.DiscoveredAt = now
+			}
+			rec.UpdatedAt = now
+			rec.Blocker = out.Blocker
+			if rec.Outcome == "" {
+				rec.Outcome = domain.OutcomePending
 			}
 			if out.Submitted {
 				rec.SubmittedAt = &now

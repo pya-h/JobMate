@@ -33,3 +33,28 @@ func TestRedactAndRestore(t *testing.T) {
 		t.Fatalf("restored mismatch:\n got: %q\nwant: %q", restored, input)
 	}
 }
+
+func TestRedactManyNoCollisionAndFencedJSONRestore(t *testing.T) {
+	r := redact.New(domain.Identity{FullName: `Alex "Ace" Example`})
+	outs, mapping := r.RedactMany(
+		"System email sys@example.org phone +1-555-010-2000",
+		"Prompt email user@example.org phone +1-555-010-3000 for Alex \"Ace\" Example",
+	)
+	if len(outs) != 2 {
+		t.Fatalf("expected 2 redacted outputs, got %d", len(outs))
+	}
+	if strings.Contains(outs[0], "sys@example.org") || strings.Contains(outs[1], "user@example.org") {
+		t.Fatalf("emails leaked: %+v", outs)
+	}
+	restoredSys := redact.Restore(outs[0], mapping)
+	restoredPrompt := redact.Restore(outs[1], mapping)
+	if !strings.Contains(restoredSys, "sys@example.org") || !strings.Contains(restoredPrompt, "user@example.org") {
+		t.Fatalf("placeholder collision corrupted restore: sys=%q prompt=%q", restoredSys, restoredPrompt)
+	}
+	// Markdown-fenced JSON must escape restored quotes.
+	fenced := "```json\n{\"name\":\"<PERSON_1>\"}\n```"
+	restoredJSON := redact.Restore(fenced, mapping)
+	if !strings.Contains(restoredJSON, `Alex \"Ace\" Example`) {
+		t.Fatalf("expected quotes escaped inside fenced JSON, got %q", restoredJSON)
+	}
+}

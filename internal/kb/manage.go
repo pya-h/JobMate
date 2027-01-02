@@ -114,7 +114,7 @@ func Lint(c domain.CompiledKB) LintReport {
 	if fullName == "" {
 		r.Errors = append(r.Errors, "missing identity.full_name")
 		score -= 20
-	} else if IsStarterIdentityValue("full_name", fullName) {
+	} else if IsStarterIdentityValue("full name", fullName) {
 		r.Errors = append(r.Errors, "identity.full_name still uses starter placeholder value")
 		score -= 20
 	}

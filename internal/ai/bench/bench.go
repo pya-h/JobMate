@@ -7,10 +7,13 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/domain"
 )
+
+const benchTaskTimeout = 45 * time.Second
 
 var (
 	benchNoRE  = regexp.MustCompile(`(?i)\bno\b`)
@@ -68,12 +71,21 @@ func RunSuite(ctx context.Context, p provider.Provider) ProviderBenchResult {
 	var totalLatency int64
 	var errs []string
 	for _, task := range tasks {
-		resp, err := p.Generate(ctx, provider.GenerateRequest{
+		if ctx.Err() != nil {
+			errs = append(errs, task.ID+": "+ctx.Err().Error())
+			break
+		}
+		tctx, cancel := context.WithTimeout(ctx, benchTaskTimeout)
+		resp, err := p.Generate(tctx, provider.GenerateRequest{
 			Tier:   domain.TierNano,
 			Prompt: task.Prompt,
 		})
+		cancel()
 		if err != nil {
 			errs = append(errs, task.ID+": "+err.Error())
+			if ctx.Err() != nil {
+				break
+			}
 			continue
 		}
 		totalLatency += resp.LatencyMs

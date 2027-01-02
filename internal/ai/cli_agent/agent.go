@@ -6,6 +6,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -129,6 +131,32 @@ func (a *Adapter) HealthCheck(_ context.Context) provider.HealthStatus {
 			ErrorDetail: fmt.Sprintf("binary %q not found on PATH", a.cfg.Binary),
 		}
 	}
+	if a.cfg.Mode == ModeOpenCodeServe && strings.TrimSpace(a.cfg.ServeURL) != "" {
+		if u, uErr := url.Parse(strings.TrimSpace(a.cfg.ServeURL)); uErr == nil && u.Host != "" {
+			host := u.Hostname()
+			port := u.Port()
+			if port == "" {
+				if strings.EqualFold(u.Scheme, "https") {
+					port = "443"
+				} else {
+					port = "80"
+				}
+			}
+			conn, dErr := net.DialTimeout("tcp", net.JoinHostPort(host, port), 500*time.Millisecond)
+			if dErr != nil {
+				return provider.HealthStatus{
+					Provider:    a.cfg.Name,
+					OK:          false,
+					Local:       a.IsLocal(),
+					ErrorKind:   string(domain.ErrKindTransport),
+					ErrorDetail: fmt.Sprintf("serve_url %s unreachable: %v", a.cfg.ServeURL, dErr),
+				}
+			}
+			if cErr := conn.Close(); cErr != nil {
+				return provider.HealthStatus{Provider: a.cfg.Name, OK: true, Local: a.IsLocal(), ModelCount: 1}
+			}
+		}
+	}
 	return provider.HealthStatus{Provider: a.cfg.Name, OK: true, Local: a.IsLocal(), ModelCount: 1}
 }
 
@@ -186,6 +214,9 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 			args = append(args, safePositionalPrompt(prompt))
 		case ModeGeminiCLI:
 			args = []string{"-p", prompt, "--output-format", "json"}
+			if model != "" {
+				args = append(args, "-m", model)
+			}
 		case ModeCustom:
 			return provider.GenerateResponse{}, domain.NewError(domain.ErrKindValidationFailed, a.cfg.Name+".Generate", "custom cli_agent requires command template", domain.ErrValidationFailed)
 		}
@@ -239,6 +270,7 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 				req.OnStream(provider.StreamChunk{Kind: kind, Text: chunk})
 			}
 		}
+		scanErr := sc.Err()
 		if err := cmd.Wait(); err != nil {
 			msg := strings.TrimSpace(stderr.String())
 			if msg == "" {
@@ -249,6 +281,9 @@ func (a *Adapter) Generate(ctx context.Context, req provider.GenerateRequest) (p
 				kind = classifyCLIError(msg)
 			}
 			return provider.GenerateResponse{}, domain.NewError(kind, a.cfg.Name+".Generate", fmt.Sprintf("cli_agent failed: %s", msg), err)
+		}
+		if scanErr != nil {
+			return provider.GenerateResponse{}, domain.NewError(domain.ErrKindTransport, a.cfg.Name+".Generate", "cli_agent stdout scan failed", scanErr)
 		}
 		text := streamedText.String()
 		if text == "" {

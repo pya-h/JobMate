@@ -28,6 +28,7 @@ const (
 	defaultCooldown          = 60 * time.Second
 	modelBadStatusCooldown   = 5 * time.Minute
 	modelDiscoveryRetryTTL   = 30 * time.Second
+	modelCatalogCacheTTL     = 5 * time.Minute
 	promptCacheTTL           = 24 * time.Hour
 	localProbeTimeout        = 350 * time.Millisecond
 	localReachableTTL        = 30 * time.Second
@@ -117,12 +118,23 @@ func endpointHostPort(rawURL string) (string, bool) {
 // routers (e.g. council proposers and judge) finish within the same nanosecond.
 var globalCallSeq atomic.Uint64
 
-// SharedState carries cross-call prompt cache, cooldowns, disable flags,
+type cachedMemResp struct {
+	resp      provider.GenerateResponse
+	expiresAt time.Time
+}
+
+type cachedModelCatalog struct {
+	models    []provider.ModelInfo
+	expiresAt time.Time
+}
+
+// SharedState carries cross-call prompt cache, model catalog cache, cooldowns, disable flags,
 // local liveness probes, cache hit counters, and Thompson sampling arms across router instances.
 type SharedState struct {
 	mu             sync.Mutex
-	memCache       map[string]provider.GenerateResponse
+	memCache       map[string]cachedMemResp
 	cacheOrder     []string
+	modelCatalogs  map[string]cachedModelCatalog
 	disabled       map[string]string
 	cooldowns      map[string]time.Time
 	modelDisabled  map[string]string
@@ -135,7 +147,8 @@ type SharedState struct {
 
 func NewSharedState(seed uint64) *SharedState {
 	return &SharedState{
-		memCache:       make(map[string]provider.GenerateResponse),
+		memCache:       make(map[string]cachedMemResp),
+		modelCatalogs:  make(map[string]cachedModelCatalog),
 		disabled:       make(map[string]string),
 		cooldowns:      make(map[string]time.Time),
 		modelDisabled:  make(map[string]string),
@@ -179,12 +192,14 @@ func (ss *SharedState) ResetProvider(name string) {
 		clear(ss.cooldowns)
 		clear(ss.modelDisabled)
 		clear(ss.modelCooldowns)
+		clear(ss.modelCatalogs)
 		clear(ss.probeCache)
 		clear(ss.buckets)
 		return
 	}
 	lower := strings.ToLower(strings.TrimSpace(name))
 	delete(ss.buckets, lower)
+	delete(ss.modelCatalogs, lower)
 	prefix := lower + ":"
 	for k := range ss.disabled {
 		if strings.EqualFold(k, lower) {
@@ -251,7 +266,7 @@ func (ss *SharedState) probeLocal(rawURL string, now time.Time) bool {
 	return reachable
 }
 
-func (ss *SharedState) storeMemCache(hash string, resp provider.GenerateResponse) {
+func (ss *SharedState) storeMemCache(hash string, resp provider.GenerateResponse, now time.Time) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
 	if _, exists := ss.memCache[hash]; !exists {
@@ -267,17 +282,50 @@ func (ss *SharedState) storeMemCache(hash string, resp provider.GenerateResponse
 		}
 		ss.cacheOrder = append(ss.cacheOrder, hash)
 	}
-	ss.memCache[hash] = resp
+	ss.memCache[hash] = cachedMemResp{resp: resp, expiresAt: now.Add(promptCacheTTL)}
 }
 
-func (ss *SharedState) loadMemCache(hash string) (provider.GenerateResponse, bool) {
+func (ss *SharedState) loadMemCache(hash string, now time.Time) (provider.GenerateResponse, bool) {
 	ss.mu.Lock()
 	defer ss.mu.Unlock()
-	resp, ok := ss.memCache[hash]
-	if ok {
-		ss.cacheHits.Add(1)
+	entry, ok := ss.memCache[hash]
+	if !ok {
+		return provider.GenerateResponse{}, false
 	}
-	return resp, ok
+	if !entry.expiresAt.IsZero() && !now.Before(entry.expiresAt) {
+		delete(ss.memCache, hash)
+		return provider.GenerateResponse{}, false
+	}
+	ss.cacheHits.Add(1)
+	return entry.resp, true
+}
+
+func (ss *SharedState) loadModelCatalog(provName string, now time.Time) ([]provider.ModelInfo, bool) {
+	if ss == nil {
+		return nil, false
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	entry, ok := ss.modelCatalogs[provName]
+	if !ok || (!entry.expiresAt.IsZero() && !now.Before(entry.expiresAt)) {
+		return nil, false
+	}
+	return append([]provider.ModelInfo(nil), entry.models...), true
+}
+
+func (ss *SharedState) storeModelCatalog(provName string, models []provider.ModelInfo, now time.Time) {
+	if ss == nil {
+		return
+	}
+	ss.mu.Lock()
+	defer ss.mu.Unlock()
+	if ss.modelCatalogs == nil {
+		ss.modelCatalogs = make(map[string]cachedModelCatalog)
+	}
+	ss.modelCatalogs[provName] = cachedModelCatalog{
+		models:    append([]provider.ModelInfo(nil), models...),
+		expiresAt: now.Add(modelCatalogCacheTTL),
+	}
 }
 
 type Options struct {
@@ -550,8 +598,13 @@ func (r *Router) RefreshModels(ctx context.Context) map[string][]provider.ModelI
 		r.mu.Lock()
 		if st, ok := r.states[p.Name()]; ok {
 			st.models = models
+			st.modelsFetched = true
+			st.modelsRetryAfterAt = time.Time{}
 		}
 		r.mu.Unlock()
+		if r.opts.Shared != nil && len(models) > 0 {
+			r.opts.Shared.storeModelCatalog(p.Name(), models, r.now())
+		}
 		out[p.Name()] = models
 	}
 	return out
@@ -618,7 +671,7 @@ func (r *Router) hydrateIfNeeded(ctx context.Context) {
 			r.cloudTok += e.TokensUsedDay
 		}
 		if e.CooldownUntil != nil && now.Before(*e.CooldownUntil) {
-			if e.Model == "" || e.Model == "auto" {
+			if e.Model == "" || e.Model == "auto" || HasSharedFreeLimit(e.Provider) {
 				if e.CooldownUntil.After(st.cooldownUntil) {
 					st.cooldownUntil = *e.CooldownUntil
 				}
@@ -803,14 +856,18 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 			req.Model == "" &&
 			len(candidates) >= 2
 		if useBatch {
-			resp, err := r.generateBatch(ctx, callID, req, candidates, promptHash, freeOnly)
+			resp, batchFull, batchWait, err := r.generateBatch(ctx, callID, req, candidates, promptHash, freeOnly)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 					return provider.GenerateResponse{}, err
 				}
 				lastErr = err
 				if canWait && round < maxRateLimitWaitRounds {
-					if wait := r.shortestCooldownWait(r.now(), freeOnly, req.Tier); wait > 0 && wait <= maxWait {
+					wait := batchWait
+					if cdWait := r.shortestCooldownWait(r.now(), freeOnly, req.Tier); cdWait > 0 && (wait == 0 || cdWait < wait) {
+						wait = cdWait
+					}
+					if wait > 0 && wait <= maxWait {
 						r.emitAgentEvent(AgentEvent{
 							CallID: callID,
 							Kind:   "thinking",
@@ -827,7 +884,10 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 				}
 				return provider.GenerateResponse{}, err
 			}
-			r.storeCache(ctx, promptHash, resp)
+			// Only cache full multi-model batch results under the batch cache key.
+			if batchFull {
+				r.storeCache(ctx, promptHash, resp)
+			}
 			return resp, nil
 		}
 
@@ -843,7 +903,7 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 			}
 			cand := candidates[idx]
 			bucket := r.bucketFor(cand.prov, r.now())
-			wait, reason, ok := bucket.TryReserve(r.now(), estTokens)
+			resSlot, wait, reason, ok := bucket.TryReserveSlot(r.now(), estTokens)
 			if !ok {
 				if wait > 0 && (shortestBucketWait == 0 || wait < shortestBucketWait) {
 					shortestBucketWait = wait
@@ -858,7 +918,7 @@ func (r *Router) Generate(ctx context.Context, req provider.GenerateRequest) (pr
 			}
 			dispatchedAny = true
 			willFallback := idx < attemptLimit-1
-			resp, err := r.dispatchCandidate(ctx, callID, req, cand, promptHash, willFallback, bucket, estTokens)
+			resp, err := r.dispatchCandidate(ctx, callID, req, cand, promptHash, willFallback, bucket, resSlot, estTokens)
 			if err != nil {
 				if errors.Is(err, context.Canceled) || ctx.Err() != nil {
 					return provider.GenerateResponse{}, fmt.Errorf("router canceled: %w", ctx.Err())
@@ -929,17 +989,25 @@ func (r *Router) shortestCooldownWait(now time.Time, freeOnly bool, tier domain.
 				best = rem
 			}
 		}
+		for _, cd := range st.modelCooldowns {
+			if !cd.IsZero() && now.Before(cd) {
+				rem := cd.Sub(now)
+				if best == 0 || rem < best {
+					best = rem
+				}
+			}
+		}
 	}
 	return best
 }
 
-func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provider.GenerateRequest, cand modelCandidate, promptHash string, willFallback bool, bucket *TokenBucket, estTokens int) (provider.GenerateResponse, error) {
+func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provider.GenerateRequest, cand modelCandidate, promptHash string, willFallback bool, bucket *TokenBucket, resSlot Reservation, estTokens int) (provider.GenerateResponse, error) {
 	logRun := applog.FromContext(ctx)
 	p := cand.prov
 
 	// Reserve cloud request slot before dispatching to prevent concurrent budget overrun.
 	if err := r.reserveBudget(p.IsLocal()); err != nil {
-		bucket.Refund(r.now(), estTokens, true)
+		bucket.RefundSlot(r.now(), resSlot, estTokens, true)
 		logRun.Warn("ai", "budget blocked provider candidate", map[string]any{"provider": p.Name(), "error": err.Error()})
 		return provider.GenerateResponse{}, err
 	}
@@ -947,18 +1015,12 @@ func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provi
 	dispatchReq := req
 	var piiMap map[string]string
 	if !p.IsLocal() && r.opts.RedactPIIForCloud && r.opts.Redactor != nil {
-		var sysMap map[string]string
-		dispatchReq.System, sysMap = r.opts.Redactor.Redact(req.System)
-		dispatchReq.Prompt, piiMap = r.opts.Redactor.Redact(req.Prompt)
-		if len(sysMap) > 0 {
-			if piiMap == nil {
-				piiMap = sysMap
-			} else {
-				for k, v := range sysMap {
-					piiMap[k] = v
-				}
-			}
+		redacted, sharedMap := r.opts.Redactor.RedactMany(req.System, req.Prompt)
+		if len(redacted) == 2 {
+			dispatchReq.System = redacted[0]
+			dispatchReq.Prompt = redacted[1]
 		}
+		piiMap = sharedMap
 	}
 
 	if dispatchReq.Model == "" && cand.model != "" {
@@ -1018,7 +1080,7 @@ func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provi
 	if err != nil {
 		r.refundBudget(p.IsLocal())
 		if errors.Is(err, context.Canceled) || ctx.Err() != nil {
-			bucket.Refund(r.now(), estTokens, true)
+			bucket.RefundSlot(r.now(), resSlot, estTokens, true)
 			r.emitAgentEvent(AgentEvent{
 				CallID:    callID,
 				Kind:      "error",
@@ -1033,7 +1095,7 @@ func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provi
 			return provider.GenerateResponse{}, fmt.Errorf("%s:%s canceled: %w", p.Name(), modelLabel, ctx.Err())
 		}
 		refundReq := domain.IsKind(err, domain.ErrKindRateLimited) || domain.IsKind(err, domain.ErrKindAuthRequired) || domain.IsKind(err, domain.ErrKindRegionRefused)
-		bucket.Refund(r.now(), estTokens, refundReq)
+		bucket.RefundSlot(r.now(), resSlot, estTokens, refundReq)
 		if r.opts.Tracker != nil {
 			r.opts.Tracker.Observe(p.Name()+":"+modelLabel, false)
 			r.opts.Tracker.Observe(p.Name()+":auto", false)
@@ -1064,7 +1126,7 @@ func (r *Router) dispatchCandidate(ctx context.Context, callID string, req provi
 		return provider.GenerateResponse{}, fmt.Errorf("%s:%s generate: %w", p.Name(), modelLabel, err)
 	}
 
-	bucket.RecordActual(r.now(), resp.TokensIn+resp.TokensOut, estTokens)
+	bucket.RecordActualSlot(r.now(), resSlot, resp.TokensIn+resp.TokensOut, estTokens)
 
 	if len(piiMap) > 0 {
 		resp.Text = redact.Restore(resp.Text, piiMap)
@@ -1142,7 +1204,7 @@ func selectBatchSlice(candidates []modelCandidate, k int, onePerProvider bool) (
 	return batch, backups
 }
 
-func (r *Router) generateBatch(ctx context.Context, callID string, req provider.GenerateRequest, candidates []modelCandidate, promptHash string, onePerProvider bool) (provider.GenerateResponse, error) {
+func (r *Router) generateBatch(ctx context.Context, callID string, req provider.GenerateRequest, candidates []modelCandidate, promptHash string, onePerProvider bool) (provider.GenerateResponse, bool, time.Duration, error) {
 	k := r.effectiveBatchSize()
 	batch, backups := selectBatchSlice(candidates, k, onePerProvider)
 	estTokens := EstimateRequestTokens(req)
@@ -1151,6 +1213,7 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 		cand modelCandidate
 		resp provider.GenerateResponse
 		err  error
+		wait time.Duration
 	}
 
 	var backupMu sync.Mutex
@@ -1168,10 +1231,34 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 
 	results := make([]slotResult, len(batch))
 	batchReq := req
+	// Strip caller OnStream from parallel proposers to prevent concurrent callback
+	// races and interleaved text; router's own OnAgentEvent still streams per callID.
+	batchReq.OnStream = nil
 	if batchReq.Task != "" {
 		batchReq.Task += " [batch]"
 	} else {
 		batchReq.Task = "batch"
+	}
+
+	tryNextBackup := func(idx int) (slotResult, bool) {
+		var minWait time.Duration
+		for {
+			alt, hasAlt := popBackup()
+			if !hasAlt {
+				return slotResult{wait: minWait}, false
+			}
+			altBucket := r.bucketFor(alt.prov, r.now())
+			resSlot, wait, _, aok := altBucket.TryReserveSlot(r.now(), estTokens)
+			if !aok {
+				if wait > 0 && (minWait == 0 || wait < minWait) {
+					minWait = wait
+				}
+				continue
+			}
+			altCallID := fmt.Sprintf("%s-b%d-r", callID, idx+1)
+			resp, err := r.dispatchCandidate(ctx, altCallID, batchReq, alt, promptHash, false, altBucket, resSlot, estTokens)
+			return slotResult{cand: alt, resp: resp, err: err, wait: minWait}, true
+		}
 	}
 
 	var wg sync.WaitGroup
@@ -1181,29 +1268,22 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 			defer wg.Done()
 			subCallID := fmt.Sprintf("%s-b%d", callID, idx+1)
 			bucket := r.bucketFor(initial.prov, r.now())
-			if _, _, ok := bucket.TryReserve(r.now(), estTokens); !ok {
-				if alt, hasAlt := popBackup(); hasAlt {
-					altBucket := r.bucketFor(alt.prov, r.now())
-					if _, _, aok := altBucket.TryReserve(r.now(), estTokens); aok {
-						altCallID := fmt.Sprintf("%s-b%d-r", callID, idx+1)
-						resp, err := r.dispatchCandidate(ctx, altCallID, batchReq, alt, promptHash, false, altBucket, estTokens)
-						results[idx] = slotResult{cand: alt, resp: resp, err: err}
-						return
-					}
+			resSlot, wait, _, ok := bucket.TryReserveSlot(r.now(), estTokens)
+			if !ok {
+				if altRes, ran := tryNextBackup(idx); ran {
+					results[idx] = altRes
+					return
+				} else if altRes.wait > 0 && (wait <= 0 || altRes.wait < wait) {
+					wait = altRes.wait
 				}
-				results[idx] = slotResult{cand: initial, err: domain.NewError(domain.ErrKindRateLimited, "router.Batch", "rate limit window full", domain.ErrRateLimited)}
+				results[idx] = slotResult{cand: initial, wait: wait, err: domain.NewError(domain.ErrKindRateLimited, "router.Batch", "rate limit window full", domain.ErrRateLimited)}
 				return
 			}
-			resp, err := r.dispatchCandidate(ctx, subCallID, batchReq, initial, promptHash, len(backups) > 0, bucket, estTokens)
+			resp, err := r.dispatchCandidate(ctx, subCallID, batchReq, initial, promptHash, len(backups) > 0, bucket, resSlot, estTokens)
 			if err != nil && ctx.Err() == nil {
-				if alt, ok := popBackup(); ok {
-					altBucket := r.bucketFor(alt.prov, r.now())
-					if _, _, aok := altBucket.TryReserve(r.now(), estTokens); aok {
-						altCallID := fmt.Sprintf("%s-b%d-r", callID, idx+1)
-						resp, err = r.dispatchCandidate(ctx, altCallID, batchReq, alt, promptHash, false, altBucket, estTokens)
-						results[idx] = slotResult{cand: alt, resp: resp, err: err}
-						return
-					}
+				if altRes, ran := tryNextBackup(idx); ran {
+					results[idx] = altRes
+					return
 				}
 			}
 			results[idx] = slotResult{cand: initial, resp: resp, err: err}
@@ -1212,11 +1292,15 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 	wg.Wait()
 
 	if err := ctx.Err(); err != nil {
-		return provider.GenerateResponse{}, fmt.Errorf("batch canceled: %w", err)
+		return provider.GenerateResponse{}, false, 0, fmt.Errorf("batch canceled: %w", err)
 	}
 	valid := make([]slotResult, 0, len(results))
 	var lastErr error
+	var minWait time.Duration
 	for _, sr := range results {
+		if sr.wait > 0 && (minWait == 0 || sr.wait < minWait) {
+			minWait = sr.wait
+		}
 		if sr.err == nil && strings.TrimSpace(sr.resp.Text) != "" {
 			valid = append(valid, sr)
 		} else if sr.err != nil {
@@ -1227,16 +1311,17 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 		if lastErr == nil {
 			lastErr = domain.ErrTransport
 		}
-		return provider.GenerateResponse{}, fmt.Errorf("all batch AI models failed: %w", lastErr)
+		return provider.GenerateResponse{}, false, minWait, fmt.Errorf("all batch AI models failed: %w", lastErr)
 	}
 	sort.SliceStable(valid, func(i, j int) bool {
 		return valid[i].cand.score > valid[j].cand.score
 	})
 	if len(valid) == 1 {
-		return valid[0].resp, nil
+		return valid[0].resp, false, 0, nil
 	}
 
-	// Synthesize anonymized batch drafts using the highest-ranked available model.
+	// Synthesize anonymized batch drafts using the highest-ranked model whose
+	// proactive token bucket fits the combined prompt.
 	var sb strings.Builder
 	sb.WriteString("Combine the best verified details from these anonymized candidate responses into one single final answer matching all formatting requirements.\n")
 	sb.WriteString("Original request:\n")
@@ -1254,14 +1339,26 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 		synthReq.Task = "batch synth"
 	}
 
-	synthCand := valid[0].cand
 	synthCallID := callID + "-synth"
 	synthEst := EstimateRequestTokens(synthReq)
-	synthBucket := r.bucketFor(synthCand.prov, r.now())
-	if _, _, ok := synthBucket.TryReserve(r.now(), synthEst); !ok {
-		return valid[0].resp, nil
+	var synthCand modelCandidate
+	var synthBucket *TokenBucket
+	var synthSlot Reservation
+	foundSynth := false
+	for _, v := range valid {
+		b := r.bucketFor(v.cand.prov, r.now())
+		if slot, _, _, ok := b.TryReserveSlot(r.now(), synthEst); ok {
+			synthCand = v.cand
+			synthBucket = b
+			synthSlot = slot
+			foundSynth = true
+			break
+		}
 	}
-	synthResp, sErr := r.dispatchCandidate(ctx, synthCallID, synthReq, synthCand, promptHash, true, synthBucket, synthEst)
+	if !foundSynth {
+		return valid[0].resp, false, 0, nil
+	}
+	synthResp, sErr := r.dispatchCandidate(ctx, synthCallID, synthReq, synthCand, promptHash, true, synthBucket, synthSlot, synthEst)
 	if sErr != nil {
 		// Fall back gracefully to the highest-ranked valid batch response.
 		applog.FromContext(ctx).Warn("ai", "batch synthesis failed, returning highest-ranked draft", map[string]any{
@@ -1270,7 +1367,7 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 			"model":    modelOrDefault(synthCand.model),
 			"error":    sErr.Error(),
 		})
-		return valid[0].resp, nil //nolint:nilerr // intentional graceful fallback to best valid draft
+		return valid[0].resp, false, 0, nil //nolint:nilerr // intentional graceful fallback to best valid draft
 	}
 	totalIn := synthResp.TokensIn
 	totalOut := synthResp.TokensOut
@@ -1280,7 +1377,7 @@ func (r *Router) generateBatch(ctx context.Context, callID string, req provider.
 	}
 	synthResp.TokensIn = totalIn
 	synthResp.TokensOut = totalOut
-	return synthResp, nil
+	return synthResp, true, 0, nil
 }
 
 // GenerateBatchNano packs 20-30 trivial T1_NANO items into a single request to
@@ -1369,13 +1466,24 @@ func (r *Router) isLocalReachable(p provider.Provider, now time.Time) bool {
 }
 
 func (r *Router) ensureModels(ctx context.Context, cand provider.Provider, forceDiscover bool) ([]provider.ModelInfo, bool) {
+	now := r.now()
+	if r.opts.Shared != nil {
+		if cached, hit := r.opts.Shared.loadModelCatalog(cand.Name(), now); hit {
+			r.mu.Lock()
+			if st, ok := r.states[cand.Name()]; ok && st != nil {
+				st.models = cached
+				st.modelsFetched = true
+			}
+			r.mu.Unlock()
+			return cached, len(cached) > 0
+		}
+	}
 	r.mu.Lock()
 	st, ok := r.states[cand.Name()]
 	if !ok || st == nil {
 		r.mu.Unlock()
 		return nil, false
 	}
-	now := r.now()
 	needFetch := len(st.models) == 0 && !st.modelsFetched &&
 		(st.modelsRetryAfterAt.IsZero() || !now.Before(st.modelsRetryAfterAt)) &&
 		(r.opts.AutoDiscoverFreeModels || forceDiscover)
@@ -1398,6 +1506,9 @@ func (r *Router) ensureModels(ctx context.Context, cand provider.Provider, force
 			}
 		}
 		r.mu.Unlock()
+		if err == nil && len(discovered) > 0 && r.opts.Shared != nil {
+			r.opts.Shared.storeModelCatalog(cand.Name(), discovered, r.now())
+		}
 	}
 	return models, fetched || len(models) > 0
 }
@@ -1875,6 +1986,14 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 	resetAt := st.resetAt
 	r.mu.Unlock()
 
+	if cdPtr != nil && r.opts.Shared != nil {
+		r.opts.Shared.mu.Lock()
+		if prev := r.opts.Shared.cooldowns[p.Name()]; cdPtr.After(prev) {
+			r.opts.Shared.cooldowns[p.Name()] = *cdPtr
+		}
+		r.opts.Shared.mu.Unlock()
+	}
+
 	if r.opts.AIStore != nil {
 		if err := r.opts.AIStore.UpsertQuotaLedger(ctx, r.opts.UserID, ports.QuotaLedgerEntry{
 			Provider:       p.Name(),
@@ -1909,15 +2028,16 @@ func (r *Router) recordSuccess(ctx context.Context, p provider.Provider, resp pr
 
 func (r *Router) lookupCache(ctx context.Context, hash string) (provider.GenerateResponse, bool) {
 	if r.opts.Shared != nil {
-		if cached, ok := r.opts.Shared.loadMemCache(hash); ok {
+		if cached, ok := r.opts.Shared.loadMemCache(hash, r.now()); ok {
 			return cached, true
 		}
-	}
-	r.mu.Lock()
-	cached, ok := r.memCache[hash]
-	r.mu.Unlock()
-	if ok {
-		return cached, true
+	} else {
+		r.mu.Lock()
+		cached, ok := r.memCache[hash]
+		r.mu.Unlock()
+		if ok {
+			return cached, true
+		}
 	}
 	if r.opts.AIStore != nil {
 		e, found, err := r.opts.AIStore.PromptCacheGet(ctx, r.opts.UserID, hash)
@@ -1934,11 +2054,12 @@ func (r *Router) lookupCache(ctx context.Context, hash string) (provider.Generat
 				TokensOut: e.TokensOut,
 			}
 			if r.opts.Shared != nil {
-				r.opts.Shared.storeMemCache(hash, resp)
+				r.opts.Shared.storeMemCache(hash, resp, r.now())
+			} else {
+				r.mu.Lock()
+				r.storeLocalMemCacheLocked(hash, resp)
+				r.mu.Unlock()
 			}
-			r.mu.Lock()
-			r.storeLocalMemCacheLocked(hash, resp)
-			r.mu.Unlock()
 			return resp, true
 		}
 	}
@@ -1966,11 +2087,12 @@ func (r *Router) storeCache(ctx context.Context, hash string, resp provider.Gene
 	now := r.now()
 	exp := now.Add(promptCacheTTL)
 	if r.opts.Shared != nil {
-		r.opts.Shared.storeMemCache(hash, resp)
+		r.opts.Shared.storeMemCache(hash, resp, now)
+	} else {
+		r.mu.Lock()
+		r.storeLocalMemCacheLocked(hash, resp)
+		r.mu.Unlock()
 	}
-	r.mu.Lock()
-	r.storeLocalMemCacheLocked(hash, resp)
-	r.mu.Unlock()
 	if r.opts.AIStore != nil {
 		if err := r.opts.AIStore.PromptCachePut(ctx, r.opts.UserID, ports.PromptCacheEntry{
 			PromptHash: hash,

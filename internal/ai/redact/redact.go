@@ -85,70 +85,108 @@ func New(id domain.Identity, extra ...string) *Redactor {
 }
 
 func (r *Redactor) Redact(text string) (string, map[string]string) {
-	if r == nil || text == "" {
+	outs, mapping := r.RedactMany(text)
+	if len(outs) == 0 {
 		return text, nil
+	}
+	return outs[0], mapping
+}
+
+// RedactMany redacts multiple strings (e.g. System + Prompt) using one shared
+// placeholder table and monotonic counters so placeholders never collide.
+func (r *Redactor) RedactMany(texts ...string) ([]string, map[string]string) {
+	if r == nil || len(texts) == 0 {
+		return texts, nil
 	}
 	mapping := make(map[string]string)
-	out := text
-
-	// Escape any pre-existing placeholder-shaped tokens so Restore cannot turn
-	// literal prompt text into leaked PII.
 	escIdx := 0
-	out = placeholderRE.ReplaceAllStringFunc(out, func(m string) string {
-		escIdx++
-		esc := fmt.Sprintf("%s%d>", escapedPHPrefix, escIdx)
-		mapping[esc] = m
-		return esc
-	})
+	emailSeq := 100
+	phoneSeq := 100
+	out := make([]string, len(texts))
 
-	for _, rl := range r.rules {
-		out = rl.re.ReplaceAllStringFunc(out, func(match string) string {
-			if _, exists := mapping[rl.placeholder]; !exists {
-				mapping[rl.placeholder] = match
-			}
-			return rl.placeholder
+	for i, text := range texts {
+		if text == "" {
+			out[i] = ""
+			continue
+		}
+		cur := text
+		// Escape any pre-existing placeholder-shaped tokens so Restore cannot turn
+		// literal prompt text into leaked PII.
+		cur = placeholderRE.ReplaceAllStringFunc(cur, func(m string) string {
+			escIdx++
+			esc := fmt.Sprintf("%s%d>", escapedPHPrefix, escIdx)
+			mapping[esc] = m
+			return esc
 		})
+
+		for _, rl := range r.rules {
+			cur = rl.re.ReplaceAllStringFunc(cur, func(match string) string {
+				if _, exists := mapping[rl.placeholder]; !exists {
+					mapping[rl.placeholder] = match
+				}
+				return rl.placeholder
+			})
+		}
+
+		// Catch arbitrary emails and phone numbers not explicitly listed in Identity.
+		cur = genericEmailRE.ReplaceAllStringFunc(cur, func(m string) string {
+			emailSeq++
+			ph := fmt.Sprintf("<EMAIL_%d>", emailSeq)
+			mapping[ph] = m
+			return ph
+		})
+		cur = genericPhoneRE.ReplaceAllStringFunc(cur, func(m string) string {
+			sub := genericPhoneRE.FindStringSubmatchIndex(m)
+			if len(sub) < 4 {
+				return m
+			}
+			orig := m[sub[2]:sub[3]]
+			// Skip date-like tokens (e.g., 2024-01-15) that are too short to be phone numbers.
+			digits := 0
+			for _, ch := range orig {
+				if ch >= '0' && ch <= '9' {
+					digits++
+				}
+			}
+			if digits < 9 {
+				return m
+			}
+			phoneSeq++
+			ph := fmt.Sprintf("<PHONE_%d>", phoneSeq)
+			mapping[ph] = orig
+			return m[:sub[2]] + ph + m[sub[3]:]
+		})
+		out[i] = cur
 	}
 
-	// Catch arbitrary emails and phone numbers not explicitly listed in Identity.
-	emailSeq := 100
-	out = genericEmailRE.ReplaceAllStringFunc(out, func(m string) string {
-		emailSeq++
-		ph := fmt.Sprintf("<EMAIL_%d>", emailSeq)
-		mapping[ph] = m
-		return ph
-	})
-	phoneSeq := 100
-	out = genericPhoneRE.ReplaceAllStringFunc(out, func(m string) string {
-		sub := genericPhoneRE.FindStringSubmatchIndex(m)
-		if len(sub) < 4 {
-			return m
-		}
-		orig := m[sub[2]:sub[3]]
-		// Skip date-like tokens (e.g., 2024-01-15) that are too short to be phone numbers.
-		digits := 0
-		for _, ch := range orig {
-			if ch >= '0' && ch <= '9' {
-				digits++
-			}
-		}
-		if digits < 9 {
-			return m
-		}
-		phoneSeq++
-		ph := fmt.Sprintf("<PHONE_%d>", phoneSeq)
-		mapping[ph] = orig
-		return m[:sub[2]] + ph + m[sub[3]:]
-	})
-
 	if len(mapping) == 0 {
-		return text, nil
+		return texts, nil
 	}
 	return out, mapping
 }
 
-// Restore reverses placeholders deterministically; when text is valid JSON,
-// restored values are JSON-escaped so quotes/newlines cannot corrupt syntax.
+func looksLikeJSONResponse(text string) bool {
+	trimmed := strings.TrimSpace(text)
+	if json.Valid([]byte(trimmed)) {
+		return true
+	}
+	if strings.HasPrefix(trimmed, "```") {
+		if nl := strings.IndexByte(trimmed, '\n'); nl >= 0 {
+			inner := strings.TrimSpace(trimmed[nl+1:])
+			if idx := strings.LastIndex(inner, "```"); idx >= 0 {
+				inner = strings.TrimSpace(inner[:idx])
+			}
+			if json.Valid([]byte(inner)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// Restore reverses placeholders deterministically; when text is valid JSON
+// (including Markdown-fenced JSON), restored values are JSON-escaped so
+// quotes/newlines cannot corrupt syntax.
 func Restore(text string, mapping map[string]string) string {
 	if len(mapping) == 0 || text == "" {
 		return text
@@ -167,7 +205,7 @@ func Restore(text string, mapping map[string]string) string {
 		return keys[i] < keys[j]
 	})
 
-	isJSON := json.Valid([]byte(strings.TrimSpace(text)))
+	isJSON := looksLikeJSONResponse(text)
 	out := text
 	for _, ph := range keys {
 		orig := mapping[ph]

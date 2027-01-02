@@ -749,3 +749,65 @@ func TestWorkspacesOperationsCancelAgentStopAndAsyncCollect(t *testing.T) {
 		t.Fatalf("agent stop failed: %d %s", rec.Code, rec.Body.String())
 	}
 }
+
+func TestHealthAuthIsolationAndKBFileRead(t *testing.T) {
+	wsRoot := t.TempDir()
+	svc := app.NewService(app.Options{
+		WorkspacesRoot:     wsRoot,
+		Getenv:             func(string) string { return "" },
+		DisableAIProviders: true,
+		DisableWebSearch:   true,
+	})
+	defer svc.Close()
+	if _, err := svc.InitWorkspace(context.Background(), "alice"); err != nil {
+		t.Fatalf("init workspace: %v", err)
+	}
+	if _, err := svc.InitKB("alice"); err != nil {
+		t.Fatalf("init kb: %v", err)
+	}
+
+	srv, err := NewServer(svc, ServerConfig{
+		Host:            "0.0.0.0",
+		Port:            7420,
+		AuthToken:       "secret-token-123",
+		DefaultUserSlug: "alice",
+	}, ui.Assets)
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	// Unauthenticated /api/v1/health must not expose active_operations or default_user.
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/health?user=alice", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 health, got %d", rec.Code)
+	}
+	var unauthHealth map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &unauthHealth); err != nil {
+		t.Fatalf("decode health: %v", err)
+	}
+	if _, leaked := unauthHealth["active_operations"]; leaked {
+		t.Fatalf("unauthenticated health leaked active_operations: %v", unauthHealth)
+	}
+	if _, leaked := unauthHealth["default_user"]; leaked {
+		t.Fatalf("unauthenticated health leaked default_user: %v", unauthHealth)
+	}
+
+	// Authenticated KB file read returns confined content and rejects traversal.
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/kb/file?user=alice&path=profile.md", nil)
+	req.Header.Set("Authorization", "Bearer secret-token-123")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), "Identity") {
+		t.Fatalf("expected profile.md content, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	badReq := httptest.NewRequest(http.MethodGet, "/api/v1/kb/file?user=alice&path=../config.toml", nil)
+	badReq.Header.Set("Authorization", "Bearer secret-token-123")
+	rec = httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, badReq)
+	if rec.Code != http.StatusNotFound && rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected traversal rejected, got %d %s", rec.Code, rec.Body.String())
+	}
+}

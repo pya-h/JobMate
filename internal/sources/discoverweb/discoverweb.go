@@ -56,6 +56,7 @@ type Options struct {
 	DeadThreshold     int
 	MaxCandidates     int
 	QueryExpandFn     func(ctx context.Context, base []string) ([]string, error)
+	OnProgress        func(phase, msg string, current, total int)
 	Now               func() time.Time
 	PruneExistingOnly bool
 }
@@ -87,6 +88,12 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 		existingByURL[strings.TrimRight(strings.ToLower(s.EndpointURL), "/")] = struct{}{}
 	}
 
+	emit := func(phase, msg string, cur, total int) {
+		if opts.OnProgress != nil {
+			opts.OnProgress(phase, msg, cur, total)
+		}
+	}
+
 	var promoted []registry.Source
 	if !opts.PruneExistingOnly && opts.Search != nil && opts.HTTPClient != nil && opts.Runner != nil {
 		report.SearchProvider = opts.Search.Name()
@@ -95,6 +102,7 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 			queries = DefaultQueries(nil)
 		}
 		if opts.QueryExpandFn != nil {
+			emit("expand", "expanding discovery search queries...", 0, len(queries))
 			if extra, err := opts.QueryExpandFn(ctx, queries); err == nil && len(extra) > 0 {
 				queries = appendUnique(queries, extra)
 			}
@@ -103,7 +111,11 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 
 		var candidateSources []registry.Source
 		seenCand := make(map[string]struct{})
-		for _, q := range queries {
+		for qi, q := range queries {
+			if ctx.Err() != nil {
+				break
+			}
+			emit("search", fmt.Sprintf("searching web (%d/%d): %s", qi+1, len(queries), q), qi+1, len(queries))
 			hits, err := opts.Search.Search(ctx, q, 10)
 			if err != nil {
 				report.Errors = append(report.Errors, fmt.Sprintf("search %q: %v", q, err))
@@ -152,7 +164,11 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 		}
 
 		report.CandidatesFound = len(candidateSources)
-		for _, cand := range candidateSources {
+		for ci, cand := range candidateSources {
+			if ctx.Err() != nil {
+				break
+			}
+			emit("validate", fmt.Sprintf("validating candidate %d/%d: %s", ci+1, len(candidateSources), cand.EndpointURL), ci+1, len(candidateSources))
 			report.ValidationAttempt++
 			if !opts.HTTPClient.CheckRobots(ctx, cand.EndpointURL) {
 				report.Rejected = append(report.Rejected, cand.EndpointURL+" (robots.txt disallowed)")
@@ -187,6 +203,7 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 	// let DiscoverJobs poll healthy sources so their postings are persisted.
 	var updatedExisting []registry.Source
 	if opts.HTTPClient != nil && opts.Runner != nil {
+		var toProbe []registry.Source
 		for _, src := range opts.Existing {
 			if src.Status != registry.StatusActive {
 				continue
@@ -197,10 +214,16 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 				report.Pruned = append(report.Pruned, src.ID)
 				continue
 			}
-			if src.FailureCount == 0 {
-				continue
+			if src.FailureCount > 0 {
+				toProbe = append(toProbe, src)
 			}
-			res, err := opts.Runner.Fetch(ctx, src, opts.HTTPClient)
+		}
+		for pi, src := range toProbe {
+			if ctx.Err() != nil {
+				break
+			}
+			emit("prune", fmt.Sprintf("re-checking failing source %d/%d: %s", pi+1, len(toProbe), src.ID), pi+1, len(toProbe))
+			res, fetchErr := opts.Runner.Fetch(ctx, src, opts.HTTPClient)
 			if res.SelectorCache != nil {
 				src.Selectors = *res.SelectorCache
 			}
@@ -209,7 +232,7 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 				TotalJobs:    len(res.Jobs),
 				ETag:         res.ETag,
 				LastModified: res.LastModified,
-				Err:          err,
+				Err:          fetchErr,
 			}, now, deadThreshold)
 			updatedExisting = append(updatedExisting, src)
 			if pruned {
@@ -218,6 +241,9 @@ func Run(ctx context.Context, opts Options) (Report, []registry.Source, []regist
 		}
 	}
 
+	if err := ctx.Err(); err != nil {
+		return report, promoted, updatedExisting, fmt.Errorf("discoverweb canceled: %w", err)
+	}
 	return report, promoted, updatedExisting, nil
 }
 

@@ -22,8 +22,11 @@ type activeOperation struct {
 	Stage     string    `json:"stage"`
 	UserSlug  string    `json:"user_slug"`
 	StartedAt time.Time `json:"started_at"`
+	async     bool
 	cancel    context.CancelFunc
 }
+
+const maxActiveOps = 32
 
 // Server exposes JobMate's headless app.Service over single-owner HTTP JSON,
 // streaming upload/backup routes, SSE telemetry, and an embedded static UI.
@@ -34,10 +37,9 @@ type Server struct {
 	uiFS    fs.FS
 	handler http.Handler
 
-	runMu     sync.Mutex
-	activeRun bool
-	runCancel context.CancelFunc
-	runWG     sync.WaitGroup
+	runMu      sync.Mutex
+	activeRuns map[string]context.CancelFunc
+	runWG      sync.WaitGroup
 
 	opsMu sync.Mutex
 	ops   map[string]*activeOperation
@@ -66,32 +68,44 @@ func NewServer(svc *app.Service, cfg ServerConfig, uiFS fs.FS) (*Server, error) 
 		svc.SetEventSink(hub)
 	}
 	s := &Server{
-		svc:  svc,
-		cfg:  cfg,
-		hub:  hub,
-		uiFS: uiFS,
-		ops:  make(map[string]*activeOperation),
+		svc:        svc,
+		cfg:        cfg,
+		hub:        hub,
+		uiFS:       uiFS,
+		activeRuns: make(map[string]context.CancelFunc),
+		ops:        make(map[string]*activeOperation),
 	}
 	s.handler = s.buildHandler()
 	return s, nil
 }
 
-func (s *Server) registerOp(op, stage, user string, cancel context.CancelFunc) string {
-	id := fmt.Sprintf("op-%d", s.opSeq.Add(1))
+func (s *Server) registerOp(op, stage, user string, async bool, cancel context.CancelFunc) (string, error) {
 	s.opsMu.Lock()
+	defer s.opsMu.Unlock()
 	if s.ops == nil {
 		s.ops = make(map[string]*activeOperation)
 	}
+	if async {
+		if len(s.ops) >= maxActiveOps {
+			return "", fmt.Errorf("too many concurrent operations (%d active)", len(s.ops))
+		}
+		for _, cur := range s.ops {
+			if cur.UserSlug == user && strings.EqualFold(cur.Operation, op) {
+				return "", fmt.Errorf("%s is already running for %s", op, user)
+			}
+		}
+	}
+	id := fmt.Sprintf("op-%d", s.opSeq.Add(1))
 	s.ops[id] = &activeOperation{
 		ID:        id,
 		Operation: op,
 		Stage:     stage,
 		UserSlug:  user,
 		StartedAt: time.Now().UTC(),
+		async:     async,
 		cancel:    cancel,
 	}
-	s.opsMu.Unlock()
-	return id
+	return id, nil
 }
 
 func (s *Server) unregisterOp(id string) {
@@ -141,6 +155,7 @@ func (s *Server) cancelOps(user, opID, opName string, all bool) []activeOperatio
 				Stage:     op.Stage,
 				UserSlug:  op.UserSlug,
 				StartedAt: op.StartedAt,
+				async:     op.async,
 			})
 		}
 	}
@@ -161,14 +176,24 @@ func (s *Server) Hub() *EventHub {
 	return s.hub
 }
 
-func (s *Server) Close() {
+// CancelAll cancels every active batch run and tracked operation across all workspaces.
+func (s *Server) CancelAll() {
 	s.runMu.Lock()
-	cancel := s.runCancel
+	cancels := make([]context.CancelFunc, 0, len(s.activeRuns))
+	for _, fn := range s.activeRuns {
+		if fn != nil {
+			cancels = append(cancels, fn)
+		}
+	}
 	s.runMu.Unlock()
-	if cancel != nil {
-		cancel()
+	for _, fn := range cancels {
+		fn()
 	}
 	s.cancelOps("", "", "", true)
+}
+
+func (s *Server) Close() {
+	s.CancelAll()
 	s.runWG.Wait()
 	s.hub.Close()
 }
@@ -178,7 +203,6 @@ func (s *Server) NewHTTPServer(addr string) *http.Server {
 		Addr:              addr,
 		Handler:           s.handler,
 		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
 		IdleTimeout:       120 * time.Second,
 	}
 }
@@ -215,6 +239,7 @@ func (s *Server) buildHandler() http.Handler {
 	apiMux.HandleFunc("POST /api/v1/kb/collect", s.handleKBCollect)
 	apiMux.HandleFunc("GET /api/v1/kb/lint", s.handleKBLint)
 	apiMux.HandleFunc("GET /api/v1/kb/files", s.handleKBListFiles)
+	apiMux.HandleFunc("GET /api/v1/kb/file", s.handleKBReadFile)
 	apiMux.HandleFunc("GET /api/v1/kb/identity-summary", s.handleKBIdentitySummary)
 	apiMux.HandleFunc("GET /api/v1/workspace/settings", s.handleWorkspaceSettings)
 	apiMux.HandleFunc("PUT /api/v1/workspace/settings", s.handleUpdateWorkspaceSettings)

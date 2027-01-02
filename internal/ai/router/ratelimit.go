@@ -93,23 +93,36 @@ func (b *TokenBucket) rollLocked(now time.Time) {
 	}
 }
 
+// Reservation records the minute/day bucket windows active when TryReserve
+// succeeded so RecordActual and Refund never corrupt a rolled-over window.
+type Reservation struct {
+	minSlot time.Time
+	daySlot string
+}
+
 // TryReserve atomically reserves one request and estTokens.
 // On rejection:
 //   - wait > 0: caller may sleep for wait and retry in the next window
 //   - wait < 0: request cannot fit (exceeds TPM or RPD exhausted); skip provider
 func (b *TokenBucket) TryReserve(now time.Time, estTokens int) (wait time.Duration, reason string, ok bool) {
+	_, wait, reason, ok = b.TryReserveSlot(now, estTokens)
+	return wait, reason, ok
+}
+
+// TryReserveSlot is like TryReserve and returns the Reservation window handle.
+func (b *TokenBucket) TryReserveSlot(now time.Time, estTokens int) (res Reservation, wait time.Duration, reason string, ok bool) {
 	if b == nil {
-		return 0, "", true
+		return Reservation{}, 0, "", true
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rollLocked(now)
 
 	if b.limits.RPD > 0 && b.dayReqs >= b.limits.RPD {
-		return -1, "daily request limit reached", false
+		return Reservation{}, -1, "daily request limit reached", false
 	}
 	if b.limits.TPM > 0 && estTokens > b.limits.TPM {
-		return -1, "request exceeds provider TPM limit", false
+		return Reservation{}, -1, "request exceeds provider TPM limit", false
 	}
 	var maxWait time.Duration
 	if b.limits.RPM > 0 && b.minReqs >= b.limits.RPM {
@@ -127,22 +140,31 @@ func (b *TokenBucket) TryReserve(now time.Time, estTokens int) (wait time.Durati
 		}
 	}
 	if maxWait > 0 {
-		return maxWait, reason, false
+		return Reservation{}, maxWait, reason, false
 	}
 	b.minReqs++
 	b.dayReqs++
 	b.minToks += estTokens
-	return 0, "", true
+	return Reservation{minSlot: b.minSlot, daySlot: b.daySlot}, 0, "", true
 }
 
 // RecordActual reconciles the minute token counter once actual usage is known.
 func (b *TokenBucket) RecordActual(now time.Time, actualTokens, estTokens int) {
+	b.RecordActualSlot(now, Reservation{}, actualTokens, estTokens)
+}
+
+// RecordActualSlot reconciles the minute token counter only when still within
+// the reserved minute window.
+func (b *TokenBucket) RecordActualSlot(now time.Time, res Reservation, actualTokens, estTokens int) {
 	if b == nil || actualTokens <= 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rollLocked(now)
+	if !res.minSlot.IsZero() && !b.minSlot.Equal(res.minSlot) {
+		return
+	}
 	diff := actualTokens - estTokens
 	if b.minToks+diff < 0 {
 		b.minToks = 0
@@ -153,22 +175,32 @@ func (b *TokenBucket) RecordActual(now time.Time, actualTokens, estTokens int) {
 
 // Refund returns reserved tokens and (when the call never consumed quota) the request slot.
 func (b *TokenBucket) Refund(now time.Time, estTokens int, refundRequest bool) {
+	b.RefundSlot(now, Reservation{}, estTokens, refundRequest)
+}
+
+// RefundSlot returns reserved tokens/request slots only within the matching
+// minute/day window so cross-boundary failures never skew the next window.
+func (b *TokenBucket) RefundSlot(now time.Time, res Reservation, estTokens int, refundRequest bool) {
 	if b == nil {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.rollLocked(now)
-	if b.minToks >= estTokens {
-		b.minToks -= estTokens
-	} else {
-		b.minToks = 0
+	sameMin := res.minSlot.IsZero() || b.minSlot.Equal(res.minSlot)
+	sameDay := res.daySlot == "" || b.daySlot == res.daySlot
+	if sameMin {
+		if b.minToks >= estTokens {
+			b.minToks -= estTokens
+		} else {
+			b.minToks = 0
+		}
 	}
 	if refundRequest {
-		if b.minReqs > 0 {
+		if sameMin && b.minReqs > 0 {
 			b.minReqs--
 		}
-		if b.dayReqs > 0 {
+		if sameDay && b.dayReqs > 0 {
 			b.dayReqs--
 		}
 	}

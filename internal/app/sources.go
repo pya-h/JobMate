@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -26,6 +27,10 @@ import (
 	"github.com/pya-h/JobMate/internal/sources/snowball"
 	"github.com/pya-h/JobMate/internal/workspace"
 )
+
+// discoverPersistTimeout bounds the save of partial results after a discovery
+// run is canceled or times out.
+const discoverPersistTimeout = 30 * time.Second
 
 type SourceAddOptions struct {
 	Name    string
@@ -565,15 +570,40 @@ func (s *Service) discoverWebSourcesUnlocked(
 		}
 	}
 
+	logRun := applog.FromContext(ctx)
+	s.emitEvent(Event{
+		Kind:      EventProgress,
+		Stage:     "discover_web",
+		Message:   fmt.Sprintf("starting web source discovery (%d queries)", len(queries)),
+		UserSlug:  ws.UserSlug,
+		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"phase": "start", "operation": "discover_web", "current": 0, "total": len(queries)},
+	})
 	report, promoted, updated, err := discoverweb.Run(ctx, discoverweb.Options{
-		Search:            searchProv,
-		HTTPClient:        httpc,
-		Runner:            runner,
-		Queries:           queries,
-		Existing:          existing,
-		DeadThreshold:     cfg.Discovery.DeadSourceFailureThreshold,
-		MaxCandidates:     opts.MaxCandidates,
-		QueryExpandFn:     expandFn,
+		Search:        searchProv,
+		HTTPClient:    httpc,
+		Runner:        runner,
+		Queries:       queries,
+		Existing:      existing,
+		DeadThreshold: cfg.Discovery.DeadSourceFailureThreshold,
+		MaxCandidates: opts.MaxCandidates,
+		QueryExpandFn: expandFn,
+		OnProgress: func(phase, msg string, current, total int) {
+			logRun.Info("discover_web_"+phase, msg, map[string]any{"current": current, "total": total})
+			s.emitEvent(Event{
+				Kind:      EventProgress,
+				Stage:     "discover_web",
+				Message:   msg,
+				UserSlug:  ws.UserSlug,
+				Timestamp: time.Now().UTC(),
+				Data: map[string]any{
+					"phase":     phase,
+					"operation": "discover_web",
+					"current":   current,
+					"total":     total,
+				},
+			})
+		},
 		Now:               nowFn,
 		PruneExistingOnly: opts.PruneOnly,
 	})
@@ -599,7 +629,7 @@ func (s *Service) discoverWebSourcesUnlocked(
 		return report, merged, err
 	}
 	if mErr := s.saveWebRefreshMarker(ws, nowFn().UTC()); mErr != nil {
-		s.emitWarning("discover-web", ws.UserSlug, fmt.Sprintf("save refresh marker: %v", mErr))
+		s.emitWarning("discover_web", ws.UserSlug, fmt.Sprintf("save refresh marker: %v", mErr))
 	}
 	return report, merged, nil
 }
@@ -646,6 +676,14 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		if !opts.NoRefresh && cfg.Discovery.WebSourceRefreshIntervalHours > 0 && s.resolveSearchProvider(cfg) != nil {
 			if s.webRefreshDue(ws, now, time.Duration(cfg.Discovery.WebSourceRefreshIntervalHours)*time.Hour) {
 				logRun.Info("web_refresh", "running periodic web source refresh", nil)
+				s.emitEvent(Event{
+					Kind:      EventProgress,
+					Stage:     "discover",
+					Message:   "Refreshing job sources from web search before polling...",
+					UserSlug:  ws.UserSlug,
+					Timestamp: time.Now().UTC(),
+					Data:      map[string]any{"phase": "web_refresh"},
+				})
 				if wr, refreshed, wErr := s.discoverWebSourcesUnlocked(ctx, ws, cfg, st, userID, sourcesRecs, DiscoverWebOptions{Now: nowFn}, nowFn); wErr == nil {
 					res.WebRefresh = &wr
 					sourcesRecs = refreshed
@@ -817,11 +855,19 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 
 		const maxConcurrentSourcePolls = 6
 		if opts.Limit > 0 || len(dueSources) <= 1 {
+			cumFetched := 0
 			for i, src := range dueSources {
+				if ctx.Err() != nil {
+					pollResults = pollResults[:i]
+					break
+				}
 				fr, fErr := runner.Fetch(ctx, src, httpc)
 				pollResults[i] = pollJobResult{src: src, fr: fr, err: fErr}
 				reportPoll(src, fr, fErr)
-				if opts.Limit > 0 && fErr == nil && len(fr.Jobs) >= opts.Limit {
+				if fErr == nil {
+					cumFetched += len(fr.Jobs)
+				}
+				if opts.Limit > 0 && cumFetched >= opts.Limit {
 					pollResults = pollResults[:i+1]
 					break
 				}
@@ -830,6 +876,10 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 			sem := make(chan struct{}, min(maxConcurrentSourcePolls, len(dueSources)))
 			var wg sync.WaitGroup
 			for i, src := range dueSources {
+				if ctx.Err() != nil {
+					pollResults[i] = pollJobResult{src: src, err: ctx.Err()}
+					continue
+				}
 				wg.Add(1)
 				go func(idx int, sSrc registry.Source) {
 					defer wg.Done()
@@ -838,21 +888,29 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 						defer func() { <-sem }()
 					case <-ctx.Done():
 						pollResults[idx] = pollJobResult{src: sSrc, err: ctx.Err()}
-						reportPoll(sSrc, adapters.FetchResult{}, ctx.Err())
 						return
 					}
 					fr, fErr := runner.Fetch(ctx, sSrc, httpc)
 					pollResults[idx] = pollJobResult{src: sSrc, fr: fr, err: fErr}
-					reportPoll(sSrc, fr, fErr)
+					if fErr == nil || ctx.Err() == nil {
+						reportPoll(sSrc, fr, fErr)
+					}
 				}(i, src)
 			}
 			wg.Wait()
 		}
 
+		canceled := ctx.Err() != nil
 		for _, pr := range pollResults {
 			src := pr.src
 			fr := pr.fr
 			fErr := pr.err
+			// Polls cut short by cancel or timeout say nothing about source health,
+			// so they leave failure counts, backoff, and last-polled time untouched.
+			if fErr != nil && canceled && (errors.Is(fErr, context.Canceled) || errors.Is(fErr, context.DeadlineExceeded)) {
+				res.SourcesSkipped++
+				continue
+			}
 			res.SourcesPolled++
 			if fr.SelectorCache != nil {
 				src.Selectors = *fr.SelectorCache
@@ -910,7 +968,14 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		res.SnowballAdded = len(snowballed)
 		res.AICalls = int(aiCalls.Load())
 
-		saved, dups, _, samples := s.dedupAndPersistJobs(ctx, ws, st, userID, fetched, now)
+		// Persist whatever was fetched even after a cancel so finished polls are not lost.
+		persistCtx := ctx
+		if canceled {
+			var cancelPersist context.CancelFunc
+			persistCtx, cancelPersist = context.WithTimeout(context.WithoutCancel(ctx), discoverPersistTimeout)
+			defer cancelPersist()
+		}
+		saved, dups, _, samples := s.dedupAndPersistJobs(persistCtx, ws, st, userID, fetched, now)
 		res.UniqueJobsSaved = saved
 		res.DuplicatesMerged = dups
 		res.SampleJobs = samples
@@ -929,7 +994,13 @@ func (s *Service) DiscoverJobs(ctx context.Context, userSlug string, opts Discov
 		for _, src := range byID {
 			updatedRecs = append(updatedRecs, src.ToRecord())
 		}
-		return s.persistSources(ctx, ws, st, userID, updatedRecs)
+		if err := s.persistSources(persistCtx, ws, st, userID, updatedRecs); err != nil {
+			return err
+		}
+		if canceled {
+			return fmt.Errorf("discovery stopped after %d of %d sources (%d jobs saved): %w", res.SourcesPolled, totalDue, saved, ctx.Err())
+		}
+		return nil
 	}
 
 	if err := s.withWorkspaceLock(ctx, st, userID, ws.UserSlug, run); err != nil {
@@ -1080,8 +1151,11 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 			canonical = append(canonical, job)
 			byID[job.CanonicalID] = idx
 			if job.SimHash64 != 0 {
+				// Recompute bands after MergeJobs because DB merge may have
+				// preserved an existing SimHash64 value.
+				finalBands := compute.SimHashBands(job.SimHash64)
 				for b := 0; b < 4; b++ {
-					localBandIndex[b][bands[b]] = append(localBandIndex[b][bands[b]], idx)
+					localBandIndex[b][finalBands[b]] = append(localBandIndex[b][finalBands[b]], idx)
 				}
 			}
 		}
@@ -1105,7 +1179,7 @@ func (s *Service) dedupAndPersistJobs(ctx context.Context, ws workspace.Paths, s
 		} else if wErr := atomicWriteFile(path, b, 0o600); wErr != nil {
 			s.emitWarning("discover", ws.UserSlug, fmt.Sprintf("write jobs.json: %v", wErr))
 		} else {
-			saved = len(canonical)
+			saved = netNew
 		}
 	}
 

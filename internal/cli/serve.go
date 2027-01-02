@@ -111,7 +111,11 @@ func runServe(parentCtx context.Context, r *Runner, host string, port int, openB
 		}
 	}
 
+	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
 	httpSrv := srv.NewHTTPServer(ln.Addr().String())
+	httpSrv.BaseContext = func(net.Listener) context.Context { return ctx }
 
 	if r.Flags.JSON {
 		if err := writeJSON(r.Out, map[string]any{
@@ -148,9 +152,6 @@ func runServe(parentCtx context.Context, r *Runner, host string, port int, openB
 		tryOpenBrowser(displayURL)
 	}
 
-	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
 	errCh := make(chan error, 1)
 	go func() {
 		err := httpSrv.Serve(ln)
@@ -168,7 +169,9 @@ func runServe(parentCtx context.Context, r *Runner, host string, port int, openB
 		}
 		return nil
 	case <-ctx.Done():
-		// Close SSE streams first so open event listeners release Shutdown immediately.
+		// Cancel active background/sync operations and close SSE streams first so
+		// HTTP shutdown releases immediately instead of stalling for 5s.
+		srv.CancelAll()
 		srv.Hub().Close()
 		shutCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()

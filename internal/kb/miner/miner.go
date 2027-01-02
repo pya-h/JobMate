@@ -55,6 +55,9 @@ type MinedProject struct {
 	Project    domain.ProudProject
 	SourceETag string
 	Evidence   string `json:"-"`
+	// Analyzed marks text already reviewed by the AI analyzer, so callers
+	// replace earlier deterministic summaries instead of merging with them.
+	Analyzed bool `json:"-"`
 }
 
 type Analyzer interface {
@@ -66,6 +69,7 @@ type ProjectCandidate struct {
 	Project    domain.ProudProject `json:"project"`
 	SourceETag string              `json:"-"`
 	Evidence   string              `json:"evidence"`
+	Analyzed   bool                `json:"-"`
 }
 
 type ProjectAnalysisCacheEntry struct {
@@ -122,7 +126,10 @@ type ProblemGroup struct {
 }
 
 type Result struct {
-	Projects          []MinedProject         `json:"projects"`
+	Projects []MinedProject `json:"projects"`
+	// RejectedProjects lists candidates the AI analyzer judged low-value so
+	// callers can drop earlier auto-mined copies of them.
+	RejectedProjects  []domain.ProudProject  `json:"rejected_projects,omitempty"`
 	Problems          []domain.SolvedProblem `json:"problems"`
 	ReposChecked      int                    `json:"repos_checked"`
 	ReposNotModified  int                    `json:"repos_not_modified"`
@@ -249,6 +256,14 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 	}
 
 	var res Result
+	// incomplete keeps the links hash unsaved so the next KB collection retries
+	// mining instead of treating a transient GitHub or AI failure as done.
+	incomplete := false
+	markFailure := func(err error) {
+		if !domain.IsKind(err, domain.ErrKindNotFound) {
+			incomplete = true
+		}
+	}
 	logRun := applog.FromContext(ctx)
 	emitProg := func(stage, msg string, cur, total int) {
 		if m.opts.OnProgress != nil {
@@ -269,6 +284,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 		raw, etag, notMod, err := m.getJSON(ctx, listURL, reqETag, m.opts.GitHubToken, "")
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("github list %s: %v", user, err))
+			markFailure(err)
 			continue
 		}
 		var userRepos []ghRepo
@@ -281,6 +297,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 				raw, etag, notMod, err = m.getJSON(ctx, listURL, "", m.opts.GitHubToken, "")
 				if err != nil {
 					res.Warnings = append(res.Warnings, fmt.Sprintf("github list refresh %s: %v", user, err))
+					markFailure(err)
 					continue
 				}
 			}
@@ -331,6 +348,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 		raw, etag, notMod, err := m.getJSON(ctx, repoURL, reqETag, m.opts.GitHubToken, "")
 		if err != nil {
 			res.Warnings = append(res.Warnings, fmt.Sprintf("github repo %s: %v", slug, err))
+			markFailure(err)
 			continue
 		}
 		if notMod {
@@ -344,6 +362,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 			raw, etag, notMod, err = m.getJSON(ctx, repoURL, "", m.opts.GitHubToken, "")
 			if err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("github repo refresh %s: %v", slug, err))
+				markFailure(err)
 				continue
 			}
 			if notMod {
@@ -395,6 +414,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 			readme, etag, notMod, rErr := m.fetchGitHubReadme(ctx, readmeURL, st.RepoETags[etagKey])
 			if rErr != nil && !domain.IsKind(rErr, domain.ErrKindNotFound) {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("github readme %s: %v", r.FullName, rErr))
+				markFailure(rErr)
 			}
 			if notMod {
 				res.ReposNotModified++
@@ -405,6 +425,7 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 					readme, etag, _, fErr = m.fetchGitHubReadme(ctx, readmeURL, "")
 					if fErr != nil && !domain.IsKind(fErr, domain.ErrKindNotFound) {
 						res.Warnings = append(res.Warnings, fmt.Sprintf("github readme %s: %v", r.FullName, fErr))
+						markFailure(fErr)
 					}
 					if readme != "" || etag != "" {
 						st.ReadmeCache[etagKey] = truncateClean(readme, 8192)
@@ -508,11 +529,18 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 				res.ReposChecked++
 			}
 			emitProg("problems", fmt.Sprintf("scanning commits %d/%d: %s", idx+1, len(repos), r.FullName), idx+1, len(repos))
-			candidate, scanned, skipped, unchanged, warnings, err := m.mineRepoCommits(ctx, r, users, compiled.Identity, st)
+			candidate, scanned, skipped, unchanged, partialFail, warnings, err := m.mineRepoCommits(ctx, r, users, compiled.Identity, st)
 			res.Warnings = append(res.Warnings, warnings...)
+			if partialFail {
+				incomplete = true
+			}
 			if err != nil {
 				logRun.Warn("problem_mine", "repo commit scan failed", map[string]any{"repo": r.FullName, "error": err.Error()})
 				res.Warnings = append(res.Warnings, fmt.Sprintf("github commits %s: %v", r.FullName, err))
+				markFailure(err)
+				if ctx.Err() != nil {
+					return res, fmt.Errorf("mine canceled: %w", ctx.Err())
+				}
 				if domain.IsKind(err, domain.ErrKindRateLimited) {
 					logRun.Warn("problem_mine", "stopping commit scan early due to rate limit", map[string]any{"remaining_repos": len(repos) - idx - 1})
 					break
@@ -547,18 +575,23 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 				for idx, candidate := range problemCandidates {
 					emitProg("problems", fmt.Sprintf("synthesizing problems %d/%d: %s (%d commits)", idx+1, len(problemCandidates), candidate.ProjectRef, len(candidate.Commits)), idx+1, len(problemCandidates))
 					groups, err := m.opts.Analyzer.FinalizeProblems(ctx, []ProblemCandidate{candidate})
+					if ctx.Err() != nil {
+						return res, fmt.Errorf("mine canceled: %w", ctx.Err())
+					}
+					// A failed synthesis keeps the commit cursor in place so the next run
+					// retries with AI rather than saving raw commit-message summaries.
 					if err != nil {
-						logRun.Warn("problem_mine", "AI problem synthesis failed; retaining deterministic fallback", map[string]any{"repo": candidate.ProjectRef, "error": err.Error()})
-						res.Warnings = append(res.Warnings, fmt.Sprintf("AI problem finalization failed for %s; deterministic commit summaries were retained: %v", candidate.ProjectRef, err))
-						res.Problems = append(res.Problems, fallbackProblems([]ProblemCandidate{candidate})...)
+						incomplete = true
+						logRun.Warn("problem_mine", "AI problem synthesis failed; will retry on next mine", map[string]any{"repo": candidate.ProjectRef, "error": err.Error()})
+						res.Warnings = append(res.Warnings, fmt.Sprintf("AI problem analysis failed for %s; its commits will be retried on the next mine: %v", candidate.ProjectRef, err))
 						continue
 					}
 					problems, groupWarnings, err := applyProblemGroupsResilient([]ProblemCandidate{candidate}, groups)
 					res.Warnings = append(res.Warnings, groupWarnings...)
 					if err != nil {
-						logRun.Warn("problem_mine", "AI problem validation failed; retaining deterministic fallback", map[string]any{"repo": candidate.ProjectRef, "error": err.Error()})
-						res.Warnings = append(res.Warnings, fmt.Sprintf("AI problem finalization returned invalid evidence for %s; deterministic commit summaries were retained: %v", candidate.ProjectRef, err))
-						res.Problems = append(res.Problems, fallbackProblems([]ProblemCandidate{candidate})...)
+						incomplete = true
+						logRun.Warn("problem_mine", "AI problem validation failed; will retry on next mine", map[string]any{"repo": candidate.ProjectRef, "error": err.Error()})
+						res.Warnings = append(res.Warnings, fmt.Sprintf("AI problem analysis for %s cited unknown commits; its commits will be retried on the next mine: %v", candidate.ProjectRef, err))
 						continue
 					}
 					res.Problems = append(res.Problems, problems...)
@@ -576,25 +609,47 @@ func (m *Miner) Mine(ctx context.Context, compiled domain.CompiledKB, st *State,
 			glProjs, err := m.fetchGitLabProjects(ctx, glUser, st)
 			if err != nil {
 				res.Warnings = append(res.Warnings, fmt.Sprintf("gitlab %s: %v", glUser, err))
+				markFailure(err)
 				continue
 			}
 			res.Projects = append(res.Projects, glProjs...)
 		}
 	}
 	if mineProjects && len(res.Projects) > 0 {
-		var warnings []string
-		res.Projects, warnings = m.finalizeProjects(ctx, res.Projects, st)
-		res.Warnings = append(res.Warnings, warnings...)
+		fin := m.finalizeProjects(ctx, res.Projects, st)
+		if ctx.Err() != nil {
+			res.Projects = fin.kept
+			res.RejectedProjects = fin.rejected
+			res.Warnings = append(res.Warnings, fin.warnings...)
+			return res, fmt.Errorf("mine canceled: %w", ctx.Err())
+		}
+		res.Projects = fin.kept
+		res.RejectedProjects = fin.rejected
+		res.Warnings = append(res.Warnings, fin.warnings...)
+		if fin.retry {
+			incomplete = true
+		}
 	}
 
-	st.LinksHash = LinksHash(compiled.Identity.Links)
+	if !incomplete {
+		lh := LinksHash(compiled.Identity.Links)
+		if mineProjects {
+			st.ProjectsLinksHash = lh
+		}
+		if mineProblems {
+			st.ProblemsLinksHash = lh
+		}
+		if st.ProjectsLinksHash == lh && st.ProblemsLinksHash == lh {
+			st.LinksHash = lh
+		}
+	}
 	return res, nil
 }
 
-func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, authors []string, id domain.Identity, st *State) (candidate ProblemCandidate, scanned, skipped int, unchanged bool, warnings []string, err error) {
+func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, authors []string, id domain.Identity, st *State) (candidate ProblemCandidate, scanned, skipped int, unchanged, partialFail bool, warnings []string, err error) {
 	owner, repoName, ok := splitRepoSlug(repo.FullName)
 	if !ok {
-		return ProblemCandidate{}, 0, 0, false, nil, domain.NewError(domain.ErrKindValidationFailed, "miner.mineRepoCommits", fmt.Sprintf("invalid repo slug %q", repo.FullName), domain.ErrValidationFailed)
+		return ProblemCandidate{}, 0, 0, false, false, nil, domain.NewError(domain.ErrKindValidationFailed, "miner.mineRepoCommits", fmt.Sprintf("invalid repo slug %q", repo.FullName), domain.ErrValidationFailed)
 	}
 	u := fmt.Sprintf("%s/repos/%s/%s/commits?per_page=%d", m.opts.GitHubAPIBase, url.PathEscape(owner), url.PathEscape(repoName), maxCommitsPerRepo)
 	// Only push author filtering server-side when exactly one non-org handle matches the owner;
@@ -604,19 +659,19 @@ func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, authors []stri
 	}
 	raw, _, _, err := m.getJSON(ctx, u, "", m.opts.GitHubToken, "")
 	if err != nil {
-		return ProblemCandidate{}, 0, 0, false, nil, err
+		return ProblemCandidate{}, 0, 0, false, false, nil, err
 	}
 	var commits []ghCommitSummary
 	if err := json.Unmarshal(raw, &commits); err != nil {
-		return ProblemCandidate{}, 0, 0, false, nil, fmt.Errorf("decode commits: %w", err)
+		return ProblemCandidate{}, 0, 0, false, false, nil, fmt.Errorf("decode commits: %w", err)
 	}
 	if len(commits) == 0 {
-		return ProblemCandidate{}, 0, 0, true, nil, nil
+		return ProblemCandidate{}, 0, 0, true, false, nil, nil
 	}
 
 	lastSHA := st.LastCommitSHA[repo.FullName]
 	if lastSHA != "" && commits[0].SHA == lastSHA {
-		return ProblemCandidate{}, 0, 0, true, nil, nil
+		return ProblemCandidate{}, 0, 0, true, false, nil, nil
 	}
 
 	newestSHA := commits[0].SHA
@@ -680,7 +735,7 @@ func (m *Miner) mineRepoCommits(ctx context.Context, repo ghRepo, authors []stri
 			candidate.NewestSHA = newestSHA
 		}
 	}
-	return candidate, scanned, skipped, false, warnings, nil
+	return candidate, scanned, skipped, false, holdCursor, warnings, nil
 }
 
 func commitMatchesIdentity(c ghCommitSummary, authors []string, id domain.Identity) bool {
@@ -1089,13 +1144,23 @@ func hasCriticalTag(tags []string) bool {
 func isLowSignalRepo(r ghRepo, readme string) (bool, string) {
 	lowerName := strings.ToLower(strings.TrimSpace(r.Name))
 	lowerDesc := strings.ToLower(strings.TrimSpace(r.Description))
-	for _, pat := range []string{"dotfile", ".dotfiles", "hello-world", "helloworld", "playground", "sandbox", "scratchpad", "cheat-sheet", "cheatsheet", "roadmap", "awesome-", "useful-scripts", "study-notes", "my-notes", "interview-prep", "leetcode", "advent-of-code", "tutorial", "-tuto", "-demo", "test-repo", "example-repo", "config-files", "nvim-config"} {
+	for _, pat := range []string{
+		"dotfile", ".dotfiles", ".github", "hello-world", "helloworld", "playground", "sandbox",
+		"scratchpad", "cheat-sheet", "cheatsheet", "roadmap", "awesome-", "useful-scripts",
+		"study-notes", "my-notes", "notes-", "interview-prep", "leetcode", "advent-of-code",
+		"tutorial", "-tuto", "-demo", "demo-", "test-repo", "example-repo", "config-files",
+		"nvim-config", "homework", "assignment", "bootcamp", "boilerplate", "starter-", "-starter",
+		"learning-", "practice-", "course-", "-course",
+	} {
 		if strings.Contains(lowerName, pat) {
 			return true, "low-signal repo name (" + pat + ")"
 		}
 	}
 	if r.Stargazers == 0 && r.Size > 0 && r.Size < 15 && len(readme) < 400 {
 		return true, fmt.Sprintf("tiny repo (%d KB, 0 stars)", r.Size)
+	}
+	if r.Stargazers == 0 && r.Size > 0 && r.Size < 30 && strings.TrimSpace(r.Description) == "" && len(r.Topics) == 0 && len(strings.TrimSpace(readme)) < 120 {
+		return true, fmt.Sprintf("undocumented small repo (%d KB, 0 stars)", r.Size)
 	}
 	if strings.TrimSpace(r.Language) == "" && len(r.Topics) == 0 && r.Stargazers == 0 && strings.Contains(lowerDesc, "notes") {
 		return true, "notes-only repo with no primary language"
@@ -1315,20 +1380,43 @@ func buildSolvedProblem(repo ghRepo, detail ghCommitDetail, tags []string) domai
 	}
 }
 
-func (m *Miner) finalizeProjects(ctx context.Context, projects []MinedProject, st *State) ([]MinedProject, []string) {
+type projectFinalization struct {
+	kept     []MinedProject
+	rejected []domain.ProudProject
+	warnings []string
+	// retry reports that some candidates still need AI review on a later run.
+	retry bool
+}
+
+func (m *Miner) finalizeProjects(ctx context.Context, projects []MinedProject, st *State) projectFinalization {
 	logRun := applog.FromContext(ctx)
+	var fin projectFinalization
 	out := make([]MinedProject, len(projects))
 	copy(out, projects)
 	dropped := make([]bool, len(projects))
+	reject := func(i int, reason string) {
+		dropped[i] = true
+		fin.rejected = append(fin.rejected, projects[i].Project)
+		logRun.Info("project_mine", "AI rejected low-value project", map[string]any{"project": projects[i].Project.Title, "reason": reason})
+	}
 	var pending []MinedProject
 	pendingIndexes := make([]int, 0, len(projects))
 	for i, project := range projects {
 		hash := projectEvidenceHash(project)
-		key := projectAnalysisCacheKey(project.Project.ID, hash)
-		if cached, ok := st.ProjectAnalysisCache[key]; ok && cached.EvidenceHash == hash {
+		key := projectAnalysisCacheKey(project.Project.ID)
+		cached, ok := st.ProjectAnalysisCache[key]
+		if !ok {
+			// Legacy cache compatibility ("id:hash") before switching to per-ID keys.
+			if legacy, legacyOK := st.ProjectAnalysisCache[project.Project.ID+":"+hash]; legacyOK {
+				cached = legacy
+				ok = true
+				st.ProjectAnalysisCache[key] = legacy
+				delete(st.ProjectAnalysisCache, project.Project.ID+":"+hash)
+			}
+		}
+		if ok && cached.EvidenceHash == hash {
 			if cached.Analysis.Keep != nil && !*cached.Analysis.Keep {
-				dropped[i] = true
-				logRun.Info("project_mine", "cached AI rejection for project", map[string]any{"project": project.Project.Title, "reason": cached.Analysis.RejectReason})
+				reject(i, cached.Analysis.RejectReason)
 				continue
 			}
 			if finalized, err := applyProjectAnalyses([]MinedProject{project}, []ProjectAnalysis{cached.Analysis}); err == nil {
@@ -1349,59 +1437,96 @@ func (m *Miner) finalizeProjects(ctx context.Context, projects []MinedProject, s
 		return kept
 	}
 	if len(pending) == 0 {
-		return compact(), nil
+		fin.kept = compact()
+		return fin
 	}
 	if m.opts.Analyzer == nil {
-		return compact(), []string{"AI project finalization unavailable; deterministic repository summaries were retained"}
+		fin.kept = compact()
+		fin.warnings = append(fin.warnings, "AI project finalization unavailable; deterministic repository summaries were retained")
+		return fin
 	}
-	candidates := make([]ProjectCandidate, 0, len(pending))
-	for _, project := range pending {
-		candidates = append(candidates, ProjectCandidate(project))
-	}
-	analyses, err := m.opts.Analyzer.FinalizeProjects(ctx, candidates)
-	if err != nil {
-		logRun.Warn("project_mine", "AI project finalization failed", map[string]any{"error": err.Error()})
-		return compact(), []string{fmt.Sprintf("AI project finalization failed; deterministic repository summaries were retained: %v", err)}
-	}
-	ordered, err := orderProjectAnalyses(candidates, analyses)
-	if err != nil {
-		return compact(), []string{fmt.Sprintf("AI project finalization returned invalid evidence; deterministic repository summaries were retained: %v", err)}
-	}
-	finalized, err := applyProjectAnalyses(pending, ordered)
-	if err != nil {
-		return compact(), []string{fmt.Sprintf("AI project finalization failed validation; deterministic repository summaries were retained: %v", err)}
-	}
-	if len(finalized) != len(pendingIndexes) {
-		return compact(), []string{"AI project finalization returned an inconsistent result count; deterministic repository summaries were retained"}
-	}
-	for i, project := range finalized {
-		origIdx := pendingIndexes[i]
-		hash := projectEvidenceHash(pending[i])
-		key := projectAnalysisCacheKey(project.Project.ID, hash)
-		st.ProjectAnalysisCache[key] = ProjectAnalysisCacheEntry{EvidenceHash: hash, Analysis: ordered[i]}
-		if ordered[i].Keep != nil && !*ordered[i].Keep {
-			dropped[origIdx] = true
-			logRun.Info("project_mine", "AI rejected low-value project", map[string]any{"project": project.Project.Title, "reason": ordered[i].RejectReason})
+	// Review in bounded batches so an AI error on a later batch does not discard
+	// earlier batches that already succeeded and can be cached immediately.
+	const projectBatchSize = 8
+	for start := 0; start < len(pending); start += projectBatchSize {
+		if ctx.Err() != nil {
+			for _, idx := range pendingIndexes[start:] {
+				dropped[idx] = true
+			}
+			fin.retry = true
+			break
+		}
+		end := min(start+projectBatchSize, len(pending))
+		batchPending := pending[start:end]
+		batchIndexes := pendingIndexes[start:end]
+		deferBatch := func(warning string) {
+			for _, idx := range batchIndexes {
+				dropped[idx] = true
+			}
+			fin.retry = true
+			fin.warnings = append(fin.warnings, warning)
+		}
+		candidates := make([]ProjectCandidate, 0, len(batchPending))
+		for _, project := range batchPending {
+			candidates = append(candidates, ProjectCandidate(project))
+		}
+		analyses, err := m.opts.Analyzer.FinalizeProjects(ctx, candidates)
+		if err != nil {
+			logRun.Warn("project_mine", "AI project finalization failed", map[string]any{"error": err.Error()})
+			deferBatch(fmt.Sprintf("AI project review failed; %d unreviewed project(s) will be retried on the next mine: %v", len(batchPending), err))
 			continue
 		}
-		out[origIdx] = project
+		ordered, err := orderProjectAnalyses(candidates, analyses)
+		if err != nil {
+			deferBatch(fmt.Sprintf("AI project review returned mismatched results; %d project(s) will be retried on the next mine: %v", len(batchPending), err))
+			continue
+		}
+		finalized, err := applyProjectAnalyses(batchPending, ordered)
+		if err != nil || len(finalized) != len(batchIndexes) {
+			if err == nil {
+				err = fmt.Errorf("got %d results for %d projects", len(finalized), len(batchIndexes))
+			}
+			deferBatch(fmt.Sprintf("AI project review failed validation; %d project(s) will be retried on the next mine: %v", len(batchPending), err))
+			continue
+		}
+		for i, project := range finalized {
+			origIdx := batchIndexes[i]
+			hash := projectEvidenceHash(batchPending[i])
+			key := projectAnalysisCacheKey(project.Project.ID)
+			st.ProjectAnalysisCache[key] = ProjectAnalysisCacheEntry{EvidenceHash: hash, Analysis: ordered[i]}
+			if ordered[i].Keep != nil && !*ordered[i].Keep {
+				reject(origIdx, ordered[i].RejectReason)
+				continue
+			}
+			out[origIdx] = project
+		}
 	}
-	return compact(), nil
+	fin.kept = compact()
+	return fin
 }
 
 func projectEvidenceHash(project MinedProject) string {
+	// Exclude volatile lines (Last pushed / Stars / SizeKB) so routine pushes or
+	// star changes do not thrash the AI project analysis cache.
+	stableLines := make([]string, 0, 8)
+	for _, line := range strings.Split(project.Evidence, "\n") {
+		if strings.HasPrefix(line, "Last pushed:") || strings.HasPrefix(line, "Stars:") {
+			continue
+		}
+		stableLines = append(stableLines, line)
+	}
 	payload, err := json.Marshal(struct {
 		Project  domain.ProudProject `json:"project"`
 		Evidence string              `json:"evidence"`
-	}{Project: project.Project, Evidence: project.Evidence})
+	}{Project: project.Project, Evidence: strings.Join(stableLines, "\n")})
 	if err != nil {
 		return ""
 	}
 	return compute.HashBLAKE3Hex(payload)
 }
 
-func projectAnalysisCacheKey(id, evidenceHash string) string {
-	return id + ":" + evidenceHash
+func projectAnalysisCacheKey(id string) string {
+	return id
 }
 
 func orderProjectAnalyses(candidates []ProjectCandidate, analyses []ProjectAnalysis) ([]ProjectAnalysis, error) {
@@ -1446,14 +1571,11 @@ func applyProjectAnalyses(candidates []MinedProject, analyses []ProjectAnalysis)
 		if summary := cleanAIText(analysis.Summary, 600); summary != "" {
 			project.Summary = summary
 		}
-		if highlights := cleanAIList(analysis.ArchitectureHighlights, 6, 240); len(highlights) > 0 {
-			project.ArchitectureHighlights = highlights
-		}
-		if impact := cleanAIList(analysis.ImpactMetrics, 6, 240); len(impact) > 0 {
-			project.ImpactMetrics = impact
-		}
+		project.ArchitectureHighlights = cleanAIList(analysis.ArchitectureHighlights, 6, 240)
+		project.ImpactMetrics = cleanAIList(analysis.ImpactMetrics, 6, 240)
 		out[i] = candidate
 		out[i].Project = project
+		out[i].Analyzed = true
 	}
 	return out, nil
 }

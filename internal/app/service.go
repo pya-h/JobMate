@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -11,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/pya-h/JobMate/internal/ai/provider"
 	"github.com/pya-h/JobMate/internal/ai/router"
 	"github.com/pya-h/JobMate/internal/browser/cdp"
 	"github.com/pya-h/JobMate/internal/config"
@@ -166,6 +168,16 @@ type Options struct {
 	DisableWebSearch bool
 }
 
+type poolKey struct {
+	dsn      string
+	maxConns int32
+}
+
+type cachedPoolEntry struct {
+	store      ports.Store
+	lastPingAt time.Time
+}
+
 type Service struct {
 	mu                 sync.RWMutex
 	workspacesRoot     string
@@ -180,14 +192,13 @@ type Service struct {
 	disableWebSearch   bool
 	searchCache        *cachedSearchRouter
 
-	poolMu         sync.Mutex
-	cachedStore    ports.Store
-	cachedDSN      string
-	cachedMaxConns int32
-	lastPingAt     time.Time
+	poolMu      sync.Mutex
+	cachedPools map[poolKey]*cachedPoolEntry
 
-	aiSharedMu sync.Mutex
-	aiShared   map[string]*router.SharedState
+	aiSharedMu   sync.Mutex
+	aiShared     map[string]*router.SharedState
+	aiAPIClient  *http.Client
+	aiStreamHTTP *http.Client
 
 	auditCacheMu sync.Mutex
 	auditCache   map[string]cachedAuditEntry
@@ -224,20 +235,20 @@ func NewService(opts Options) *Service {
 		disableWebSearch:   opts.DisableWebSearch,
 		aiShared:           make(map[string]*router.SharedState),
 		auditCache:         make(map[string]cachedAuditEntry),
+		cachedPools:        make(map[poolKey]*cachedPoolEntry),
 	}
 }
 
-// Close releases the shared PostgreSQL pool and idle HTTP connections cached by the service.
+// Close releases the shared PostgreSQL pools and idle HTTP connections cached by the service.
 func (s *Service) Close() {
 	s.poolMu.Lock()
-	st := s.cachedStore
-	s.cachedStore = nil
-	s.cachedDSN = ""
-	s.cachedMaxConns = 0
-	s.lastPingAt = time.Time{}
+	pools := s.cachedPools
+	s.cachedPools = make(map[poolKey]*cachedPoolEntry)
 	s.poolMu.Unlock()
-	if st != nil {
-		st.Close()
+	for _, entry := range pools {
+		if entry != nil && entry.store != nil {
+			entry.store.Close()
+		}
 	}
 	s.mu.Lock()
 	sc := s.searchCache
@@ -246,6 +257,27 @@ func (s *Service) Close() {
 	if sc != nil && sc.router != nil {
 		sc.router.Close()
 	}
+	s.aiSharedMu.Lock()
+	apiC := s.aiAPIClient
+	streamC := s.aiStreamHTTP
+	s.aiAPIClient = nil
+	s.aiStreamHTTP = nil
+	s.aiSharedMu.Unlock()
+	if apiC != nil {
+		apiC.CloseIdleConnections()
+	}
+	if streamC != nil && streamC != apiC {
+		streamC.CloseIdleConnections()
+	}
+}
+
+func (s *Service) sharedAIHTTPClients() (apiClient, streamClient *http.Client) {
+	s.aiSharedMu.Lock()
+	defer s.aiSharedMu.Unlock()
+	if s.aiAPIClient == nil || s.aiStreamHTTP == nil {
+		s.aiAPIClient, s.aiStreamHTTP = provider.NewSharedClients()
+	}
+	return s.aiAPIClient, s.aiStreamHTTP
 }
 
 func (s *Service) getAISharedState(userSlug string) *router.SharedState {
@@ -619,30 +651,33 @@ func (s *Service) openStoreIfAvailable(ctx context.Context, cfg config.Config) (
 
 	s.poolMu.Lock()
 	defer s.poolMu.Unlock()
-
-	if s.cachedStore != nil && s.cachedDSN == dsn && s.cachedMaxConns == cfg.Database.MaxConns {
-		if time.Since(s.lastPingAt) < 30*time.Second {
-			return s.cachedStore, false, DBHealthOK, nil
+	if s.cachedPools == nil {
+		s.cachedPools = make(map[poolKey]*cachedPoolEntry)
+	}
+	key := poolKey{dsn: dsn, maxConns: cfg.Database.MaxConns}
+	if entry, ok := s.cachedPools[key]; ok && entry != nil && entry.store != nil {
+		if time.Since(entry.lastPingAt) < 30*time.Second {
+			return entry.store, false, DBHealthOK, nil
 		}
-		if err := s.cachedStore.Ping(ctx); err == nil {
-			s.lastPingAt = time.Now()
-			return s.cachedStore, false, DBHealthOK, nil
+		// Ping with an independent timeout so a single canceled HTTP request
+		// never tears down a shared pool used by concurrent background ops.
+		pingCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		err := entry.store.Ping(pingCtx)
+		cancel()
+		if err == nil {
+			entry.lastPingAt = time.Now()
+			return entry.store, false, DBHealthOK, nil
 		}
-		s.cachedStore.Close()
-		s.cachedStore = nil
-	} else if s.cachedStore != nil {
-		s.cachedStore.Close()
-		s.cachedStore = nil
+		return nil, false, DBHealthUnreachable, fmt.Errorf("ping cached store: %w", err)
 	}
 
-	st, err := s.storeFactory(ctx, dsn, cfg.Database.MaxConns)
+	openCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	st, err := s.storeFactory(openCtx, dsn, cfg.Database.MaxConns)
 	if err != nil {
 		return nil, false, DBHealthUnreachable, err
 	}
-	s.cachedStore = st
-	s.cachedDSN = dsn
-	s.cachedMaxConns = cfg.Database.MaxConns
-	s.lastPingAt = time.Now()
+	s.cachedPools[key] = &cachedPoolEntry{store: st, lastPingAt: time.Now()}
 	return st, false, DBHealthOK, nil
 }
 

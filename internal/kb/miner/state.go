@@ -16,6 +16,8 @@ const stateFileName = "miner_state.json"
 // processes new or modified repositories and commits.
 type State struct {
 	LinksHash            string                               `json:"links_hash"`
+	ProjectsLinksHash    string                               `json:"projects_links_hash,omitempty"`
+	ProblemsLinksHash    string                               `json:"problems_links_hash,omitempty"`
 	RepoETags            map[string]string                    `json:"repo_etags,omitempty"`
 	ReadmeCache          map[string]string                    `json:"readme_cache,omitempty"`
 	RepoCache            map[string][]ghRepo                  `json:"repo_cache,omitempty"`

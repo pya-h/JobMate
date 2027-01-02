@@ -258,6 +258,7 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 			s.emitWarning("collect", ws.UserSlug, fmt.Sprintf("recompile after profile sync: %v", cErr))
 		} else {
 			res = res2
+			syncKBFinalizeStateAfterProfileSync(ws.StateDir, res.Compiled)
 		}
 	}
 
@@ -372,7 +373,9 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 		}
 	}
 
-	if allowAutoMine && !res.WarmLoad && miner.HasLinks(res.Compiled.Identity.Links) {
+	// The links hash is only saved after a complete mine, so an unchanged KB
+	// still retries mining that previously failed on network or AI errors.
+	if allowAutoMine && miner.HasLinks(res.Compiled.Identity.Links) {
 		if err := ctx.Err(); err != nil {
 			return summary, fmt.Errorf("collect canceled: %w", err)
 		}
@@ -380,11 +383,11 @@ func (s *Service) collectKBWithStore(ctx context.Context, userSlug string, allow
 		if mErr != nil {
 			logRun.Warn("auto_mine", "load miner state failed; skipping auto-mine", map[string]any{"error": mErr.Error()})
 		} else if mst.LinksHash != miner.LinksHash(res.Compiled.Identity.Links) {
-			logRun.Info("auto_mine", "identity links changed; starting portfolio mining", nil)
+			logRun.Info("auto_mine", "portfolio links not fully mined yet; starting portfolio mining", nil)
 			s.emitEvent(Event{
 				Kind:      EventProgress,
 				Stage:     "collect",
-				Message:   "Identity links changed; mining portfolio repositories...",
+				Message:   "Mining portfolio repositories for your profile links...",
 				UserSlug:  ws.UserSlug,
 				Timestamp: time.Now().UTC(),
 				Data:      map[string]any{"phase": "auto_mine", "current": 4, "total": 5},
@@ -470,6 +473,47 @@ func (s *Service) ListKBFiles(ctx context.Context, userSlug string) ([]KBFileInf
 		})
 	}
 	return out, nil
+}
+
+type KBFileContent struct {
+	Path      string `json:"path"`
+	SizeBytes int    `json:"size_bytes"`
+	Content   string `json:"content"`
+	Truncated bool   `json:"truncated,omitempty"`
+}
+
+// ReadKBFile reads a single KB source document confined strictly to ws.KBDir.
+func (s *Service) ReadKBFile(ctx context.Context, userSlug, relPath string) (KBFileContent, error) {
+	ws, _, err := s.resolveUserAndConfig(userSlug)
+	if err != nil {
+		return KBFileContent{}, err
+	}
+	clean := strings.TrimSpace(filepath.ToSlash(relPath))
+	if clean == "" {
+		return KBFileContent{}, domain.NewError(domain.ErrKindValidationFailed, "app.ReadKBFile", "path is required", domain.ErrValidationFailed)
+	}
+	rawFiles, _, err := kb.WalkKBFilesContext(ctx, ws.KBDir)
+	if err != nil {
+		return KBFileContent{}, fmt.Errorf("list kb files: %w", err)
+	}
+	const maxPreviewBytes = 128 * 1024
+	for _, f := range rawFiles {
+		if f.RelPath == clean {
+			text := string(f.Content)
+			truncated := false
+			if len(text) > maxPreviewBytes {
+				text = text[:maxPreviewBytes]
+				truncated = true
+			}
+			return KBFileContent{
+				Path:      f.RelPath,
+				SizeBytes: len(f.Content),
+				Content:   text,
+				Truncated: truncated,
+			}, nil
+		}
+	}
+	return KBFileContent{}, domain.NewError(domain.ErrKindNotFound, "app.ReadKBFile", fmt.Sprintf("kb file %q not found", clean), domain.ErrNotFound)
 }
 
 func (s *Service) LintKB(ctx context.Context, userSlug string) (kb.LintReport, error) {

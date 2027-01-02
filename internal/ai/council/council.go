@@ -45,13 +45,16 @@ func Run(ctx context.Context, spec Spec, req provider.GenerateRequest) (Result, 
 		return Result{}, domain.NewError(domain.ErrKindValidationFailed, "council.Run", "at least one proposer required", domain.ErrValidationFailed)
 	}
 
+	proposerReq := req
+	proposerReq.OnStream = nil
+
 	proposals := make([]Proposal, len(spec.Proposers))
 	var wg sync.WaitGroup
 	for i, p := range spec.Proposers {
 		wg.Add(1)
 		go func(idx int, prov provider.Provider) {
 			defer wg.Done()
-			resp, err := prov.Generate(ctx, req)
+			resp, err := prov.Generate(ctx, proposerReq)
 			if err != nil {
 				proposals[idx] = Proposal{Provider: prov.Name(), Error: err.Error(), Valid: false}
 				return
@@ -72,6 +75,10 @@ func Run(ctx context.Context, spec Spec, req provider.GenerateRequest) (Result, 
 		}(i, p)
 	}
 	wg.Wait()
+
+	if err := ctx.Err(); err != nil {
+		return Result{Proposals: proposals}, fmt.Errorf("council canceled: %w", err)
+	}
 
 	valid := make([]Proposal, 0, len(proposals))
 	for _, p := range proposals {
@@ -125,6 +132,7 @@ func Run(ctx context.Context, spec Spec, req provider.GenerateRequest) (Result, 
 		JSONSchema:  req.JSONSchema,
 		MaxTokens:   req.MaxTokens,
 		Temperature: req.Temperature,
+		OnStream:    req.OnStream,
 	})
 	if err != nil {
 		return Result{Proposals: proposals}, fmt.Errorf("council judge failed: %w", err)

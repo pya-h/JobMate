@@ -715,3 +715,26 @@ func TestGroqOversizedRequestSkippedProactively(t *testing.T) {
 		t.Fatalf("unexpected provider=%s groqCalls=%d", resp.Provider, pGroq.calls)
 	}
 }
+
+func TestTokenBucketMinuteBoundaryDoesNotCorruptNextWindow(t *testing.T) {
+	t0 := time.Date(2026, 6, 1, 12, 0, 55, 0, time.UTC)
+	t1 := time.Date(2026, 6, 1, 12, 1, 5, 0, time.UTC)
+	b := router.NewTokenBucket(router.ProviderLimits{RPM: 2, TPM: 1000, RPD: 10}, t0)
+
+	slot0, _, _, ok := b.TryReserveSlot(t0, 500)
+	if !ok {
+		t.Fatal("expected first reservation to succeed")
+	}
+	// Next minute: reserve 1 request (400 tokens), then late refund/actual from t0 must NOT touch t1.
+	_, _, _, ok = b.TryReserveSlot(t1, 400)
+	if !ok {
+		t.Fatal("expected reservation in new minute to succeed")
+	}
+	b.RefundSlot(t1, slot0, 500, true)
+	b.RecordActualSlot(t1, slot0, 900, 500)
+
+	// In t1, 400 tokens and 1 req are still used; reserving 700 tokens (>600 remaining) must reject.
+	if wait, _, ok := b.TryReserve(t1, 700); ok || wait <= 0 {
+		t.Fatalf("expected t1 TPM window to remain intact (400 used), got ok=%t wait=%v", ok, wait)
+	}
+}

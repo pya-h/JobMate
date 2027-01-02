@@ -74,8 +74,16 @@ func decodeJSONBody[T any](w http.ResponseWriter, r *http.Request) (T, bool) {
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if s.cfg.AuthToken != "" && !bearerMatches(r.Header.Get("Authorization"), s.cfg.AuthToken) {
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok":            true,
+			"auth_required": true,
+		})
+		return
+	}
+	user := s.userSlug(r)
 	s.runMu.Lock()
-	activeRun := s.activeRun
+	_, activeRun := s.activeRuns[user]
 	s.runMu.Unlock()
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":                true,
@@ -85,7 +93,7 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"is_loopback":       IsLoopbackHost(s.cfg.Host),
 		"log_level":         s.svc.LogLevel(),
 		"active_run":        activeRun,
-		"active_operations": s.listOps(s.userSlug(r)),
+		"active_operations": s.listOps(user),
 		"time":              time.Now().UTC(),
 	})
 }
@@ -120,6 +128,10 @@ func (s *Server) handleCancelOperation(w http.ResponseWriter, r *http.Request) {
 	user := s.userSlug(r)
 	cancelled := s.cancelOps(user, strings.TrimSpace(body.OpID), strings.TrimSpace(body.Operation), body.All)
 	for _, op := range cancelled {
+		// Async operations emit their own terminal cancelled event when their goroutine exits.
+		if op.async {
+			continue
+		}
 		s.hub.Emit(app.Event{
 			Kind:      app.EventWarning,
 			Stage:     op.Stage,
@@ -140,18 +152,18 @@ func (s *Server) handleAgentStop(w http.ResponseWriter, r *http.Request) {
 	user := s.userSlug(r)
 	cancelled := s.cancelOps(user, "", "", true)
 	s.runMu.Lock()
-	runCancel := s.runCancel
+	runCancel := s.activeRuns[user]
 	s.runMu.Unlock()
 	if runCancel != nil {
 		runCancel()
 	}
 	s.hub.Emit(app.Event{
-		Kind:      app.EventAgentError,
+		Kind:      app.EventProgress,
 		Stage:     "agent",
 		Message:   "Stopped by user",
 		UserSlug:  user,
 		Timestamp: time.Now().UTC(),
-		Data:      map[string]any{"error_kind": "cancelled", "error": "Stopped by user", "stopped_ops": len(cancelled)},
+		Data:      map[string]any{"phase": "stopped", "stopped_ops": len(cancelled)},
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"stopped":         true,
@@ -302,9 +314,9 @@ func (s *Server) handleResetProviderQuota(w http.ResponseWriter, r *http.Request
 }
 
 func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
+	user := s.userSlug(r)
 	s.runMu.Lock()
-	active := s.activeRun
-	cancel := s.runCancel
+	cancel, active := s.activeRuns[user]
 	s.runMu.Unlock()
 	if !active || cancel == nil {
 		writeJSON(w, http.StatusOK, map[string]any{
@@ -318,8 +330,9 @@ func (s *Server) handleCancelRun(w http.ResponseWriter, r *http.Request) {
 		Kind:      app.EventWarning,
 		Stage:     "run",
 		Message:   "batch run cancelled by user",
-		UserSlug:  s.userSlug(r),
+		UserSlug:  user,
 		Timestamp: time.Now().UTC(),
+		Data:      map[string]any{"phase": "cancelled", "operation": "run"},
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"cancelled": true,
@@ -385,9 +398,26 @@ func (s *Server) handleGetLogRun(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, detail)
 }
 
+// Background operation budgets. AI-backed steps allow up to a few minutes per
+// model attempt, so mining, collection (which may auto-mine), and batch runs
+// need far longer than pure HTTP polling. Users can still cancel at any time.
+const (
+	collectOpTimeout     = 30 * time.Minute
+	miningOpTimeout      = 30 * time.Minute
+	discoverOpTimeout    = 20 * time.Minute
+	discoverWebOpTimeout = 10 * time.Minute
+	evaluateOpTimeout    = 20 * time.Minute
+	runOpTimeout         = 60 * time.Minute
+)
+
 func (s *Server) startAsyncOp(w http.ResponseWriter, r *http.Request, op, stage, user string, timeout time.Duration, fn func(context.Context) error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), timeout)
-	opID := s.registerOp(op, stage, user, cancel)
+	opID, regErr := s.registerOp(op, stage, user, true, cancel)
+	if regErr != nil {
+		cancel()
+		writeError(w, http.StatusConflict, "op_in_progress", regErr.Error())
+		return
+	}
 	s.runWG.Add(1)
 	go func() {
 		defer s.runWG.Done()
@@ -420,7 +450,10 @@ func (s *Server) startAsyncOp(w http.ResponseWriter, r *http.Request, op, stage,
 
 func (s *Server) withTrackedOp(parent context.Context, op, stage, user string) (context.Context, func()) {
 	ctx, cancel := context.WithCancel(parent)
-	opID := s.registerOp(op, stage, user, cancel)
+	opID, regErr := s.registerOp(op, stage, user, false, cancel)
+	if regErr != nil {
+		opID = ""
+	}
 	return ctx, func() {
 		s.unregisterOp(opID)
 		cancel()
@@ -500,7 +533,7 @@ func (s *Server) handleKBCollect(w http.ResponseWriter, r *http.Request) {
 	}
 	user := s.userSlug(r)
 	if body.Async {
-		s.startAsyncOp(w, r, "collect", "collect", user, 12*time.Minute, func(ctx context.Context) error {
+		s.startAsyncOp(w, r, "collect", "collect", user, collectOpTimeout, func(ctx context.Context) error {
 			_, err := s.svc.CollectKB(ctx, user)
 			if err != nil {
 				return fmt.Errorf("collect kb: %w", err)
@@ -535,6 +568,20 @@ func (s *Server) handleKBListFiles(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"files": files})
+}
+
+func (s *Server) handleKBReadFile(w http.ResponseWriter, r *http.Request) {
+	relPath := strings.TrimSpace(r.URL.Query().Get("path"))
+	if relPath == "" {
+		writeError(w, http.StatusBadRequest, "missing_path", "path query parameter is required")
+		return
+	}
+	file, err := s.svc.ReadKBFile(r.Context(), s.userSlug(r), relPath)
+	if err != nil {
+		writeDomainError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, file)
 }
 
 func (s *Server) handleKBIdentitySummary(w http.ResponseWriter, r *http.Request) {
@@ -720,7 +767,7 @@ func (s *Server) handleKBUploadZip(w http.ResponseWriter, r *http.Request) {
 	}()
 	if _, err := io.Copy(tmp, src); err != nil {
 		if cErr := tmp.Close(); cErr != nil {
-			return
+			err = errors.Join(err, cErr)
 		}
 		if isMaxBytesErr(err) {
 			writeError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "upload exceeds maximum allowed size")
@@ -816,7 +863,7 @@ func (s *Server) handleMinePortfolio(w http.ResponseWriter, r *http.Request) {
 	}
 	user := s.userSlug(r)
 	if body.Async {
-		s.startAsyncOp(w, r, "portfolio_mine", "mining", user, 5*time.Minute, func(ctx context.Context) error {
+		s.startAsyncOp(w, r, "portfolio_mine", "mining", user, miningOpTimeout, func(ctx context.Context) error {
 			sum, err := s.svc.MinePortfolio(ctx, user, mineProj, mineProb)
 			if err != nil {
 				return fmt.Errorf("mine portfolio: %w", err)
@@ -824,26 +871,40 @@ func (s *Server) handleMinePortfolio(w http.ResponseWriter, r *http.Request) {
 			s.hub.Emit(app.Event{
 				Kind:      app.EventProgress,
 				Stage:     "mining",
-				Message:   fmt.Sprintf("mining done: %d projects, %d problems added", sum.ProjectsAdded, sum.ProblemsAdded),
+				Message:   mineDoneMessage(sum),
 				UserSlug:  user,
 				Timestamp: time.Now().UTC(),
 				Data: map[string]any{
-					"phase":          "done",
-					"projects_added": sum.ProjectsAdded,
-					"problems_added": sum.ProblemsAdded,
-					"warnings":       len(sum.Warnings),
+					"phase":            "done",
+					"projects_added":   sum.ProjectsAdded,
+					"problems_added":   sum.ProblemsAdded,
+					"projects_removed": sum.ProjectsRemoved,
+					"warnings":         len(sum.Warnings),
 				},
 			})
 			return nil
 		})
 		return
 	}
-	sum, err := s.svc.MinePortfolio(r.Context(), user, mineProj, mineProb)
+	ctx, done := s.withTrackedOp(r.Context(), "portfolio_mine", "mining", user)
+	defer done()
+	sum, err := s.svc.MinePortfolio(ctx, user, mineProj, mineProb)
 	if err != nil {
 		writeDomainError(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sum)
+}
+
+func mineDoneMessage(sum app.MineSummary) string {
+	msg := fmt.Sprintf("mining done: %d projects, %d problems added", sum.ProjectsAdded, sum.ProblemsAdded)
+	if sum.ProjectsRemoved > 0 {
+		msg += fmt.Sprintf(", %d low-value projects removed", sum.ProjectsRemoved)
+	}
+	if n := len(sum.Warnings); n > 0 {
+		msg += fmt.Sprintf(" (%d warnings, see Live Log)", n)
+	}
+	return msg
 }
 
 func (s *Server) handleListProjects(w http.ResponseWriter, r *http.Request) {
@@ -1107,7 +1168,9 @@ func (s *Server) handleTestSource(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "missing_id_or_url", "source id_or_url is required")
 		return
 	}
-	res, err := s.svc.TestSource(r.Context(), s.userSlug(r), strings.TrimSpace(body.IDOrURL))
+	ctx, done := s.withTrackedOp(r.Context(), "source_test", "discover", s.userSlug(r))
+	defer done()
+	res, err := s.svc.TestSource(ctx, s.userSlug(r), strings.TrimSpace(body.IDOrURL))
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1134,7 +1197,7 @@ func (s *Server) handleDiscoverWeb(w http.ResponseWriter, r *http.Request) {
 		MaxCandidates: body.MaxCandidates,
 	}
 	if body.Async {
-		s.startAsyncOp(w, r, "discover_web", "discover", user, 5*time.Minute, func(ctx context.Context) error {
+		s.startAsyncOp(w, r, "discover_web", "discover", user, discoverWebOpTimeout, func(ctx context.Context) error {
 			rep, err := s.svc.DiscoverWebSources(ctx, user, opts)
 			if err != nil {
 				return fmt.Errorf("discover web sources: %w", err)
@@ -1158,7 +1221,9 @@ func (s *Server) handleDiscoverWeb(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	rep, err := s.svc.DiscoverWebSources(r.Context(), user, opts)
+	ctx, done := s.withTrackedOp(r.Context(), "discover_web", "discover", user)
+	defer done()
+	rep, err := s.svc.DiscoverWebSources(ctx, user, opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1209,7 +1274,7 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		Force:      body.Force,
 	}
 	if body.Async {
-		s.startAsyncOp(w, r, "discover", "discover", user, 5*time.Minute, func(ctx context.Context) error {
+		s.startAsyncOp(w, r, "discover", "discover", user, discoverOpTimeout, func(ctx context.Context) error {
 			if _, err := s.svc.DiscoverJobs(ctx, user, opts); err != nil {
 				return fmt.Errorf("discover jobs: %w", err)
 			}
@@ -1217,7 +1282,9 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	res, err := s.svc.DiscoverJobs(r.Context(), user, opts)
+	ctx, done := s.withTrackedOp(r.Context(), "discover", "discover", user)
+	defer done()
+	res, err := s.svc.DiscoverJobs(ctx, user, opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1238,7 +1305,7 @@ func (s *Server) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 		Limit: body.Limit,
 	}
 	if body.Async {
-		s.startAsyncOp(w, r, "evaluate", "evaluate", user, 5*time.Minute, func(ctx context.Context) error {
+		s.startAsyncOp(w, r, "evaluate", "evaluate", user, evaluateOpTimeout, func(ctx context.Context) error {
 			if _, err := s.svc.EvaluateJobs(ctx, user, opts); err != nil {
 				return fmt.Errorf("evaluate jobs: %w", err)
 			}
@@ -1246,7 +1313,9 @@ func (s *Server) handleEvaluate(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	res, err := s.svc.EvaluateJobs(r.Context(), user, opts)
+	ctx, done := s.withTrackedOp(r.Context(), "evaluate", "evaluate", user)
+	defer done()
+	res, err := s.svc.EvaluateJobs(ctx, user, opts)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1350,6 +1419,7 @@ func (s *Server) handleResearchCompany(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleInspectForm(w http.ResponseWriter, r *http.Request) {
 	body, ok := decodeJSONBody[struct {
 		URL          string `json:"url"`
+		JobID        string `json:"job_id"`
 		ForceRefresh bool   `json:"force_refresh"`
 		CanaryOnly   bool   `json:"canary_only"`
 		NoBrowser    bool   `json:"no_browser"`
@@ -1364,6 +1434,7 @@ func (s *Server) handleInspectForm(w http.ResponseWriter, r *http.Request) {
 	ctx, done := s.withTrackedOp(r.Context(), "form_inspect", "form_inspect", s.userSlug(r))
 	defer done()
 	res, err := s.svc.InspectForm(ctx, s.userSlug(r), strings.TrimSpace(body.URL), app.FormInspectOptions{
+		JobID:        strings.TrimSpace(body.JobID),
 		ForceRefresh: body.ForceRefresh,
 		CanaryOnly:   body.CanaryOnly,
 		NoBrowser:    body.NoBrowser,
@@ -1403,9 +1474,10 @@ func (s *Server) handleProcessJob(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 	body, ok := decodeJSONBody[struct {
-		ApplyMode  string `json:"apply_mode"`
-		Unattended *bool  `json:"unattended"`
-		Async      bool   `json:"async"`
+		ApplyMode  string   `json:"apply_mode"`
+		URLs       []string `json:"urls"`
+		Unattended *bool    `json:"unattended"`
+		Async      bool     `json:"async"`
 	}](w, r)
 	if !ok {
 		return
@@ -1440,26 +1512,41 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 	if body.Unattended != nil {
 		unattended = *body.Unattended
 	}
+	var targets []app.BatchTarget
+	for _, rawURL := range body.URLs {
+		if u := strings.TrimSpace(rawURL); u != "" {
+			targets = append(targets, app.BatchTarget{ApplyURL: u})
+		}
+	}
 	opts := app.RunBatchOptions{
+		Targets:    targets,
 		Unattended: unattended,
 		ApplyMode:  mode,
 		Events:     s.hub,
 	}
 
 	s.runMu.Lock()
-	if s.activeRun {
+	if _, running := s.activeRuns[user]; running {
 		s.runMu.Unlock()
-		writeError(w, http.StatusConflict, "run_in_progress", "a batch run is already executing")
+		writeError(w, http.StatusConflict, "run_in_progress", "a batch run is already executing for this workspace")
 		return
 	}
 	baseCtx := r.Context()
 	if body.Async {
 		baseCtx = context.WithoutCancel(baseCtx)
 	}
-	ctx, cancel := context.WithTimeout(baseCtx, 15*time.Minute)
-	opID := s.registerOp("run", "run", user, cancel)
-	s.activeRun = true
-	s.runCancel = cancel
+	ctx, cancel := context.WithTimeout(baseCtx, runOpTimeout)
+	opID, regErr := s.registerOp("run", "run", user, body.Async, cancel)
+	if regErr != nil {
+		s.runMu.Unlock()
+		cancel()
+		writeError(w, http.StatusConflict, "run_in_progress", regErr.Error())
+		return
+	}
+	if s.activeRuns == nil {
+		s.activeRuns = make(map[string]context.CancelFunc)
+	}
+	s.activeRuns[user] = cancel
 	s.runWG.Add(1)
 	s.runMu.Unlock()
 
@@ -1467,8 +1554,7 @@ func (s *Server) handleRunBatch(w http.ResponseWriter, r *http.Request) {
 		s.unregisterOp(opID)
 		cancel()
 		s.runMu.Lock()
-		s.activeRun = false
-		s.runCancel = nil
+		delete(s.activeRuns, user)
 		s.runMu.Unlock()
 		s.runWG.Done()
 	}
@@ -1526,8 +1612,10 @@ func (s *Server) handleGetBundle(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleAuditBundle(w http.ResponseWriter, r *http.Request) {
+	ctx, done := s.withTrackedOp(r.Context(), "audit", "deliverables", s.userSlug(r))
+	defer done()
 	offline := r.URL.Query().Get("offline_links") != "0"
-	res, err := s.svc.AuditDeliverable(r.Context(), s.userSlug(r), r.PathValue("slug"), app.AuditOptions{
+	res, err := s.svc.AuditDeliverable(ctx, s.userSlug(r), r.PathValue("slug"), app.AuditOptions{
 		OfflineLinks: offline,
 	})
 	if err != nil {
@@ -1548,7 +1636,9 @@ func (s *Server) handleApproveBundle(w http.ResponseWriter, r *http.Request) {
 	if body.Approve != nil {
 		approve = *body.Approve
 	}
-	out, err := s.svc.ApproveApplication(r.Context(), s.userSlug(r), r.PathValue("slug"), approve, nil)
+	ctx, done := s.withTrackedOp(r.Context(), "approve", "deliverables", s.userSlug(r))
+	defer done()
+	out, err := s.svc.ApproveApplication(ctx, s.userSlug(r), r.PathValue("slug"), approve, nil)
 	if err != nil {
 		writeDomainError(w, err)
 		return
@@ -1591,7 +1681,9 @@ func (s *Server) handleSaveBundleAnswers(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleGeneratePrep(w http.ResponseWriter, r *http.Request) {
-	res, err := s.svc.GeneratePrep(r.Context(), s.userSlug(r), r.PathValue("slug"))
+	ctx, done := s.withTrackedOp(r.Context(), "prep", "deliverables", s.userSlug(r))
+	defer done()
+	res, err := s.svc.GeneratePrep(ctx, s.userSlug(r), r.PathValue("slug"))
 	if err != nil {
 		writeDomainError(w, err)
 		return

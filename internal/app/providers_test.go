@@ -78,4 +78,20 @@ func TestBuildProvidersOpenCodeModeFromEnv(t *testing.T) {
 			t.Fatalf("expected skipped provider with invalid OPENCODE_MODE reason, got provs=%d infos=%+v", len(provs), infos)
 		}
 	})
+
+	t.Run("explicitly disabled cloud provider stays disabled even when API key is set", func(t *testing.T) {
+		cfg := config.Default()
+		gr := cfg.AI.Providers["groq"]
+		gr.Enabled = false
+		gr.Disabled = true
+		cfg.AI.Providers = map[string]config.ProviderConfig{"groq": gr}
+		svc := NewService(Options{Getenv: envFn(map[string]string{
+			"GROQ_API_KEY": "gsk_test_key",
+		}), DisableWebSearch: true})
+		defer svc.Close()
+		provs, infos, _ := svc.BuildProviders(cfg)
+		if len(provs) != 0 || len(infos) != 1 || infos[0].Active {
+			t.Fatalf("expected disabled groq provider to stay inactive even with key, got provs=%d infos=%+v", len(provs), infos)
+		}
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -138,6 +139,7 @@ type SourcesConfig struct {
 
 type ProviderConfig struct {
 	Enabled          bool     `toml:"enabled"`
+	Disabled         bool     `toml:"disabled,omitempty"`
 	BaseURL          string   `toml:"base_url"`
 	ServeURL         string   `toml:"serve_url"`
 	Mode             string   `toml:"mode"`
@@ -640,7 +642,7 @@ func (c Config) Validate() error {
 	if c.Schedule.DigestTime != "" && !digestTimeRE.MatchString(c.Schedule.DigestTime) {
 		return invalid("schedule.digest_time", c.Schedule.DigestTime)
 	}
-	if err := checkStrataPortConflict(c.AI.Providers); err != nil {
+	if err := checkLocalPortConflicts(c.AI.Providers, c.AI.Custom); err != nil {
 		return err
 	}
 	// Reject accidental inline secrets where env-var names are expected.
@@ -724,27 +726,55 @@ var (
 	digestTimeRE      = regexp.MustCompile(`^(?:[01]\d|2[0-3]):[0-5]\d$`)
 )
 
-func checkStrataPortConflict(providers map[string]ProviderConfig) error {
-	strata, hasStrata := providers["strata"]
-	if !hasStrata || !strata.Enabled {
-		return nil
-	}
-	strataKey := normalizedLoopbackHostPort(strata.BaseURL)
-	if strataKey == "" {
-		return nil
-	}
-	for _, name := range []string{"llama_cpp", "llamacpp", "llama-server"} {
-		other, ok := providers[name]
-		if !ok || !other.Enabled {
-			continue
+func checkLocalPortConflicts(providers map[string]ProviderConfig, customs []CustomProviderConfig) error {
+	seen := make(map[string]string)
+	register := func(label, rawURL string) error {
+		key := normalizedLoopbackHostPort(rawURL)
+		if key == "" || !strings.HasPrefix(key, "127.0.0.1:") {
+			return nil
 		}
-		if normalizedLoopbackHostPort(other.BaseURL) == strataKey {
+		if prev, exists := seen[key]; exists {
 			return domain.NewError(
 				domain.ErrKindValidationFailed,
 				"config.Validate",
-				fmt.Sprintf("ai.providers.%s shares loopback endpoint %s with strata", name, strataKey),
+				fmt.Sprintf("%s shares loopback endpoint %s with %s", label, key, prev),
 				domain.ErrValidationFailed,
 			)
+		}
+		seen[key] = label
+		return nil
+	}
+	names := make([]string, 0, len(providers))
+	for name := range providers {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	for _, name := range names {
+		p := providers[name]
+		if !p.Enabled || p.Disabled {
+			continue
+		}
+		if p.BaseURL != "" {
+			if err := register("ai.providers."+name, p.BaseURL); err != nil {
+				return err
+			}
+		}
+		if name == "opencode" && p.ServeURL != "" && strings.ToLower(strings.TrimSpace(p.Mode)) != "zen_http" {
+			if err := register("ai.providers."+name+".serve_url", p.ServeURL); err != nil {
+				return err
+			}
+		}
+	}
+	for i, c := range customs {
+		if !c.Enabled || c.BaseURL == "" {
+			continue
+		}
+		label := fmt.Sprintf("ai.custom[%d]", i)
+		if c.Name != "" {
+			label = "ai.custom." + c.Name
+		}
+		if err := register(label, c.BaseURL); err != nil {
+			return err
 		}
 	}
 	return nil

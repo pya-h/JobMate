@@ -55,7 +55,8 @@ var starterIdentityValues = map[string]string{
 // KB collection uses this to treat placeholders as unset so real data can
 // replace them, while values the user actually wrote are preserved.
 func IsStarterIdentityValue(key, value string) bool {
-	placeholder, ok := starterIdentityValues[strings.ToLower(strings.TrimSpace(key))]
+	normKey := strings.ReplaceAll(strings.ToLower(strings.TrimSpace(key)), "_", " ")
+	placeholder, ok := starterIdentityValues[normKey]
 	if !ok {
 		return false
 	}

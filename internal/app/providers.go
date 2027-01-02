@@ -56,11 +56,14 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 	}
 	sort.Strings(names)
 
+	apiClient, streamClient := s.sharedAIHTTPClients()
 	for _, name := range names {
 		pc := cfg.AI.Providers[name]
 		local := name == "strata" || name == "ollama" || ((name == "lmstudio" || name == "vllm" || name == "llama_cpp" || name == "llamacpp" || name == "llama-server") && isLoopbackURL(pc.BaseURL))
 		if pc.BaseURL != "" {
 			endpoints[name] = pc.BaseURL
+		} else if name == "opencode" && pc.ServeURL != "" {
+			endpoints[name] = pc.ServeURL
 		}
 
 		apiKey := ""
@@ -72,7 +75,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			accountID, _ = config.ResolveSecret(pc.AccountIDEnv, s.getenv)
 		}
 
-		enabled := pc.Enabled || apiKey != ""
+		enabled := !pc.Disabled && (pc.Enabled || apiKey != "")
 		envOpenCodeMode := ""
 		pcMode := strings.ToLower(strings.TrimSpace(pc.Mode))
 		if name == "opencode" {
@@ -81,7 +84,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 				switch envOpenCodeMode {
 				case "zen_http", "serve", "run_cli":
 					pcMode = envOpenCodeMode
-					if envOpenCodeMode == "serve" || envOpenCodeMode == "run_cli" {
+					if !pc.Disabled && (envOpenCodeMode == "serve" || envOpenCodeMode == "run_cli") {
 						enabled = true
 					}
 				default:
@@ -96,7 +99,7 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 					continue
 				}
 			}
-			if pcMode == "serve" && pc.Enabled {
+			if !pc.Disabled && pcMode == "serve" && pc.Enabled {
 				enabled = true
 			}
 		}
@@ -116,7 +119,11 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			ConfiguredModels: configuredModels,
 		}
 		if !enabled {
-			pi.SkippedReason = "disabled or API key env unset"
+			if pc.Disabled {
+				pi.SkippedReason = "disabled in config"
+			} else {
+				pi.SkippedReason = "disabled or API key env unset"
+			}
 			info = append(info, pi)
 			continue
 		}
@@ -210,6 +217,8 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 			Dialect:          dialect,
 			ExtraModels:      extraModels,
 			MaxInFlight:      pc.MaxInFlight,
+			HTTPClient:       apiClient,
+			StreamClient:     streamClient,
 		}))
 		pi.Active = true
 		info = append(info, pi)
@@ -234,10 +243,12 @@ func (s *Service) BuildProviders(cfg config.Config) ([]provider.Provider, []Prov
 		}
 		apiKey, _ := config.ResolveSecret(c.APIKeyEnv, s.getenv)
 		active = append(active, provider.NewOpenAICompat(provider.OpenAICompatConfig{
-			Name:    c.Name,
-			BaseURL: c.BaseURL,
-			APIKey:  apiKey,
-			Local:   local,
+			Name:         c.Name,
+			BaseURL:      c.BaseURL,
+			APIKey:       apiKey,
+			Local:        local,
+			HTTPClient:   apiClient,
+			StreamClient: streamClient,
 		}))
 		info = append(info, ProviderInfo{Name: c.Name, Local: local, Active: true, CostTier: "custom"})
 	}
@@ -836,6 +847,7 @@ func (s *Service) SetProviderEnabled(ctx context.Context, userSlug, providerName
 			return domain.NewError(domain.ErrKindNotFound, "app.SetProviderEnabled", fmt.Sprintf("unknown provider %q", name), domain.ErrNotFound)
 		}
 		pc.Enabled = enabled
+		pc.Disabled = !enabled
 		cfgL.AI.Providers[name] = pc
 		if err := cfgL.Validate(); err != nil {
 			return fmt.Errorf("invalid config after toggling provider: %w", err)

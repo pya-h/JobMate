@@ -335,6 +335,9 @@ func (r *Run) log(lvl Level, stage, msg string, err error, fields map[string]any
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
+	if r.finished {
+		return
+	}
 	switch lvl {
 	case LevelDebug:
 		r.meta.DebugCount++
@@ -345,7 +348,7 @@ func (r *Run) log(lvl Level, stage, msg string, err error, fields map[string]any
 	case LevelError:
 		r.meta.ErrorCount++
 	}
-	if lvl < r.minLevel || r.finished || r.file == nil || r.bytesOut >= maxLogFileBytes {
+	if lvl < r.minLevel || r.file == nil || r.bytesOut >= maxLogFileBytes {
 		return
 	}
 	r.seq++
@@ -450,7 +453,12 @@ func loadIndexUnlocked(logsDir string) ([]RunMeta, error) {
 	}
 	var runs []RunMeta
 	if uErr := json.Unmarshal(raw, &runs); uErr != nil {
-		return nil, fmt.Errorf("decode log index: %w", uErr)
+		// Quarantine corrupted index so future runs can keep logging cleanly.
+		corruptDst := fmt.Sprintf("%s.corrupt.%d", path, time.Now().UTC().UnixNano())
+		if rErr := os.Rename(path, corruptDst); rErr != nil {
+			return nil, fmt.Errorf("quarantine corrupt log index (%w): %w", uErr, rErr)
+		}
+		return []RunMeta{}, nil //nolint:nilerr // intentional recovery after quarantining corrupt index.json
 	}
 	return runs, nil
 }
@@ -516,12 +524,12 @@ func upsertIndex(logsDir string, meta RunMeta) error {
 		return runs[i].StartedAt.After(runs[j].StartedAt)
 	})
 
-	// Prune oldest entries beyond per-category and total caps.
+	// Prune oldest finished entries beyond per-category and total caps; never evict active running entries.
 	catCount := make(map[string]int)
 	kept := make([]RunMeta, 0, min(len(runs), maxTotalRuns))
 	var evicted []string
 	for _, r := range runs {
-		if len(kept) >= maxTotalRuns || catCount[r.Category] >= maxRunsPerCat {
+		if r.Status != "running" && (len(kept) >= maxTotalRuns || catCount[r.Category] >= maxRunsPerCat) {
 			if r.LogFile != "" {
 				evicted = append(evicted, r.LogFile)
 			}
@@ -715,6 +723,9 @@ func ReadRun(logsDir, runID, minLevel, stage, query string, limit int) (RunDetai
 		if len(entries) < limit {
 			entries = append(entries, ent)
 		}
+	}
+	if scErr := sc.Err(); scErr != nil {
+		return RunDetail{}, fmt.Errorf("scan log file: %w", scErr)
 	}
 	return RunDetail{
 		Meta:         meta,

@@ -3,6 +3,7 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,6 +34,7 @@ type MineSummary struct {
 	UserSlug         string   `json:"user_slug"`
 	ProjectsAdded    int      `json:"projects_added"`
 	ProblemsAdded    int      `json:"problems_added"`
+	ProjectsRemoved  int      `json:"projects_removed,omitempty"`
 	ReposChecked     int      `json:"repos_checked"`
 	ReposNotModified int      `json:"repos_not_modified"`
 	CommitsScanned   int      `json:"commits_scanned"`
@@ -191,12 +193,22 @@ func (s *Service) MinePortfolio(ctx context.Context, userSlug string, mineProjec
 	if dbErr != nil {
 		logRun.Warn("mining", "postgres sync skipped", map[string]any{"error": dbErr.Error()})
 		s.emitWarning("miner", ws.UserSlug, fmt.Sprintf("postgres sync skipped: %v", dbErr))
-		sum, mErr := s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+		var sum MineSummary
+		mErr := s.withWorkspaceLock(ctx, nil, 0, ws.UserSlug, func() error {
+			var err error
+			sum, err = s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+			return err
+		})
 		logRun.Finish(mErr, fmt.Sprintf("projects=%d problems=%d warnings=%d", sum.ProjectsAdded, sum.ProblemsAdded, len(sum.Warnings)))
 		return sum, mErr
 	}
 	if st == nil {
-		sum, mErr := s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+		var sum MineSummary
+		mErr := s.withWorkspaceLock(ctx, nil, 0, ws.UserSlug, func() error {
+			var err error
+			sum, err = s.minePortfolioInternal(ctx, userSlug, mineProjects, mineProblems, nil, 0)
+			return err
+		})
 		logRun.Finish(mErr, fmt.Sprintf("projects=%d problems=%d warnings=%d", sum.ProjectsAdded, sum.ProblemsAdded, len(sum.Warnings)))
 		return sum, mErr
 	}
@@ -270,9 +282,23 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 		},
 	})
 
-	mRes, err := m.Mine(ctx, compiledRes.Compiled, &mst, mineProjects, mineProblems)
-	if err != nil {
-		return MineSummary{}, fmt.Errorf("mine portfolio: %w", err)
+	mRes, mineErr := m.Mine(ctx, compiledRes.Compiled, &mst, mineProjects, mineProblems)
+	canceled := mineErr != nil && (errors.Is(mineErr, context.Canceled) || errors.Is(mineErr, context.DeadlineExceeded))
+	if mineErr != nil && !canceled {
+		return MineSummary{}, fmt.Errorf("mine portfolio: %w", mineErr)
+	}
+	if canceled && len(mRes.Projects) == 0 && len(mRes.Problems) == 0 && len(mRes.RejectedProjects) == 0 {
+		// Still persist any cached repo/AI state accumulated before cancellation.
+		if sErr := miner.SaveState(ws.StateDir, mst); sErr != nil {
+			applog.FromContext(ctx).Warn("mining", "save partial miner state on cancel failed", map[string]any{"error": sErr.Error()})
+		}
+		return MineSummary{}, fmt.Errorf("mine portfolio: %w", mineErr)
+	}
+	persistCtx := ctx
+	if canceled {
+		var cancelPersist context.CancelFunc
+		persistCtx, cancelPersist = context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancelPersist()
 	}
 
 	sum := MineSummary{
@@ -288,7 +314,11 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 	savedProjects := make([]domain.ProudProject, 0, len(mRes.Projects))
 	etags := make(map[string]string, len(mRes.Projects))
 	for _, mp := range mRes.Projects {
-		saved, changed, err := kb.UpsertProudProjectFile(ws.KBDir, mp.Project)
+		upsert := kb.UpsertProudProjectFile
+		if mp.Analyzed {
+			upsert = kb.UpsertReviewedProudProjectFile
+		}
+		saved, changed, err := upsert(ws.KBDir, mp.Project)
 		if err != nil {
 			return sum, fmt.Errorf("save mined project %s: %w", mp.Project.Title, err)
 		}
@@ -310,10 +340,20 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 		}
 	}
 
+	var removedProjectIDs []string
+	for _, rp := range mRes.RejectedProjects {
+		removedIDs, err := kb.RemoveAutoMinedProjectFile(ws.KBDir, rp)
+		if err != nil {
+			return sum, fmt.Errorf("drop rejected project %s: %w", rp.Title, err)
+		}
+		removedProjectIDs = append(removedProjectIDs, removedIDs...)
+		sum.ProjectsRemoved += len(removedIDs)
+	}
+
 	recompiledWithDB := false
-	if sum.ProjectsAdded > 0 || sum.ProblemsAdded > 0 {
+	if sum.ProjectsAdded > 0 || sum.ProblemsAdded > 0 || sum.ProjectsRemoved > 0 {
 		// Recompile without re-triggering recursive auto-mining.
-		if _, err := s.collectKBWithStore(ctx, ws.UserSlug, false, false, st, userID, true); err != nil {
+		if _, err := s.collectKBWithStore(persistCtx, ws.UserSlug, false, false, st, userID, true); err != nil {
 			return sum, err
 		}
 		recompiledWithDB = st != nil
@@ -322,7 +362,7 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 	owned := false
 	if st == nil {
 		var dbErr error
-		st, owned, _, dbErr = s.openStoreIfAvailable(ctx, cfg)
+		st, owned, _, dbErr = s.openStoreIfAvailable(persistCtx, cfg)
 		if dbErr != nil {
 			sum.Warnings = append(sum.Warnings, fmt.Sprintf("postgres sync skipped: %v", dbErr))
 			st = nil
@@ -334,7 +374,7 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 		}
 		if ps, ok := st.(ports.PortfolioStore); ok {
 			if userID == 0 {
-				user, uErr := st.EnsureUser(ctx, ws.UserSlug)
+				user, uErr := st.EnsureUser(persistCtx, ws.UserSlug)
 				if uErr != nil {
 					return sum, fmt.Errorf("ensure user for mining sync: %w", uErr)
 				}
@@ -346,14 +386,19 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 					continue
 				}
 				// Persist saved (not raw mp.Project) so user-confirmed edits stay intact.
-				if err := ps.UpsertProudProject(ctx, userID, sp, etags[sp.ID]); err != nil {
+				if err := ps.UpsertProudProject(persistCtx, userID, sp, etags[sp.ID]); err != nil {
 					return sum, fmt.Errorf("upsert mined project: %w", err)
 				}
 			}
 			if !recompiledWithDB {
 				for _, sp := range savedProblems {
-					if err := ps.UpsertSolvedProblem(ctx, userID, sp); err != nil {
+					if err := ps.UpsertSolvedProblem(persistCtx, userID, sp); err != nil {
 						return sum, fmt.Errorf("upsert mined problem: %w", err)
+					}
+				}
+				for _, rid := range removedProjectIDs {
+					if _, err := ps.DeleteProudProject(persistCtx, userID, rid); err != nil {
+						return sum, fmt.Errorf("delete rejected project %s: %w", rid, err)
 					}
 				}
 			}
@@ -368,6 +413,9 @@ func (s *Service) minePortfolioInternal(ctx context.Context, userSlug string, mi
 	for _, w := range sum.Warnings {
 		applog.FromContext(ctx).Warn("mining", w, nil)
 		s.emitWarning("miner", ws.UserSlug, w)
+	}
+	if canceled {
+		return sum, fmt.Errorf("mine portfolio: %w", mineErr)
 	}
 	return sum, nil
 }

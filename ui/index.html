@@ -66,10 +66,12 @@
         <select id="workspace-select" class="select select-sm" aria-label="Select workspace">
           <option value="default">default</option>
         </select>
-        <div class="inline-row">
+        <div class="ws-switcher-create">
           <input id="user-slug-input" class="input input-sm" type="text" value="default" placeholder="new-workspace">
-          <button id="user-apply-btn" class="btn btn-sm" type="button">Switch</button>
-          <button id="btn-new-workspace" class="btn btn-sm btn-primary" type="button" title="Initialize a new independent workspace">+ Init</button>
+          <div class="inline-row">
+            <button id="user-apply-btn" class="btn btn-sm flex-1" type="button">Switch</button>
+            <button id="btn-new-workspace" class="btn btn-sm btn-primary flex-1" type="button" title="Initialize a new independent workspace">+ Init</button>
+          </div>
         </div>
         <div class="sse-status" id="sse-status">
           <span class="status-dot off" id="sse-dot"></span>
@@ -119,6 +121,7 @@
           <div id="onboarding-steps" class="onboarding-steps"></div>
         </div>
         <div class="kpi-grid" id="status-kpis"></div>
+        <div id="workspace-doctor-strip" class="preflight-strip hidden" aria-label="Workspace health diagnostics"></div>
 
         <div class="subtab-bar" id="workspace-subtabs" role="tablist" aria-label="Workspace sections">
           <button class="subtab active" id="ws-tab-kb" data-ws-tab="kb" type="button" role="tab" aria-selected="true" aria-controls="ws-panel-kb">KB &amp; Uploads</button>
@@ -130,7 +133,7 @@
 
         <!-- Sub-tab: KB & Uploads -->
         <div class="ws-panel active" id="ws-panel-kb" role="tabpanel" aria-labelledby="ws-tab-kb" data-ws-panel="kb">
-          <div class="card">
+          <div class="card" data-collapsible="ws-kb-sync">
             <div class="card-head">
               <h2>Knowledge Base &amp; Sync</h2>
               <div class="btn-group">
@@ -140,21 +143,25 @@
                 <button class="btn btn-sm btn-primary" id="btn-collect-kb" type="button">Collect</button>
                 <button class="btn btn-sm" id="btn-lint-kb" type="button">Lint</button>
                 <button class="btn btn-sm" id="btn-import-kb" type="button">Import CSV/JSON</button>
-                <button class="btn btn-sm btn-danger" id="btn-reset-kb" type="button">Reset Cache</button>
+                <button class="btn btn-sm btn-danger" id="btn-reset-kb" type="button" title="Clear compiled KB cache and AI/mining state">Reset Cache</button>
+                <button class="btn btn-sm btn-danger" id="btn-wipe-kb" type="button" title="Wipe all KB files and reset to clean state (asks for confirmation)">Wipe KB</button>
               </div>
             </div>
             <div id="kb-progress" class="inline-progress hidden" aria-live="polite">
               <div class="inline-progress-meta">
                 <span id="kb-progress-label">Collecting knowledge base...</span>
-                <span id="kb-progress-pct" class="muted small"></span>
+                <div class="inline-row">
+                  <span id="kb-progress-pct" class="muted small"></span>
+                  <button class="progress-dismiss-btn hidden" id="kb-progress-dismiss" type="button" aria-label="Dismiss progress">&times;</button>
+                </div>
               </div>
-              <div class="inline-progress-track"><div id="kb-progress-fill" class="inline-progress-fill"></div></div>
+              <progress id="kb-progress-fill" class="inline-progress-bar" max="100" value="0"></progress>
             </div>
             <div id="kb-lint-output" class="output-box muted">Run Collect or Lint to check KB readiness.</div>
 
             <div class="divider"></div>
             <div class="inline-row space-between wrap">
-              <h3>KB Documents</h3>
+              <h3>KB Documents <span class="muted small">(click a file to preview)</span></h3>
               <div class="inline-row">
                 <input id="kb-files-search" class="input input-sm" type="search" placeholder="Filter KB files...">
                 <span class="muted small" id="kb-files-count">0 files</span>
@@ -220,7 +227,13 @@
               <div id="add-fact-result" class="output-box muted">Routed target will appear here.</div>
 
               <div class="divider"></div>
-              <h3>Pending Questions</h3>
+              <div class="inline-row space-between wrap">
+                <h3>Questions &amp; Q&amp;A History</h3>
+                <div class="segmented segmented-sm" id="questions-filter-group" role="group" aria-label="Question filter">
+                  <button type="button" data-q-scope="open" class="active">Open</button>
+                  <button type="button" data-q-scope="all">All</button>
+                </div>
+              </div>
               <div id="pending-questions-list" class="stack-list"></div>
             </div>
           </div>
@@ -228,10 +241,12 @@
 
         <!-- Sub-tab: Projects & Problems -->
         <div class="ws-panel" id="ws-panel-portfolio" role="tabpanel" aria-labelledby="ws-tab-portfolio" data-ws-panel="portfolio">
-          <div class="card">
+          <div class="card" data-collapsible="ws-portfolio">
             <div class="card-head">
               <h2>Proud Projects &amp; Complex Problems</h2>
-              <div class="btn-group">
+              <div class="inline-row wrap">
+                <label class="checkbox-label small"><input type="checkbox" id="mine-opt-projects" checked> Projects</label>
+                <label class="checkbox-label small"><input type="checkbox" id="mine-opt-problems" checked> Problems</label>
                 <button class="btn btn-sm btn-danger hidden" id="btn-cancel-mine" type="button">Cancel Mining</button>
                 <button class="btn btn-primary" id="btn-mine-now" type="button">Mine Now</button>
               </div>
@@ -239,35 +254,50 @@
             <div id="mine-progress" class="inline-progress hidden" aria-live="polite">
               <div class="inline-progress-meta">
                 <span id="mine-progress-label">Mining repositories...</span>
-                <span id="mine-progress-pct" class="muted small"></span>
+                <div class="inline-row">
+                  <span id="mine-progress-pct" class="muted small"></span>
+                  <button class="progress-dismiss-btn hidden" id="mine-progress-dismiss" type="button" aria-label="Dismiss progress">&times;</button>
+                </div>
               </div>
-              <div class="inline-progress-track"><div id="mine-progress-fill" class="inline-progress-fill"></div></div>
+              <progress id="mine-progress-fill" class="inline-progress-bar" max="100" value="0"></progress>
             </div>
             <div id="mine-result" class="output-box muted hidden"></div>
 
             <div class="card-grid two-col">
               <div>
-                <h3>Proud Projects</h3>
-                <form id="project-form" class="mini-form">
-                  <input class="input input-sm" name="title" placeholder="Project title" required>
-                  <input class="input input-sm" name="repo_url" placeholder="Repo URL (optional)">
-                  <input class="input input-sm" name="stack" placeholder="Stack comma-separated">
-                  <textarea class="textarea textarea-sm" name="summary" rows="2" placeholder="Concise summary"></textarea>
-                  <button class="btn btn-sm btn-primary" type="submit">Add Project</button>
-                </form>
+                <div class="inline-row space-between">
+                  <h3>Proud Projects</h3>
+                  <span id="projects-count-badge" class="badge info">0</span>
+                </div>
+                <details class="add-item-drawer">
+                  <summary class="btn btn-sm">+ Add Project Manually</summary>
+                  <form id="project-form" class="mini-form mt-8">
+                    <input class="input input-sm" name="title" placeholder="Project title" required>
+                    <input class="input input-sm" name="repo_url" placeholder="Repo URL (optional)">
+                    <input class="input input-sm" name="stack" placeholder="Stack comma-separated">
+                    <textarea class="textarea textarea-sm" name="summary" rows="2" placeholder="Concise summary"></textarea>
+                    <button class="btn btn-sm btn-primary" type="submit">Add Project</button>
+                  </form>
+                </details>
                 <div id="projects-list" class="stack-list"></div>
               </div>
 
               <div>
-                <h3>Complex Problems</h3>
-                <form id="problem-form" class="mini-form">
-                  <input class="input input-sm" name="title" placeholder="Problem title" required>
-                  <input class="input input-sm" name="symptom" placeholder="Symptom">
-                  <input class="input input-sm" name="root_cause" placeholder="Root cause">
-                  <textarea class="textarea textarea-sm" name="solution" rows="2" placeholder="Solution &amp; tradeoffs"></textarea>
-                  <input class="input input-sm" name="impact" placeholder="Impact">
-                  <button class="btn btn-sm btn-primary" type="submit">Add Problem</button>
-                </form>
+                <div class="inline-row space-between">
+                  <h3>Complex Problems</h3>
+                  <span id="problems-count-badge" class="badge info">0</span>
+                </div>
+                <details class="add-item-drawer">
+                  <summary class="btn btn-sm">+ Add Problem Manually</summary>
+                  <form id="problem-form" class="mini-form mt-8">
+                    <input class="input input-sm" name="title" placeholder="Problem title" required>
+                    <input class="input input-sm" name="symptom" placeholder="Symptom">
+                    <input class="input input-sm" name="root_cause" placeholder="Root cause">
+                    <textarea class="textarea textarea-sm" name="solution" rows="2" placeholder="Solution &amp; tradeoffs"></textarea>
+                    <input class="input input-sm" name="impact" placeholder="Impact">
+                    <button class="btn btn-sm btn-primary" type="submit">Add Problem</button>
+                  </form>
+                </details>
                 <div id="problems-list" class="stack-list"></div>
               </div>
             </div>
@@ -290,7 +320,7 @@
             <div class="table-wrap">
               <table class="data-table">
                 <thead>
-                  <tr><th>Provider</th><th>Kind</th><th>Status</th><th>Detail</th><th>Toggle</th></tr>
+                  <tr><th>Provider</th><th>Kind</th><th>Status</th><th>Quota &amp; Detail</th><th>Actions</th></tr>
                 </thead>
                 <tbody id="providers-tbody"></tbody>
               </table>
@@ -497,13 +527,14 @@
                     <input id="ws-resume-max-pages" class="input input-sm" type="number" min="1" max="4" step="1">
                   </div>
                 </div>
-                <div class="inline-row wrap" style="margin-top:8px;">
+                <div class="inline-row wrap mt-8">
                   <label class="checkbox-label"><input type="checkbox" id="ws-requires-eor"> Require EOR or Contractor</label>
                   <label class="checkbox-label"><input type="checkbox" id="ws-deep-country"> Deep Country Restriction Check</label>
                   <label class="checkbox-label"><input type="checkbox" id="ws-snowball"> URL Snowballing Enabled</label>
                 </div>
               </details>
             </form>
+            <div id="ws-full-auto-warning" class="warning-banner hidden" role="status"></div>
             <div id="ws-config-path" class="muted small"></div>
             <div id="ws-settings-output" class="output-box muted hidden"></div>
           </div>
@@ -540,7 +571,7 @@
 
       <!-- VIEW 2: DISCOVER & JOBS -->
       <section class="view" id="view-discover">
-        <div class="card">
+        <div class="card" data-collapsible="disc-actions">
           <div class="card-head">
             <h2>Discovery Actions</h2>
             <div class="btn-group">
@@ -552,12 +583,24 @@
               <button class="btn" id="btn-view-digest" type="button">View Digest</button>
             </div>
           </div>
+          <details class="adv-settings-details">
+            <summary class="small muted">Discovery &amp; Evaluation Options</summary>
+            <div class="inline-row wrap mt-8">
+              <input id="discover-web-queries" class="input input-sm flex-1" type="text" placeholder="Custom web discovery queries (comma-separated, optional)">
+              <label class="checkbox-label small"><input type="checkbox" id="discover-web-prune-only"> Prune Dead Sources Only</label>
+              <input id="evaluate-limit-input" class="input input-sm narrow" type="number" min="0" step="10" placeholder="Eval limit" title="Max jobs to evaluate (0 = all)">
+            </div>
+          </details>
           <div id="discover-progress" class="inline-progress hidden" aria-live="polite">
             <div class="inline-progress-meta">
               <span id="discover-progress-label">Ready</span>
-              <span id="discover-progress-pct" class="muted small"></span>
+              <div class="inline-row">
+                <span id="discover-live-stats" class="muted small"></span>
+                <span id="discover-progress-pct" class="muted small"></span>
+                <button class="progress-dismiss-btn hidden" id="discover-progress-dismiss" type="button" aria-label="Dismiss progress">&times;</button>
+              </div>
             </div>
-            <div class="inline-progress-track"><div id="discover-progress-fill" class="inline-progress-fill"></div></div>
+            <progress id="discover-progress-fill" class="inline-progress-bar" max="100" value="0"></progress>
           </div>
           <div id="discover-output" class="output-box muted hidden"></div>
           <div id="digest-panel" class="digest-panel hidden"></div>
@@ -572,7 +615,7 @@
         </div>
 
         <div class="card-grid discover-split" id="discover-candidates-section">
-          <div class="card">
+          <div class="card" data-collapsible="disc-candidates">
             <div class="card-head">
               <h2>Candidates</h2>
               <div class="inline-row wrap">
@@ -684,15 +727,18 @@
             <div class="card-head">
               <h2>Company OSINT &amp; Form Inspector</h2>
             </div>
-            <div class="inline-row">
-              <input id="osint-company-input" class="input input-sm" type="text" placeholder="Company name (e.g. Acme Cloud)">
+            <div class="inline-row wrap">
+              <input id="osint-company-input" class="input input-sm flex-1" type="text" placeholder="Company name (e.g. Acme Cloud)">
               <label class="checkbox-label small"><input type="checkbox" id="osint-force-refresh"> Refresh</label>
+              <label class="checkbox-label small" title="Run multi-model AI Council for ambiguous country/EOR eligibility"><input type="checkbox" id="osint-ambiguous-elig"> Council</label>
               <button class="btn btn-sm btn-danger hidden" id="btn-cancel-inspector" type="button">Cancel</button>
               <button class="btn btn-sm btn-primary" id="btn-research-company" type="button">Research</button>
             </div>
-            <div class="inline-row">
-              <input id="form-inspect-url" class="input input-sm" type="url" placeholder="Application form URL...">
+            <div class="inline-row wrap">
+              <input id="form-inspect-url" class="input input-sm flex-1" type="url" placeholder="Application form URL...">
               <label class="checkbox-label small"><input type="checkbox" id="form-canary-only"> Canary only</label>
+              <label class="checkbox-label small"><input type="checkbox" id="form-no-browser"> No browser</label>
+              <label class="checkbox-label small"><input type="checkbox" id="form-force-refresh"> Refresh</label>
               <button class="btn btn-sm btn-primary" id="btn-inspect-form" type="button">Inspect Form</button>
             </div>
             <div id="inspector-tool-output" class="stack-list">
@@ -712,13 +758,13 @@
                 <span>Event Log</span>
                 <span id="sse-unread-badge" class="badge info hidden">0</span>
               </button>
-              <div class="btn-group" id="sse-filter-chips">
+              <div class="btn-group hidden" id="sse-filter-chips">
                 <button class="btn btn-sm active" data-sse-filter="all" type="button">All</button>
                 <button class="btn btn-sm" data-sse-filter="job" type="button">Jobs</button>
                 <button class="btn btn-sm" data-sse-filter="progress" type="button">Progress</button>
                 <button class="btn btn-sm" data-sse-filter="warning" type="button">Warnings</button>
               </div>
-              <button class="btn btn-sm" id="btn-sse-clear" type="button">Clear</button>
+              <button class="btn btn-sm hidden" id="btn-sse-clear" type="button">Clear</button>
               <select id="run-apply-mode" class="select select-sm">
                 <option value="prepare_only">prepare_only</option>
                 <option value="confirm_each">confirm_each</option>
@@ -736,9 +782,12 @@
           <div id="run-progress" class="inline-progress hidden" aria-live="polite">
             <div class="inline-progress-meta">
               <span id="run-progress-label">Running batch...</span>
-              <span id="run-progress-pct" class="muted small"></span>
+              <div class="inline-row">
+                <span id="run-progress-pct" class="muted small"></span>
+                <button class="progress-dismiss-btn hidden" id="run-progress-dismiss" type="button" aria-label="Dismiss progress">&times;</button>
+              </div>
             </div>
-            <div class="inline-progress-track"><div id="run-progress-fill" class="inline-progress-fill"></div></div>
+            <progress id="run-progress-fill" class="inline-progress-bar" max="100" value="0"></progress>
           </div>
           <div id="run-output" class="output-box muted hidden"></div>
           <div id="sse-log" class="log-box hidden">Waiting for pipeline events...</div>
@@ -842,10 +891,14 @@
                     <option value="">All stages</option>
                   </select>
                   <input id="logs-search-input" class="input input-sm" type="search" placeholder="Search log entries...">
+                  <button class="btn btn-sm" id="btn-logs-toggle-fields" type="button">Expand Fields</button>
                   <button class="btn btn-sm" id="btn-logs-copy-jsonl" type="button">Copy JSONL</button>
                 </div>
               </div>
-              <div id="logs-run-meta" class="muted small">Select an operation and run to inspect step-by-step entries.</div>
+              <div class="inline-row space-between wrap">
+                <div id="logs-run-meta" class="muted small">Select an operation and run to inspect step-by-step entries.</div>
+                <span id="logs-live-pill" class="badge ok hidden">Live polling</span>
+              </div>
               <div id="logs-entries-list" class="logs-entries"></div>
             </div>
           </div>
@@ -962,9 +1015,15 @@
             <div id="agent-telemetry-bar" class="agent-telemetry-bar muted small"></div>
           </div>
 
-          <div class="inline-row space-between">
+          <div class="inline-row space-between wrap">
             <span class="field-label">Live Reasoning &amp; Output</span>
-            <button id="btn-agent-clear" class="btn btn-sm" type="button">Clear</button>
+            <div class="inline-row">
+              <div class="segmented segmented-sm" id="agent-filter-tabs" role="tablist" aria-label="Agent log filter">
+                <button type="button" role="tab" data-agent-tab="working" aria-selected="false">Working (0)</button>
+                <button type="button" role="tab" data-agent-tab="all" aria-selected="true" class="active">All (0)</button>
+              </div>
+              <button id="btn-agent-clear" class="btn btn-sm" type="button">Clear</button>
+            </div>
           </div>
 
           <div id="agent-stream-list" class="agent-stream-list">
@@ -982,10 +1041,6 @@
         <div class="inline-row">
           <span class="status-dot off" id="agent-modal-dot"></span>
           <h2 id="agent-modal-title">Agent Live Monitor</h2>
-          <div class="segmented" id="agent-modal-tabs" role="tablist" aria-label="Agent log filter">
-            <button type="button" role="tab" data-agent-tab="working" aria-selected="true" class="active">Working (0)</button>
-            <button type="button" role="tab" data-agent-tab="all" aria-selected="false">All (0)</button>
-          </div>
         </div>
         <div class="btn-group">
           <button id="agent-modal-dock-btn" class="btn btn-sm" type="button">Dock to Sidebar</button>
@@ -993,6 +1048,41 @@
         </div>
       </div>
       <div id="agent-modal-body" class="agent-modal-body"></div>
+    </div>
+  </div>
+
+  <!-- KB Document Preview Modal -->
+  <div id="kb-file-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="kb-file-modal-title">
+    <div class="modal-card wide-modal-card">
+      <div class="card-head">
+        <div>
+          <h2 id="kb-file-modal-title">KB Document</h2>
+          <p id="kb-file-modal-meta" class="muted small"></p>
+        </div>
+        <div class="btn-group">
+          <button id="kb-file-copy-btn" class="btn btn-sm" type="button">Copy</button>
+          <button id="kb-file-close-btn" class="btn btn-sm" type="button">Close</button>
+        </div>
+      </div>
+      <pre id="kb-file-modal-content" class="modal-code-box"></pre>
+    </div>
+  </div>
+
+  <!-- Job Detail Modal -->
+  <div id="job-detail-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="job-detail-title">
+    <div class="modal-card wide-modal-card">
+      <div class="card-head">
+        <div>
+          <h2 id="job-detail-title">Job Details</h2>
+          <p id="job-detail-meta" class="muted small"></p>
+        </div>
+        <div class="btn-group">
+          <a id="job-detail-link" class="btn btn-sm hidden" target="_blank" rel="noopener noreferrer">Open Posting</a>
+          <button id="job-detail-tailor-btn" class="btn btn-sm btn-primary" type="button">Tailor Bundle</button>
+          <button id="job-detail-close-btn" class="btn btn-sm" type="button">Close</button>
+        </div>
+      </div>
+      <div id="job-detail-body" class="modal-scroll-body"></div>
     </div>
   </div>
 

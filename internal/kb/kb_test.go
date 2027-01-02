@@ -978,3 +978,108 @@ func TestUpsertAutoMinedMergesAdditively(t *testing.T) {
 		t.Fatalf("expected deduplicated merged tags [concurrency mutex], got %v", savedProb.Tags)
 	}
 }
+
+func TestReviewedProjectReplacesDraftAndRejectedIsRemoved(t *testing.T) {
+	kbDir := t.TempDir()
+	draft := domain.ProudProject{
+		Title:                  "Worker",
+		RepoURL:                "https://github.com/alice/worker",
+		Summary:                "A long README paragraph that was copied verbatim before any review happened at all.",
+		Stack:                  []string{"Go"},
+		ArchitectureHighlights: []string{"Installation", "Usage"},
+		Status:                 domain.ItemAutoMined,
+	}
+	if _, _, err := kb.UpsertProudProjectFile(kbDir, draft); err != nil {
+		t.Fatalf("upsert draft: %v", err)
+	}
+	reviewed := domain.ProudProject{
+		Title:                  "Worker",
+		RepoURL:                "https://github.com/alice/worker",
+		Summary:                "Queue-backed Go worker service.",
+		Stack:                  []string{"PostgreSQL"},
+		ArchitectureHighlights: []string{"Sharded job queues"},
+		Status:                 domain.ItemAutoMined,
+	}
+	saved, changed, err := kb.UpsertReviewedProudProjectFile(kbDir, reviewed)
+	if err != nil || !changed {
+		t.Fatalf("upsert reviewed: changed=%t err=%v", changed, err)
+	}
+	if saved.Summary != reviewed.Summary || len(saved.ArchitectureHighlights) != 1 || saved.ArchitectureHighlights[0] != "Sharded job queues" {
+		t.Fatalf("expected reviewed text to replace the draft, got %+v", saved)
+	}
+	if len(saved.Stack) != 2 {
+		t.Fatalf("expected stack to stay additive, got %v", saved.Stack)
+	}
+
+	confirmed := domain.ProudProject{Title: "Keeper", Summary: "User-written.", Status: domain.ItemConfirmed}
+	if _, _, err := kb.UpsertProudProjectFile(kbDir, confirmed); err != nil {
+		t.Fatalf("upsert confirmed: %v", err)
+	}
+	if removed, err := kb.RemoveAutoMinedProjectFile(kbDir, domain.ProudProject{Title: "Keeper"}); err != nil || len(removed) != 0 {
+		t.Fatalf("confirmed project must not be removed: removed=%v err=%v", removed, err)
+	}
+	if removed, err := kb.RemoveAutoMinedProjectFile(kbDir, domain.ProudProject{RepoURL: "https://github.com/alice/worker/"}); err != nil || len(removed) != 1 {
+		t.Fatalf("expected auto-mined project removal: removed=%v err=%v", removed, err)
+	}
+	items, err := kb.ReadProudProjectsFile(kbDir)
+	if err != nil || len(items) != 1 || items[0].Title != "Keeper" {
+		t.Fatalf("expected only the confirmed project to remain, got %+v err=%v", items, err)
+	}
+}
+
+func TestArchivedPortfolioStatusSurvivesCompileAndMarkdownLinkLabels(t *testing.T) {
+	kbDir := t.TempDir()
+	stateDir := t.TempDir()
+	profile := "# Profile\n\n## Identity\n- Full Name: Your Name\n- Email: alice@example.test\n\n## Links\n- Portfolio: [Alice Site](https://alice.dev)\n"
+	if err := os.WriteFile(filepath.Join(kbDir, kb.ProfileFile), []byte(profile), 0o600); err != nil {
+		t.Fatalf("write profile: %v", err)
+	}
+	if _, _, err := kb.UpsertProudProjectFile(kbDir, domain.ProudProject{
+		Title: "ArchivedTool", RepoURL: "https://github.com/org1/cli", Summary: "Old", Status: domain.ItemArchived,
+	}); err != nil {
+		t.Fatalf("upsert archived project: %v", err)
+	}
+	if _, _, err := kb.UpsertProudProjectFile(kbDir, domain.ProudProject{
+		Title: "ArchivedTool", RepoURL: "https://github.com/org2/cli", Summary: "Different repo same title", Status: domain.ItemAutoMined,
+	}); err != nil {
+		t.Fatalf("upsert distinct repo project: %v", err)
+	}
+	if _, _, err := kb.UpsertSolvedProblemFile(kbDir, domain.SolvedProblem{
+		Title: "OldBug", Symptom: "Slow", RootCause: "N+1", SolutionAndTradeoffs: "Batch", Status: domain.ItemArchived,
+	}); err != nil {
+		t.Fatalf("upsert archived problem: %v", err)
+	}
+
+	res, err := kb.Compile(context.Background(), kbDir, stateDir, nil)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	if res.Compiled.Identity.Links.Portfolio != "https://alice.dev" {
+		t.Fatalf("expected Portfolio link parsed from labeled markdown link, got %+v", res.Compiled.Identity.Links)
+	}
+	if len(res.Compiled.ProudProjects) != 2 {
+		t.Fatalf("expected 2 distinct repos with same title, got %+v", res.Compiled.ProudProjects)
+	}
+	archivedFound := false
+	for _, p := range res.Compiled.ProudProjects {
+		if p.RepoURL == "https://github.com/org1/cli" && p.Status == domain.ItemArchived {
+			archivedFound = true
+		}
+	}
+	if !archivedFound {
+		t.Fatalf("expected archived project status preserved across compile, got %+v", res.Compiled.ProudProjects)
+	}
+	if len(res.Compiled.SolvedProblems) != 1 || res.Compiled.SolvedProblems[0].Status != domain.ItemArchived {
+		t.Fatalf("expected archived problem status preserved, got %+v", res.Compiled.SolvedProblems)
+	}
+	lint := kb.Lint(res.Compiled)
+	foundPlaceholderErr := false
+	for _, e := range lint.Errors {
+		if strings.Contains(e, "starter placeholder") {
+			foundPlaceholderErr = true
+		}
+	}
+	if !foundPlaceholderErr {
+		t.Fatalf("expected Lint to flag starter 'Your Name' placeholder, got errors=%v", lint.Errors)
+	}
+}

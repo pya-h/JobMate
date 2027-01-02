@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -572,4 +573,109 @@ func containsTag(tags []string, want string) bool {
 		}
 	}
 	return false
+}
+
+type failingAnalyzer struct {
+	projectCalls int
+	problemCalls int
+}
+
+func (a *failingAnalyzer) FinalizeProjects(context.Context, []miner.ProjectCandidate) ([]miner.ProjectAnalysis, error) {
+	a.projectCalls++
+	return nil, errors.New("provider rate limited")
+}
+
+func (a *failingAnalyzer) FinalizeProblems(context.Context, []miner.ProblemCandidate) ([]miner.ProblemGroup, error) {
+	a.problemCalls++
+	return nil, errors.New("provider rate limited")
+}
+
+func newWorkerRepoServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	const sha = "aaa111122223333"
+	readme := base64.StdEncoding.EncodeToString([]byte("# Worker\n\nA Go worker service with queue architecture, design notes, and tests.\n"))
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/users/alice/repos":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"name": "worker", "full_name": "alice/worker", "html_url": "https://github.com/alice/worker",
+				"description": "Go worker service", "language": "Go", "size": 80, "stargazers_count": 3,
+				"pushed_at": testkit.FixedUTC.Format(time.RFC3339), "owner": map[string]any{"login": "alice"},
+			}})
+		case "/repos/alice/worker/readme":
+			_ = json.NewEncoder(w).Encode(map[string]any{"encoding": "base64", "content": readme})
+		case "/repos/alice/worker/commits":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"sha": sha, "commit": map[string]any{"message": "fix: prevent deadlock in dispatcher"}, "author": map[string]any{"login": "alice"},
+			}})
+		case "/repos/alice/worker/commits/" + sha:
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"sha": sha, "commit": map[string]any{"message": "fix: prevent deadlock in dispatcher"},
+				"stats": map[string]any{"additions": 9, "deletions": 4, "total": 13},
+				"files": []map[string]any{{"filename": "internal/dispatch.go", "changes": 13, "patch": "@@ -1 +1 @@\n-lock\n+tryLock"}},
+			})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+func TestMineDefersUnreviewedItemsWhenAIFails(t *testing.T) {
+	srv := newWorkerRepoServer(t)
+	analyzer := &failingAnalyzer{}
+	m := miner.New(miner.Options{GitHubAPIBase: srv.URL, HTTPClient: srv.Client(), Now: func() time.Time { return testkit.FixedUTC }, Analyzer: analyzer})
+	compiled := domain.CompiledKB{Identity: domain.Identity{Links: domain.IdentityLinks{GitHub: "https://github.com/alice"}}}
+	state := &miner.State{}
+
+	res, err := m.Mine(context.Background(), compiled, state, true, true)
+	if err != nil {
+		t.Fatalf("Mine: %v", err)
+	}
+	if analyzer.projectCalls != 1 || analyzer.problemCalls != 1 {
+		t.Fatalf("expected one AI attempt each, projects=%d problems=%d", analyzer.projectCalls, analyzer.problemCalls)
+	}
+	if len(res.Projects) != 0 || len(res.Problems) != 0 {
+		t.Fatalf("expected unreviewed items to be deferred, got projects=%+v problems=%+v", res.Projects, res.Problems)
+	}
+	if state.LastCommitSHA["alice/worker"] != "" {
+		t.Fatalf("expected commit cursor to stay put for retry, got %q", state.LastCommitSHA["alice/worker"])
+	}
+	if state.LinksHash != "" {
+		t.Fatalf("expected links hash to stay unsaved after an incomplete mine")
+	}
+}
+
+func TestMineReportsAIRejectedProjects(t *testing.T) {
+	srv := newWorkerRepoServer(t)
+	keep := false
+	analyzer := &analyzerStub{}
+	m := miner.New(miner.Options{GitHubAPIBase: srv.URL, HTTPClient: srv.Client(), Now: func() time.Time { return testkit.FixedUTC }, Analyzer: analyzer})
+	compiled := domain.CompiledKB{Identity: domain.Identity{Links: domain.IdentityLinks{GitHub: "https://github.com/alice"}}}
+	state := &miner.State{}
+
+	first, err := m.Mine(context.Background(), compiled, state, true, false)
+	if err != nil || len(first.Projects) != 1 {
+		t.Fatalf("first Mine: err=%v projects=%+v", err, first.Projects)
+	}
+	if !first.Projects[0].Analyzed || !strings.HasPrefix(first.Projects[0].Project.Summary, "AI: ") {
+		t.Fatalf("expected an AI-reviewed project, got %+v", first.Projects[0])
+	}
+	if state.ProjectsLinksHash == "" {
+		t.Fatalf("expected projects links hash saved after a complete project mine")
+	}
+	if state.LinksHash != "" {
+		t.Fatalf("expected combined links hash to remain unset until both projects and problems are mined, got %q", state.LinksHash)
+	}
+
+	analyzer.projects = []miner.ProjectAnalysis{{ProjectID: first.Projects[0].Project.ID, Keep: &keep, RejectReason: "toy demo"}}
+	state.ProjectAnalysisCache = map[string]miner.ProjectAnalysisCacheEntry{}
+	second, err := m.Mine(context.Background(), compiled, state, true, false)
+	if err != nil {
+		t.Fatalf("second Mine: %v", err)
+	}
+	if len(second.Projects) != 0 || len(second.RejectedProjects) != 1 || second.RejectedProjects[0].ID != first.Projects[0].Project.ID {
+		t.Fatalf("expected the project to be reported as rejected, got kept=%+v rejected=%+v", second.Projects, second.RejectedProjects)
+	}
 }

@@ -58,8 +58,29 @@ type OpenAICompatConfig struct {
 	ExtraModels       []string
 	MaxInFlight       int
 	HTTPClient        *http.Client
+	StreamClient      *http.Client
 	ModelsURL         string
 	StreamIdleTimeout time.Duration
+}
+
+// NewSharedClients builds one reusable pair of HTTP clients (API + streaming)
+// so callers that construct OpenAICompat providers repeatedly share connection
+// pools instead of leaking cloned transports.
+func NewSharedClients() (apiClient, streamClient *http.Client) {
+	dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
+	if base, ok := http.DefaultTransport.(*http.Transport); ok {
+		apiTr := base.Clone()
+		apiTr.DialContext = dialer.DialContext
+		apiTr.ResponseHeaderTimeout = firstByteTimeout
+		apiClient = &http.Client{Timeout: defaultTimeout, Transport: apiTr}
+
+		streamTr := base.Clone()
+		streamTr.DialContext = dialer.DialContext
+		streamTr.ResponseHeaderTimeout = firstByteTimeout
+		streamClient = &http.Client{Transport: streamTr}
+		return apiClient, streamClient
+	}
+	return &http.Client{Timeout: defaultTimeout}, &http.Client{}
 }
 
 type OpenAICompat struct {
@@ -89,21 +110,9 @@ func NewOpenAICompat(cfg OpenAICompatConfig) *OpenAICompat {
 	}
 	var streamClient *http.Client
 	if cfg.HTTPClient == nil {
-		dialer := &net.Dialer{Timeout: connectTimeout, KeepAlive: 30 * time.Second}
-		if base, ok := http.DefaultTransport.(*http.Transport); ok {
-			apiTr := base.Clone()
-			apiTr.DialContext = dialer.DialContext
-			apiTr.ResponseHeaderTimeout = firstByteTimeout
-			cfg.HTTPClient = &http.Client{Timeout: defaultTimeout, Transport: apiTr}
-
-			streamTr := base.Clone()
-			streamTr.DialContext = dialer.DialContext
-			streamTr.ResponseHeaderTimeout = firstByteTimeout
-			streamClient = &http.Client{Transport: streamTr}
-		} else {
-			cfg.HTTPClient = &http.Client{Timeout: defaultTimeout}
-			streamClient = &http.Client{}
-		}
+		cfg.HTTPClient, streamClient = NewSharedClients()
+	} else if cfg.StreamClient != nil {
+		streamClient = cfg.StreamClient
 	} else {
 		streamClient = cfg.HTTPClient
 	}
@@ -575,12 +584,16 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 		return GenerateResponse{}, err
 	}
 
-	// Retry once without strict response_format / stream_options when a provider rejects them with 400/422.
+	// When a provider rejects optional features with 400/422, if the error points
+	// to stream_options drop only stream_options first to preserve json_schema;
+	// otherwise retry once without both optional fields.
 	if (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) && (sentSchema || includeStreamOpts) {
-		if _, drainErr := readAndClose(resp); drainErr != nil {
+		errBody, drainErr := readAndClose(resp)
+		if drainErr != nil {
 			return GenerateResponse{}, drainErr
 		}
-		retryBytes, _, mErr := buildPayload(false, false)
+		keepSchema := sentSchema && includeStreamOpts && strings.Contains(strings.ToLower(string(errBody)), "stream_options")
+		retryBytes, _, mErr := buildPayload(keepSchema, false)
 		if mErr != nil {
 			return GenerateResponse{}, fmt.Errorf("%s marshal fallback request: %w", p.cfg.Name, mErr)
 		}
@@ -589,6 +602,20 @@ func (p *OpenAICompat) Generate(ctx context.Context, req GenerateRequest) (Gener
 			return GenerateResponse{}, rErr
 		}
 		resp = retryResp
+		if keepSchema && (resp.StatusCode == http.StatusBadRequest || resp.StatusCode == http.StatusUnprocessableEntity) {
+			if _, dErr := readAndClose(resp); dErr != nil {
+				return GenerateResponse{}, dErr
+			}
+			retryBytes2, _, mErr2 := buildPayload(false, false)
+			if mErr2 != nil {
+				return GenerateResponse{}, fmt.Errorf("%s marshal fallback request: %w", p.cfg.Name, mErr2)
+			}
+			retryResp2, rErr2 := doRequest(retryBytes2)
+			if rErr2 != nil {
+				return GenerateResponse{}, rErr2
+			}
+			resp = retryResp2
+		}
 	}
 	respOwned := true
 	defer func() {
@@ -739,6 +766,9 @@ func (p *OpenAICompat) parseChatCompletionJSON(respBody []byte, fallbackModel st
 		extraThink = strings.TrimSpace(msg.Reasoning)
 	}
 	inlineThink, cleanText := extractThinkTags(extractContentText(msg.Content))
+	if strings.TrimSpace(cleanText) == "" {
+		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", "provider returned empty response", domain.ErrTransport)
+	}
 	thinking := joinThinking(extraThink, inlineThink)
 	return GenerateResponse{
 		Text:       cleanText,
@@ -826,25 +856,32 @@ func (p *OpenAICompat) readSSEResponse(ctx context.Context, resp *http.Response,
 
 	sc := bufio.NewScanner(resp.Body)
 	sc.Buffer(make([]byte, 0, 64*1024), maxStreamScannerBytes)
+	truncated := false
 	for sc.Scan() {
-		select {
-		case ping <- struct{}{}:
-		default:
-		}
 		line := sc.Text()
 		bytesRead += int64(len(line)) + 1
 		if bytesRead > maxResponseBytes {
+			truncated = true
 			break
 		}
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, ":") {
+			// Do not reset idle timeout on comment-only keep-alives so a hung
+			// upstream sending heartbeats cannot stall indefinitely.
 			continue
 		}
 		if !strings.HasPrefix(trimmed, "data:") {
 			continue
 		}
+		select {
+		case ping <- struct{}{}:
+		default:
+		}
 		payload := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 		if payload == "[DONE]" {
+			if _, drainErr := io.CopyN(io.Discard, resp.Body, 4096); drainErr != nil {
+				break
+			}
 			break
 		}
 		var chunk struct {
@@ -894,6 +931,9 @@ func (p *OpenAICompat) readSSEResponse(ctx context.Context, resp *http.Response,
 				splitter.Write(content)
 			}
 		}
+	}
+	if truncated {
+		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", fmt.Sprintf("stream response exceeded %d bytes limit", maxResponseBytes), domain.ErrTransport)
 	}
 	if timedOut.Load() {
 		return GenerateResponse{}, domain.NewError(domain.ErrKindTransport, p.cfg.Name+".Generate", fmt.Sprintf("stream stalled (idle timeout %s)", idleTimeout), domain.ErrTransport)
